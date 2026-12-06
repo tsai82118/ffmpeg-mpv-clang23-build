@@ -14,7 +14,10 @@
   - License-audited 25 curated mpv GLSL shader pipeline & manifest exporter ([`sync_mpv_shaders.py`](./scripts/sync_mpv_shaders.py), [`Sync-MpvShaders.ps1`](./scripts/Sync-MpvShaders.ps1), [`bundle_licenses.py`](./scripts/bundle_licenses.py))
   - Anti-license-leak & PE32+/`GUARD_CF` verification tooling and offline test suite ([`verify_build.py`](./scripts/verify_build.py), [`Verify-WindowsBuild.ps1`](./scripts/Verify-WindowsBuild.ps1), [`test_offline.py`](./tests/test_offline.py))
 
-> **Attribution Note:** Git commits co-authored with Antigravity include the standard `Co-authored-by: Antigravity (Google DeepMind) <noreply@google.com>` trailer rather than a personal email address so unrelated GitHub accounts are never mislinked in the sidebar widget.
+> **Attribution Note:** Since Antigravity does not yet have a dedicated GitHub `[bot]` App account, commits co-authored during AI-assisted sessions include the following trailers for both transparent attribution and GitHub UI recognition:
+> - `Co-authored-by: Antigravity (Google DeepMind) <noreply@google.com>`
+> - `Co-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>`
+> - `Co-authored-by: gemini-cli[bot] <218312386+gemini-cli[bot]@users.noreply.github.com>`
 
 ## Upstream Foundations / 上游專案致謝
 
