@@ -368,6 +368,10 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn("verify-windows:", daily_yml)
             self.assertIn("release:", daily_yml)
 
+        self.assertIn("actions/checkout@v7", toolchain_yml)
+        self.assertIn("actions/checkout@v7", daily_yml)
+        self.assertNotIn("actions/checkout@v4", toolchain_yml)
+        self.assertNotIn("actions/checkout@v4", daily_yml)
         self.assertIn("toolchain=/tmp/toolchain-out", toolchain_yml)
         self.assertIn("--user --no-cache-dir", toolchain_yml)
         self.assertIn("tr '[:upper:]' '[:lower:]'", toolchain_yml)
