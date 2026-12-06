@@ -376,6 +376,24 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("/swapfile-ci", daily_yml)
         self.assertNotIn("fallocate -l 6G /swapfile\n", toolchain_yml)
         self.assertNotIn("fallocate -l 6G /swapfile\n", daily_yml)
+        self.assertNotIn("RELNOTES_EOF", daily_yml)
+        for wf_name, wf_txt in (("toolchain.yml", toolchain_yml), ("daily-build.yml", daily_yml)):
+            in_run_block = False
+            run_indent = 0
+            for lineno, line in enumerate(wf_txt.splitlines(), 1):
+                if not line.strip():
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if in_run_block:
+                    if indent <= run_indent:
+                        in_run_block = False
+                        self.assertTrue(
+                            line.lstrip().startswith("-") or ":" in line.lstrip(),
+                            f"{wf_name}:{lineno}: unexpected unindented line inside YAML run block: {line!r}",
+                        )
+                if not in_run_block and line.lstrip().startswith("run: |"):
+                    in_run_block = True
+                    run_indent = indent
         self.assertIn("toolchain=/tmp/toolchain-out", toolchain_yml)
         self.assertIn("--user --no-cache-dir", toolchain_yml)
         self.assertIn("tr '[:upper:]' '[:lower:]'", toolchain_yml)

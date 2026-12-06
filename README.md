@@ -95,3 +95,11 @@ python.exe .\tests\test_offline.py
 ```
 
 > 若要在區域端加速重編基礎工具鏈映像，可對 `scripts/build-toolchain.sh` 傳入 `--seed-cache-dir <path/to/ffmpeg-mpv-colab-cache>`，由既有的 `.tar.zst` 還原 Clang host 與雙 sysroot。
+
+---
+
+## 貢獻者與致謝 / Contributors & Credits
+
+- **Project Author & Maintainer:** [Peter Tsai (`@tsai82118`)](https://github.com/tsai82118)
+- **AI Co-Author & Engineering Assistant:** **Antigravity (Google DeepMind)** — CI/CD architecture, GPLv3 compliance overlays, curated shader license auditing, and cross-platform verification tooling
+- **Upstream Foundations:** [`shinchiro/mpv-winbuild-cmake`](https://github.com/shinchiro/mpv-winbuild-cmake), FFmpeg, mpv, LLVM/Clang, and the upstream GLSL shader authors

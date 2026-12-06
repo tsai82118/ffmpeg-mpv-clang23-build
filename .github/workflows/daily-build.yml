@@ -255,22 +255,20 @@ jobs:
           (cd "$ASSETS" && sha256sum *.zip > SHA256SUMS.txt)
 
           {
-            echo "## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GPLv3)"
-            echo ""
+            printf '%s\n' '## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GPLv3)'
+            printf '\n'
             printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
             printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
             printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
-            cat <<'RELNOTES_EOF'
-- **License Variant:** `GPLv3` (`--enable-gpl --enable-version3`, redistributable; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`)
-- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`
-
-### Archives Included
-- `ffmpeg-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Standalone FFmpeg (`ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`) + GPLv3/third-party notices + `revisions.json`
-- `mpv-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Portable mpv (`mpv.exe`, `mpv.com`) + 25 curated license-audited GLSL shaders + `LICENSES/shaders/` + `Sync-MpvShaders.ps1` + 4 config/catalog files
-
-### SHA-256 Checksums
-```text
-RELNOTES_EOF
+            printf '%s\n' '- **License Variant:** `GPLv3` (`--enable-gpl --enable-version3`, redistributable; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`)'
+            printf '%s\n' '- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`'
+            printf '\n'
+            printf '%s\n' '### Archives Included'
+            printf '%s\n' '- `ffmpeg-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Standalone FFmpeg (`ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`) + GPLv3/third-party notices + `revisions.json`'
+            printf '%s\n' '- `mpv-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Portable mpv (`mpv.exe`, `mpv.com`) + 25 curated license-audited GLSL shaders + `LICENSES/shaders/` + `Sync-MpvShaders.ps1` + 4 config/catalog files'
+            printf '\n'
+            printf '%s\n' '### SHA-256 Checksums'
+            printf '%s\n' '```text'
             cat "$ASSETS/SHA256SUMS.txt"
             printf '%s\n' '```'
           } > /tmp/release-notes.md
