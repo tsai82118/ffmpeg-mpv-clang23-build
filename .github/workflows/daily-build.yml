@@ -1,0 +1,306 @@
+name: Daily Clang 23 GPLv3 Build
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force build even if upstream revisions match latest release"
+        type: boolean
+        default: true
+      ffmpeg_ref:
+        description: "FFmpeg git branch, tag, or commit"
+        type: string
+        default: "master"
+      archs:
+        description: "Target Windows x64 architectures to build"
+        type: choice
+        options:
+          - both
+          - x86-64-v3
+          - x86-64
+        default: "both"
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: daily-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-updates:
+    name: Check Upstream Updates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_build: ${{ steps.eval.outputs.should_build }}
+      stamp: ${{ steps.eval.outputs.stamp }}
+      matrix: ${{ steps.eval.outputs.matrix }}
+      summary: ${{ steps.eval.outputs.summary }}
+      ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone shinchiro/mpv-winbuild-cmake (shallow)
+        run: |
+          git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe
+
+      - name: Fetch previous revisions.json from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/prev
+          gh release download latest -R "${{ github.repository }}" -p "revisions.json" -D /tmp/prev || true
+
+      - name: Evaluate upstream deltas and matrix
+        id: eval
+        run: |
+          FORCE_RAW="${{ inputs.force_build }}"
+          FORCE="false"
+          if [[ "$FORCE_RAW" == "true" || "${{ github.event_name }}" == "workflow_dispatch" && "$FORCE_RAW" != "false" ]]; then
+            FORCE="true"
+          fi
+
+          FFMPEG_REF="${{ inputs.ffmpeg_ref }}"
+          FFMPEG_REF="${FFMPEG_REF:-master}"
+          ARCH_CHOICE="${{ inputs.archs }}"
+          if [[ -z "$ARCH_CHOICE" || "$ARCH_CHOICE" == "both" ]]; then
+            MATRIX_JSON='["x86-64-v3","x86-64"]'
+          else
+            MATRIX_JSON="[\"${ARCH_CHOICE}\"]"
+          fi
+
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          SHOULD_BUILD="true"
+          SUMMARY="Initial build (no previous revisions.json found in latest release)"
+
+          if [[ -f /tmp/prev/revisions.json ]]; then
+            python3 scripts/check_updates.py \
+              --ci-check /tmp/recipe /tmp/prev/revisions.json \
+              --repo-sha "${{ github.sha }}" \
+              --json-out /tmp/check.json
+            DELTA_BUILD="$(python3 -c 'import json; print("true" if json.load(open("/tmp/check.json"))["should_build"] else "false")')"
+            SUMMARY="$(python3 -c 'import json; print(json.load(open("/tmp/check.json")).get("reason", "unknown").replace("\n", "; "))')"
+            if [[ "$FORCE" == "true" ]]; then
+              SHOULD_BUILD="true"
+              SUMMARY="Forced build (${SUMMARY})"
+            else
+              SHOULD_BUILD="$DELTA_BUILD"
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_ref=${FFMPEG_REF}" >> "$GITHUB_OUTPUT"
+          {
+            echo "summary<<SUMMARY_EOF"
+            echo "$SUMMARY"
+            echo "SUMMARY_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Evaluation: should_build=${SHOULD_BUILD}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: check-updates
+    if: needs.check-updates.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.check-updates.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Configure 6 GB swapfile
+        run: |
+          sudo fallocate -l 6G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Restore ccache (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-clang23-${{ matrix.arch }}-
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build dual GPLv3 archives in Clang 23 toolchain container
+        run: |
+          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
+          docker pull "$IMAGE"
+          mkdir -p /tmp/work /tmp/ccache /tmp/out
+          chmod 777 /tmp/work /tmp/ccache /tmp/out
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" \
+            -v "${{ github.workspace }}:/repo:ro" \
+            -v "/tmp/work:/work" \
+            -v "/tmp/ccache:/ccache" \
+            -v "/tmp/out:/out" \
+            "$IMAGE" \
+            bash /repo/scripts/build-ci.sh \
+              --arch "${{ matrix.arch }}" \
+              --license gpl \
+              --ffmpeg-ref "${{ needs.check-updates.outputs.ffmpeg_ref }}" \
+              --stamp "${{ needs.check-updates.outputs.stamp }}" \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+              --repo-sha "${{ github.sha }}"
+          ls -lh /tmp/out
+
+      - name: Upload build artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: /tmp/out/*
+          if-no-files-found: error
+          retention-days: 5
+
+  verify-windows:
+    name: Windows Verify (${{ matrix.arch }})
+    needs: [check-updates, build]
+    if: needs.check-updates.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.check-updates.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts (${{ matrix.arch }})
+        uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: artifacts/${{ matrix.arch }}
+
+      - name: Verify both FFmpeg and mpv archives natively on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "artifacts/${{ matrix.arch }}"
+          $ffmpegZip = Get-ChildItem -Path $dir -Filter "ffmpeg-gpl-win64-clang-${{ matrix.arch }}-cfg-*.zip" | Select-Object -First 1
+          $mpvZip    = Get-ChildItem -Path $dir -Filter "mpv-gpl-win64-clang-${{ matrix.arch }}-cfg-*.zip"    | Select-Object -First 1
+          if (-not $ffmpegZip) { throw "Missing FFmpeg GPL archive in $dir" }
+          if (-not $mpvZip)    { throw "Missing mpv GPL archive in $dir" }
+
+          Write-Host "=== Verifying FFmpeg archive: $($ffmpegZip.Name) ==="
+          & ./scripts/Verify-WindowsBuild.ps1 -Target $ffmpegZip.FullName -License gpl -Package ffmpeg -AllowOpenCL -NoReport
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Verifying mpv archive: $($mpvZip.Name) ==="
+          & ./scripts/Verify-WindowsBuild.ps1 -Target $mpvZip.FullName -License gpl -Package mpv -ExpectCuratedShaders -NoReport
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release:
+    name: Publish GitHub Release
+    needs: [check-updates, build, verify-windows]
+    if: needs.check-updates.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/dist
+
+      - name: Collect assets, generate checksums & release notes
+        run: |
+          ASSETS="/tmp/release-assets"
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+
+          find /tmp/dist -maxdepth 2 -type f \( -name '*.zip' -o -name 'build-report-*.json' \) -exec cp -f {} "$ASSETS/" \;
+          REV_SRC="$(find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' | head -n1)"
+          if [[ -n "$REV_SRC" ]]; then
+            cp -f "$REV_SRC" "$ASSETS/revisions.json"
+          fi
+
+          (cd "$ASSETS" && sha256sum *.zip > SHA256SUMS.txt)
+
+          {
+            echo "## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GPLv3)"
+            echo ""
+            printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
+            printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
+            printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
+            cat <<'RELNOTES_EOF'
+- **License Variant:** `GPLv3` (`--enable-gpl --enable-version3`, redistributable; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`)
+- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`
+
+### Archives Included
+- `ffmpeg-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Standalone FFmpeg (`ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`) + GPLv3/third-party notices + `revisions.json`
+- `mpv-gpl-win64-clang-x86-64-v3-cfg-*.zip` / `x86-64`: Portable mpv (`mpv.exe`, `mpv.com`) + 25 curated license-audited GLSL shaders + `LICENSES/shaders/` + `Sync-MpvShaders.ps1` + 4 config/catalog files
+
+### SHA-256 Checksums
+```text
+RELNOTES_EOF
+            cat "$ASSETS/SHA256SUMS.txt"
+            printf '%s\n' '```'
+          } > /tmp/release-notes.md
+          ls -lh "$ASSETS"
+
+      - name: Create dated release and update rolling latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          STAMP="${{ needs.check-updates.outputs.stamp }}"
+          TAG="build-${STAMP}"
+          gh release delete "$TAG" -R "${{ github.repository }}" --cleanup-tag -y || true
+          gh release create "$TAG" /tmp/release-assets/* \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --latest=false \
+            --title "Clang 23 GPLv3 Build (${STAMP})" \
+            --notes-file /tmp/release-notes.md
+
+          gh release delete latest -R "${{ github.repository }}" --cleanup-tag -y || true
+          gh release create latest /tmp/release-assets/* \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --latest \
+            --title "Latest Clang 23 GPLv3 Build (${STAMP})" \
+            --notes-file /tmp/release-notes.md
+
+      - name: Prune dated releases beyond newest 14
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OLD_TAGS="$(gh release list -R "${{ github.repository }}" --limit 100 --json tagName,createdAt \
+            | python3 -c 'import json,sys; rows=[r for r in json.load(sys.stdin) if r["tagName"].startswith("build-")]; rows.sort(key=lambda r: r["createdAt"], reverse=True); print("\n".join(r["tagName"] for r in rows[14:]))')"
+          for old in $OLD_TAGS; do
+            echo "Pruning old release: $old"
+            gh release delete "$old" -R "${{ github.repository }}" --cleanup-tag -y || true
+          done

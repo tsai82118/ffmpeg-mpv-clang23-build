@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Offline test suite for overlays, scripts, workflows, packaging compliance, and encoding."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import py_compile
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def make_minimal_pe64(path: Path, guard_cf: bool = True) -> None:
+    """Create a valid minimal PE32+ (AMD64) binary with optional GUARD_CF flag."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    e_lfanew = 0x80
+    buf = bytearray(0x220)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    coff_off = e_lfanew + 4
+    # Machine=0x8664 (AMD64), NumberOfSections=0, SizeOfOptionalHeader=0xF0, Characteristics=0x0022
+    struct.pack_into("<HHIIIHH", buf, coff_off, 0x8664, 0, 0, 0, 0, 0xF0, 0x0022)
+    opt_off = coff_off + 20
+    struct.pack_into("<H", buf, opt_off, 0x020B)  # PE32+
+    dll_chars = 0x0020 | 0x0040 | 0x0100  # HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    if guard_cf:
+        dll_chars |= 0x4000  # IMAGE_DLLCHARACTERISTICS_GUARD_CF
+    struct.pack_into("<H", buf, opt_off + 70, dll_chars)
+    path.write_bytes(bytes(buf))
+
+
+def create_mock_upstream_repo(repo_dir: Path) -> None:
+    """Populate a synthetic shinchiro/mpv-winbuild-cmake layout matching overlay anchors."""
+    (repo_dir / "toolchain" / "llvm").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "packages").mkdir(parents=True, exist_ok=True)
+
+    (repo_dir / "CMakeLists.txt").write_text(
+        'cmake_minimum_required(VERSION 3.19.0)\nproject(mpv-cross C)\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "toolchain" / "llvm" / "llvm.cmake").write_text(
+        'set(clang_version "23")\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "packages" / "CMakeLists.txt").write_text(
+        """list(APPEND ep
+    zlib
+    openssl
+    x264
+    x265
+    fdk-aac
+    mpeghdec
+    dav1d
+    aom
+    svtav1
+    rav1e
+    libvpx
+    kvazaar
+    openjpeg
+    libjxl
+    libwebp
+    libass
+    harfbuzz
+    glib
+    libxml2
+    libsdl2
+    ffmpeg
+    subrandr
+    mpv
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "ffmpeg.cmake").write_text(
+        """ExternalProject_Add(ffmpeg
+    DEPENDS
+        amf-headers
+        avisynth-headers
+        nvcodec-headers
+        fdk-aac
+        mpeghdec
+        libvpx
+        x264
+        x265
+        aom
+        svtav1
+        rav1e
+        dav1d
+        kvazaar
+        openjpeg
+        libjxl
+        libwebp
+        libass
+        libsdl2
+    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git
+    GIT_TAG master
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 <SOURCE_DIR>/configure
+        --target-os=mingw32
+        --arch=x86_64
+        --enable-gpl
+        --enable-version3
+        --enable-nonfree
+        --enable-libfdk-aac
+        --enable-libmpeghdec
+        --enable-libx264
+        --enable-libx265
+        --enable-libaom
+        --enable-libsvtav1
+        --enable-librav1e
+        --enable-libdav1d
+        --enable-libvpx
+        --enable-libkvazaar
+        --enable-libopenjpeg
+        --enable-libjxl
+        --enable-libwebp
+        --enable-libass
+        --enable-sdl2
+        --enable-openssl
+        --extra-cflags=-Wno-int-conversion
+        --extra-ldflags=-Wl,--allow-multiple-definition
+    BUILD_COMMAND ${MAKE}
+    INSTALL_COMMAND ${MAKE} install
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "x264.cmake").write_text(
+        """ExternalProject_Add(x264
+    GIT_REPOSITORY https://code.videolan.org/videolan/x264.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 <SOURCE_DIR>/configure
+        --host=${TARGET_ARCH}
+        --prefix=${MINGW_INSTALL_PREFIX}
+        --enable-static
+        --bit-depth=8
+    BUILD_COMMAND ${MAKE}
+    INSTALL_COMMAND ${MAKE} install
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "x265.cmake").write_text(
+        """set(ffmpeg_x265 "x265-8+10bit")
+ExternalProject_Add(x265
+    GIT_REPOSITORY https://bitbucket.org/multicoreware/x265_git.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -H<SOURCE_DIR>/source -B<BINARY_DIR>
+        -G Ninja
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_INSTALL_PREFIX=${MINGW_INSTALL_PREFIX}
+        -DENABLE_SHARED=OFF
+    BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
+)
+""",
+        encoding="utf-8",
+    )
+
+    for simple in ("fdk-aac", "mpeghdec", "libsdl2", "dav1d", "svtav1", "rav1e", "libvpx", "kvazaar", "openjpeg", "libjxl", "libwebp", "libass", "harfbuzz", "glib", "libxml2", "zlib", "openssl", "libplacebo", "shaderc", "spirv-cross", "rubberband"):
+        (repo_dir / "packages" / f"{simple}.cmake").write_text(
+            f"""ExternalProject_Add({simple}
+    GIT_REPOSITORY https://example.com/{simple}.git
+    SOURCE_DIR ${{SOURCE_LOCATION}}
+    CONFIGURE_COMMAND ${{EXEC}} CONF=1 meson setup <BINARY_DIR> <SOURCE_DIR> --cross-file=${{MESON_CROSS}}
+    BUILD_COMMAND ${{EXEC}} ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ${{EXEC}} ninja -C <BINARY_DIR> install
+)
+""",
+            encoding="utf-8",
+        )
+
+    (repo_dir / "packages" / "aom.cmake").write_text(
+        """ExternalProject_Add(aom
+    GIT_REPOSITORY https://aomedia.googlesource.com/aom
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -H<SOURCE_DIR> -B<BINARY_DIR>
+        -G Ninja
+        -DCONFIG_AV1_DECODER=0
+    BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "subrandr.cmake").write_text(
+        """ExternalProject_Add(subrandr
+    GIT_REPOSITORY https://github.com/afishhh/subrandr.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    BUILD_COMMAND ${EXEC} cargo cbuild --target=x86_64-pc-windows-gnu
+    INSTALL_COMMAND ""
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "mpv.cmake").write_text(
+        """ExternalProject_Add(mpv
+    DEPENDS
+        ffmpeg
+        libass
+        libplacebo
+    GIT_REPOSITORY https://github.com/mpv-player/mpv.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 meson setup <BINARY_DIR> <SOURCE_DIR> --cross-file=${MESON_CROSS}
+        -Dpdf-build=enabled
+    BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
+        COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/mpv.pdf ${MINGW_INSTALL_PREFIX}/manual.pdf
+)
+""",
+        encoding="utf-8",
+    )
+
+
+def create_compliant_mpv_stage(stage_dir: Path, clang_ver: str = "23") -> Path:
+    """Create a compliant curated-shaders mpv stage matching sync_mpv_shaders + bundle_licenses."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import sync_mpv_shaders  # type: ignore
+
+    make_minimal_pe64(stage_dir / "mpv.exe", guard_cf=True)
+    make_minimal_pe64(stage_dir / "mpv.com", guard_cf=True)
+    shutil.copy2(REPO_ROOT / "scripts" / "Sync-MpvShaders.ps1", stage_dir / "Sync-MpvShaders.ps1")
+    (stage_dir / "README-MPV-SHADERS.txt").write_bytes(b"\xef\xbb\xbfmpv shaders readme\r\n")
+
+    pcfg = stage_dir / "portable_config"
+    pcfg.mkdir(parents=True, exist_ok=True)
+    (pcfg / "mpv.conf").write_text("vo=gpu-next\ngpu-api=auto\nhwdec=auto-safe\n", encoding="utf-8")
+    (pcfg / "SHADERS_CATALOG.md").write_text("# Catalog\n", encoding="utf-8")
+    (pcfg / "mpv-shaders-presets.conf").write_text("[shader-igpu]\n", encoding="utf-8")
+    (pcfg / "input-shaders.conf").write_text("# keys\n", encoding="utf-8")
+    (pcfg / "shaders-lock.json").write_text('{"mode":"Official","shaders":[]}\n', encoding="utf-8")
+
+    for spec in sync_mpv_shaders.OFFICIAL_MANIFEST:
+        p = pcfg / "shaders" / spec["TargetRel"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"//!HOOK MAIN\n// mock {spec['Id']}\n", encoding="utf-8")
+
+    anime4k_rels = (
+        "Anime4K/Anime4K_Clamp_Highlights.glsl",
+        "Anime4K/Anime4K_Restore_CNN_M.glsl",
+        "Anime4K/Anime4K_Restore_CNN_S.glsl",
+        "Anime4K/Anime4K_Upscale_CNN_x2_M.glsl",
+        "Anime4K/Anime4K_Upscale_CNN_x2_S.glsl",
+        "Anime4K/Anime4K_AutoDownscalePre_x2.glsl",
+        "Anime4K/Anime4K_AutoDownscalePre_x4.glsl",
+        "Anime4K/Anime4K_DarkLines_Fast.glsl",
+    )
+    for rel in anime4k_rels:
+        p = pcfg / "shaders" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"//!HOOK MAIN\n// mock {rel}\n", encoding="utf-8")
+
+    lic_dir = stage_dir / "LICENSES" / "shaders"
+    lic_dir.mkdir(parents=True, exist_ok=True)
+    (lic_dir / "SHADER_LICENSES_MANIFEST.md").write_text("# Shader Licenses Manifest\n", encoding="utf-8")
+    for _o, _r, _b, lic_id, fname in sync_mpv_shaders.SHADER_REPO_LICENSES:
+        (lic_dir / fname).write_text(f"{lic_id} License\n", encoding="utf-8")
+    for gid, (lic_id, fname) in sync_mpv_shaders.GIST_LICENSE_FILES.items():
+        (lic_dir / fname).write_text(f"// {gid} ({lic_id})\n", encoding="utf-8")
+
+    rev_path = stage_dir / "revisions.json"
+    rev_path.write_text(
+        json.dumps(
+            {
+                "clang_version": clang_ver,
+                "repo_sha": "deadbeef",
+                "revisions": {"ffmpeg": "111111111111", "mpv": "222222222222", "mpv-winbuild-cmake": "333333333333"},
+                "repo_urls": {"ffmpeg": "https://git.ffmpeg.org/ffmpeg.git"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "bundle_licenses.py"),
+            "--repo-license",
+            str(REPO_ROOT / "LICENSE"),
+            "--revisions",
+            str(rev_path),
+            "--out-dir",
+            str(stage_dir),
+            "--package",
+            "mpv",
+            "--license",
+            "gpl",
+            "--repo-sha",
+            "deadbeef",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return stage_dir
+
+
+class OfflineSuiteTests(unittest.TestCase):
+    def test_encoding_eol_and_py_compile(self) -> None:
+        ps1_files = [
+            REPO_ROOT / "scripts" / "Sync-MpvShaders.ps1",
+            REPO_ROOT / "scripts" / "Verify-WindowsBuild.ps1",
+        ]
+        for p in ps1_files:
+            raw = p.read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"Missing UTF-8 BOM: {p}")
+            lone_lf = raw.count(b"\n") - raw.count(b"\r\n")
+            self.assertEqual(lone_lf, 0, f"Bare LF detected in {p}")
+            raw[3:].decode("utf-8")
+
+        lf_paths = (
+            list((REPO_ROOT / "overlays").glob("*.py"))
+            + list((REPO_ROOT / "overlays").glob("*.sh"))
+            + list((REPO_ROOT / "scripts").glob("*.py"))
+            + list((REPO_ROOT / "scripts").glob("*.sh"))
+            + list((REPO_ROOT / "tests").glob("*.py"))
+            + list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+            + [REPO_ROOT / "docker" / "Dockerfile.toolchain", REPO_ROOT / "README.md", REPO_ROOT / ".gitignore"]
+        )
+        for p in lf_paths:
+            self.assertTrue(p.is_file(), f"Expected file missing: {p}")
+            raw = p.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"Unexpected BOM in {p}")
+            self.assertNotIn(b"\r\n", raw, f"Unexpected CRLF in {p}")
+            txt = raw.decode("utf-8")
+            if p.suffix in (".py", ".sh"):
+                self.assertNotIn("/con" + "tent/", txt, f"Hardcoded colab path left in {p}")
+            if p.suffix == ".py":
+                py_compile.compile(str(p), doraise=True)
+
+    def test_workflows_syntax_and_contracts(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        toolchain_yml = (wf_dir / "toolchain.yml").read_text(encoding="utf-8")
+        daily_yml = (wf_dir / "daily-build.yml").read_text(encoding="utf-8")
+
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+
+        if yaml is not None:
+            tc_data = yaml.safe_load(toolchain_yml)
+            db_data = yaml.safe_load(daily_yml)
+            tc_on = tc_data.get("on", tc_data.get(True))
+            db_on = db_data.get("on", db_data.get(True))
+            self.assertIn("schedule", tc_on)
+            self.assertIn("workflow_dispatch", tc_on)
+            self.assertEqual(tc_data["permissions"]["packages"], "write")
+            self.assertIn("schedule", db_on)
+            self.assertIn("workflow_dispatch", db_on)
+            self.assertEqual(db_data["permissions"]["contents"], "write")
+            self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
+        else:
+            self.assertIn("workflow_dispatch:", toolchain_yml)
+            self.assertIn("check-updates:", daily_yml)
+            self.assertIn("verify-windows:", daily_yml)
+            self.assertIn("release:", daily_yml)
+
+        self.assertIn("toolchain=/tmp/toolchain-out", toolchain_yml)
+        self.assertIn("--user --no-cache-dir", toolchain_yml)
+        self.assertIn("tr '[:upper:]' '[:lower:]'", toolchain_yml)
+        self.assertIn('.get("reason"', daily_yml)
+        self.assertNotIn('["summary"]', daily_yml)
+        for line in daily_yml.splitlines():
+            if "echo " in line and line.strip().startswith('echo "'):
+                self.assertNotIn("`ffmpeg.exe`", line, "Unescaped backticks inside double-quoted echo")
+        self.assertIn("--license gpl", daily_yml)
+        self.assertNotIn("--license nonfree", daily_yml)
+        self.assertIn("-Package ffmpeg -AllowOpenCL", daily_yml)
+        self.assertIn("-Package mpv -ExpectCuratedShaders", daily_yml)
+        self.assertIn("rows[14:]", daily_yml)
+
+    def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gpl_repo = Path(tmp) / "repo-gpl"
+            create_mock_upstream_repo(gpl_repo)
+
+            for iteration in (1, 2):
+                for cmd in (
+                    [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--repo", str(gpl_repo), "--license", "gpl", "--ffmpeg-ref", "master", "--x265-12bit"],
+                    [sys.executable, str(REPO_ROOT / "overlays" / "apply_wave2_codecs.py"), str(gpl_repo / "packages")],
+                    [sys.executable, str(REPO_ROOT / "overlays" / "apply_compat_fixes.py"), str(gpl_repo / "packages"), "--license", "gpl"],
+                    [sys.executable, str(REPO_ROOT / "overlays" / "apply_vmaf_overlay.py"), "--repo", str(gpl_repo)],
+                    [sys.executable, str(REPO_ROOT / "overlays" / "apply_wave3_parity.py"), "--repo", str(gpl_repo), "--helper-path", str(REPO_ROOT / "overlays" / "wave3_helper.py")],
+                ):
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"iter {iteration} failed {cmd}:\n{res.stdout}\n{res.stderr}")
+
+                ffmpeg_txt = (gpl_repo / "packages" / "ffmpeg.cmake").read_text(encoding="utf-8")
+                pkg_list_txt = (gpl_repo / "packages" / "CMakeLists.txt").read_text(encoding="utf-8")
+                self.assertFalse((gpl_repo / "packages" / "fdk-aac.cmake").exists(), f"iter {iteration}: fdk-aac.cmake leaked")
+                self.assertFalse((gpl_repo / "packages" / "mpeghdec.cmake").exists(), f"iter {iteration}: mpeghdec.cmake leaked")
+                for forbidden in ("--enable-nonfree", "--enable-libfdk-aac", "--enable-libfdk-xhe-aac", "--enable-libmpeghdec", "/con" + "tent/"):
+                    self.assertNotIn(forbidden, ffmpeg_txt, f"iter {iteration}: forbidden {forbidden} in ffmpeg.cmake")
+                    self.assertNotIn(forbidden, pkg_list_txt, f"iter {iteration}: forbidden {forbidden} in CMakeLists.txt")
+                for required in ("--enable-gpl", "--enable-version3", "--enable-openssl", "--enable-opencl", "--enable-libvmaf", "--enable-liboapv", "--enable-libxeve", "--enable-libxevd", "--enable-libsvtjpegxs", "--enable-whisper", "--enable-librsvg", "--enable-libopencolorio"):
+                    self.assertIn(required, ffmpeg_txt, f"iter {iteration}: missing {required}")
+
+            nf_repo = Path(tmp) / "repo-nonfree"
+            create_mock_upstream_repo(nf_repo)
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--repo", str(nf_repo), "--license", "nonfree", "--ffmpeg-ref", "master", "--x265-12bit"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_wave2_codecs.py"), str(nf_repo / "packages")],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_compat_fixes.py"), str(nf_repo / "packages"), "--license", "nonfree"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            nf_ffmpeg = (nf_repo / "packages" / "ffmpeg.cmake").read_text(encoding="utf-8")
+            self.assertIn("--enable-nonfree", nf_ffmpeg)
+            self.assertIn("--enable-libfdk-aac", nf_ffmpeg)
+            self.assertIn("--enable-libmpeghdec", nf_ffmpeg)
+
+    def test_verify_build_ffmpeg_gpl_pass_and_leak_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "ffmpeg-gpl-win64-clang-x86-64-v3-cfg-20261206-0000"
+            for exe in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
+                make_minimal_pe64(stage / exe, guard_cf=True)
+
+            rev = stage / "revisions.json"
+            rev.write_text(json.dumps({"clang_version": "23", "revisions": {"ffmpeg": "aaaa"}, "repo_urls": {}}), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "bundle_licenses.py"), "--repo-license", str(REPO_ROOT / "LICENSE"), "--revisions", str(rev), "--out-dir", str(stage), "--package", "ffmpeg", "--license", "gpl", "--repo-sha", "abc"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+            sys.path.insert(0, str(REPO_ROOT / "overlays"))
+            import apply_wave3_parity  # type: ignore
+
+            opts = [
+                "--enable-gpl", "--enable-version3", "--enable-opencl", "--enable-libvmaf",
+                "--enable-libx264", "--enable-libx265", "--enable-liboapv", "--enable-libxeve", "--enable-libxevd", "--enable-libsvtjpegxs",
+            ]
+            opts.extend(apply_wave3_parity.ALL_WAVE3_FFMPEG_FLAGS)
+            cfg_yes = (
+                "CONFIG_GPL", "CONFIG_VERSION3", "CONFIG_LIBX264", "CONFIG_LIBX265", "CONFIG_LIBSVTAV1",
+                "CONFIG_LIBAOM", "CONFIG_LIBDAV1D", "CONFIG_LIBRAV1E", "CONFIG_LIBVVENC", "CONFIG_LIBVVDEC",
+                "CONFIG_LIBOAPV", "CONFIG_LIBXEVE", "CONFIG_LIBXEVD", "CONFIG_LIBSVTJPEGXS", "CONFIG_LIBKVAZAAR",
+                "CONFIG_LIBOPENH264", "CONFIG_LIBLC3", "CONFIG_LIBOPENJPEG", "CONFIG_LIBARIBCAPTION",
+                "CONFIG_LIBARIBB24", "CONFIG_LIBPLACEBO", "CONFIG_LIBZIMG", "CONFIG_LIBSOXR", "CONFIG_LIBJXL",
+                "CONFIG_OPENSSL", "CONFIG_AVISYNTH", "CONFIG_VAPOURSYNTH", "CONFIG_AMF", "CONFIG_LIBVPL",
+                "CONFIG_FFNVCODEC", "CONFIG_NVENC", "CONFIG_NVDEC", "CONFIG_CUDA_LLVM", "CONFIG_VULKAN",
+                "CONFIG_LIBVMAF", "CONFIG_GMP", "CONFIG_LIBCURL", "CONFIG_FREI0R", "CONFIG_LADSPA",
+                "CONFIG_OPENCL", "CONFIG_LIBVIDSTAB", "CONFIG_LIBQRENCODE", "CONFIG_LIBQUIRC",
+                "CONFIG_CHROMAPRINT", "CONFIG_LIBRIST", "CONFIG_LIBZMQ", "CONFIG_LIBRABBITMQ",
+                "CONFIG_LIBCACA", "CONFIG_LIBCDIO", "CONFIG_LIBFLITE", "CONFIG_LV2", "CONFIG_CAIRO",
+                "CONFIG_LIBLENSFUN", "CONFIG_LIBRSVG", "CONFIG_LIBOPENCOLORIO", "CONFIG_WHISPER",
+            )
+            gpl_config_mak = Path(tmp) / "config-gpl.mak"
+            gpl_config_mak.write_text(
+                "CC=x86_64-w64-mingw32-clang\n"
+                "CFLAGS=-O3 -flto=thin -mguard=cf\n"
+                f"FFMPEG_CONFIGURATION={' '.join(opts)}\n"
+                + "".join(f"{k}=yes\n" for k in cfg_yes),
+                encoding="utf-8",
+            )
+
+            mingw = Path(tmp) / "mingw"
+            (mingw / "lib").mkdir(parents=True, exist_ok=True)
+            (mingw / "lib" / "libx265_main12.a").write_bytes(b"!<arch>\n")
+
+            pass_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "verify_build.py"),
+                    "--stage-dir", str(stage),
+                    "--license", "gpl",
+                    "--package", "ffmpeg",
+                    "--config-mak", str(gpl_config_mak),
+                    "--mingw-prefix", str(mingw),
+                    "--expect-wave3",
+                    "--allow-opencl",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(pass_res.returncode, 0, pass_res.stdout + "\n" + pass_res.stderr)
+
+            for bad_line in (
+                "FFMPEG_CONFIGURATION=--enable-gpl --enable-version3 --enable-nonfree\n",
+                "CONFIG_LIBFDK_AAC=yes\n",
+                "CONFIG_LIBFDK_XHE_AAC=yes\n",
+                "CONFIG_LIBMPEGHDEC=yes\n",
+            ):
+                bad_mak = Path(tmp) / "config-bad.mak"
+                bad_mak.write_text(f"CC=x86_64-w64-mingw32-clang\n{bad_line}", encoding="utf-8")
+                fail_res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "scripts" / "verify_build.py"),
+                        "--stage-dir", str(stage),
+                        "--license", "gpl",
+                        "--package", "ffmpeg",
+                        "--config-mak", str(bad_mak),
+                        "--mingw-prefix", str(mingw),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_res.returncode, 0, f"Leak check unexpectedly passed for: {bad_line}")
+
+    def test_verify_build_mpv_curated_shaders_pass_and_leak_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = create_compliant_mpv_stage(Path(tmp) / "mpv-gpl-win64-clang-x86-64-v3-cfg-20261206-0000")
+
+            pass_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "verify_build.py"),
+                    "--stage-dir", str(stage),
+                    "--license", "gpl",
+                    "--package", "mpv",
+                    "--expect-curated-shaders",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(pass_res.returncode, 0, pass_res.stdout + "\n" + pass_res.stderr)
+
+            # Negative 1: unlicensed input_plus.lua
+            sdir = stage / "portable_config" / "scripts"
+            sdir.mkdir(parents=True, exist_ok=True)
+            lua = sdir / "input_plus.lua"
+            lua.write_text("-- illegal\n", encoding="utf-8")
+            bad1 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stage), "--license", "gpl", "--package", "mpv", "--expect-curated-shaders"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad1.returncode, 0)
+            lua.unlink()
+
+            # Negative 2: PlayKit directory
+            pk = stage / "portable_config" / "shaders" / "PlayKit"
+            pk.mkdir(parents=True, exist_ok=True)
+            bad2 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stage), "--license", "gpl", "--package", "mpv", "--expect-curated-shaders"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad2.returncode, 0)
+            pk.rmdir()
+
+            # Negative 3: active glsl-shaders in mpv.conf
+            (stage / "portable_config" / "mpv.conf").write_text('vo=gpu-next\nglsl-shaders="~~/shaders/AMD/CAS-scaled.glsl"\n', encoding="utf-8")
+            bad3 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stage), "--license", "gpl", "--package", "mpv", "--expect-curated-shaders"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad3.returncode, 0)
+
+    def test_check_updates_ci_check(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_updates  # type: ignore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe = root / "recipe"
+            (recipe / "toolchain" / "llvm").mkdir(parents=True, exist_ok=True)
+            (recipe / "toolchain" / "llvm" / "llvm.cmake").write_text('set(clang_version "23")\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(recipe), "init"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(recipe), "config", "user.name", "test"], check=True)
+            subprocess.run(["git", "-C", str(recipe), "config", "user.email", "test@local"], check=True)
+            subprocess.run(["git", "-C", str(recipe), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(recipe), "commit", "-m", "init"], check=True, stdout=subprocess.PIPE)
+            init_sha = subprocess.run(
+                ["git", "-C", str(recipe), "rev-parse", "--short=12", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+            fake_revs = [
+                ("ffmpeg", "master", "111111111111"),
+                ("mpv", "master", "222222222222"),
+                ("mpv-winbuild-cmake", "HEAD", init_sha),
+            ]
+            fake_urls = {
+                "ffmpeg": "https://git.ffmpeg.org/ffmpeg.git",
+                "mpv": "https://github.com/mpv-player/mpv.git",
+                "mpv-winbuild-cmake": "https://github.com/shinchiro/mpv-winbuild-cmake.git",
+            }
+            orig_query = check_updates.query_all_upstream
+            try:
+                check_updates.query_all_upstream = lambda _rd: (list(fake_revs), dict(fake_urls))
+                prev_json = root / "prev.json"
+                check_updates.save_snapshot(recipe, root / "empty-src", prev_json, repo_sha="sha111")
+
+                out1 = root / "out1.json"
+                check_updates.ci_check(recipe, prev_json, "sha111", out1)
+                self.assertFalse(json.loads(out1.read_text(encoding="utf-8"))["should_build"])
+
+                out2 = root / "out2.json"
+                check_updates.ci_check(recipe, prev_json, "sha222", out2)
+                self.assertTrue(json.loads(out2.read_text(encoding="utf-8"))["should_build"])
+
+                fake_revs[0] = ("ffmpeg", "master", "999999999999")
+                out3 = root / "out3.json"
+                check_updates.ci_check(recipe, prev_json, "sha111", out3)
+                d3 = json.loads(out3.read_text(encoding="utf-8"))
+                self.assertTrue(d3["should_build"])
+                self.assertEqual(d3["changed_packages"], ["ffmpeg"])
+            finally:
+                check_updates.query_all_upstream = orig_query
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

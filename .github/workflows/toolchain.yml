@@ -1,0 +1,107 @@
+name: Build Clang Toolchain Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: "Force rebuild without Docker layer cache"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 0 * * 0"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: toolchain-build
+  cancel-in-progress: false
+
+jobs:
+  build-toolchain:
+    name: Build LLVM/Clang + Dual Sysroot + Rust Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Configure 6 GB swapfile
+        run: |
+          sudo fallocate -l 6G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install host LLVM & MinGW build prerequisites
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gettext git mercurial subversion \
+            ninja-build cmake yasm nasm automake pkgconf libtool libtool-bin \
+            clang lld libc++1 libc++abi1 libc++-dev libc++abi-dev \
+            libgmp-dev libmpfr-dev libmpc-dev libgcrypt20-dev \
+            gperf ragel texinfo autopoint re2c asciidoc \
+            unzip p7zip-full zstd curl python3-pip python3-packaging \
+            libmimalloc2.0 libmimalloc-dev ca-certificates
+          python3 -m pip install --user --no-cache-dir --break-system-packages \
+            "meson>=1.3.0" mako jsonschema packaging
+          sudo ln -sf /bin/bash /bin/sh
+          git config --global user.name "ci-builder"
+          git config --global user.email "ci@local"
+          git config --global advice.detachedHead false
+
+      - name: Build Clang + dual MinGW-w64 sysroots (x86-64-v3 then x86-64) + Rust
+        run: |
+          export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+          bash scripts/build-toolchain.sh \
+            --out-dir /tmp/toolchain-out \
+            --work-dir /tmp/toolchain-work
+          df -h /
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          CLANG_VER="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-version.txt)"
+          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          DATE_TAG="$(date -u +%Y%m%d)"
+          echo "clang_ver=${CLANG_VER}" >> "$GITHUB_OUTPUT"
+          echo "image_name=ghcr.io/${REPO_LOWER}/toolchain" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push toolchain Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.toolchain
+          build-contexts: |
+            toolchain=/tmp/toolchain-out
+          push: true
+          no-cache: ${{ inputs.no_cache == true }}
+          tags: |
+            ${{ steps.meta.outputs.image_name }}:latest
+            ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}
+            ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}-${{ steps.meta.outputs.date_tag }}
