@@ -39,10 +39,14 @@ jobs:
 
       - name: Configure 6 GB swapfile
         run: |
-          sudo fallocate -l 6G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          swapon --show || true
+          if [[ ! -f /swapfile-ci ]]; then
+            sudo fallocate -l 6G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=6144 status=none
+            sudo chmod 600 /swapfile-ci
+            sudo mkswap /swapfile-ci
+            sudo swapon /swapfile-ci
+          fi
+          swapon --show
           free -h
 
       - name: Install host LLVM & MinGW build prerequisites
