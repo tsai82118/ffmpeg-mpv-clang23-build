@@ -114,6 +114,86 @@ trap on_exit EXIT
 
 log() { printf '\n==> [ci:%s:%s] %s\n' "$LICENSE" "$GCC_ARCH" "$*"; }
 
+relocate_clang_symlinks() {
+    local bin_dir="$1"
+    python3 - "$bin_dir" <<'FIXSYM'
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+bdir = Path(sys.argv[1])
+if not bdir.is_dir():
+    sys.exit(0)
+
+fixed = 0
+for p in sorted(bdir.iterdir()):
+    if not p.is_symlink():
+        continue
+    target = os.readlink(p)
+    m = re.match(r'^.*/clang_root[^/]*/bin/([^/]+)$', target)
+    cand_name = m.group(1) if m else (Path(target).name if not p.exists() else "")
+    if cand_name and (bdir / cand_name).exists() and target != cand_name:
+        p.unlink()
+        p.symlink_to(cand_name)
+        fixed += 1
+
+pkgconf_bin = shutil.which("pkgconf") or shutil.which("pkg-config")
+if pkgconf_bin:
+    for wrapper_name in ("x86_64-w64-mingw32-pkgconf", "x86_64-w64-mingw32-pkg-config"):
+        wp = bdir / wrapper_name
+        if wp.is_symlink() and not wp.exists():
+            wp.unlink()
+            wp.symlink_to(pkgconf_bin)
+            fixed += 1
+        elif not wp.exists():
+            wp.symlink_to(pkgconf_bin)
+            fixed += 1
+
+if fixed:
+    print(f"  [ci] Relocated/repaired {fixed} toolchain symlink(s) in {bdir}")
+FIXSYM
+}
+
+dump_failed_logs() {
+    local bdir="$1"
+    python3 - "$bdir" <<'DUMPLOG'
+import os
+import sys
+from pathlib import Path
+
+bdir = Path(sys.argv[1])
+if not bdir.is_dir():
+    sys.exit(0)
+
+candidates = []
+for p in bdir.rglob("*"):
+    if not p.is_file():
+        continue
+    name = p.name
+    if (
+        name.endswith(("-configure-out.log", "-configure-err.log", "-build-out.log", "-build-err.log", "-install-out.log", "-install-err.log"))
+        or name == "meson-log.txt"
+    ):
+        try:
+            candidates.append((p.stat().st_mtime, p))
+        except OSError:
+            pass
+
+candidates.sort(reverse=True)
+for _mtime, lp in candidates[:4]:
+    print(f"\n--- Tail of {lp} ---")
+    try:
+        lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        print(f"(unable to read: {exc})")
+        continue
+    for ln in lines[-80:]:
+        print(ln)
+DUMPLOG
+}
+
 REPO_DIR="$WORK_DIR/mpv-winbuild-cmake"
 SRC_DIR="$WORK_DIR/src"
 BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"
@@ -179,6 +259,8 @@ export CLANG_ROOT
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export PATH="$CLANG_ROOT/bin:$PATH"
 
+relocate_clang_symlinks "$CLANG_ROOT/bin"
+
 # Verify prebuilt toolchain completeness before touching packages
 if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
     || [[ ! -x "$CLANG_ROOT/bin/clang++" ]] \
@@ -191,6 +273,13 @@ if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
     echo "ERROR: Prebuilt toolchain verification failed for Clang ${CLANG_VER} (${GCC_ARCH})" >&2
     exit 1
 fi
+for cross_bin in x86_64-w64-mingw32-ar x86_64-w64-mingw32-ranlib x86_64-w64-mingw32-strip x86_64-w64-mingw32-windres x86_64-w64-mingw32-dlltool x86_64-w64-mingw32-pkgconf; do
+    if [[ ! -x "$CLANG_ROOT/bin/$cross_bin" ]]; then
+        echo "ERROR: Broken or missing cross tool symlink: $CLANG_ROOT/bin/$cross_bin" >&2
+        ls -la "$CLANG_ROOT/bin/$cross_bin" >&2 || true
+        exit 1
+    fi
+done
 
 log "Using prebuilt LLVM/Clang: $("$CLANG_ROOT/bin/clang" --version | head -n1)"
 
@@ -258,7 +347,11 @@ cmake -G Ninja \
 
 log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
-ninja -C "$BUILD_DIR" -j "$JOBS" mpv
+if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv; then
+    stop_ci_heartbeat
+    dump_failed_logs "$BUILD_DIR"
+    exit 1
+fi
 stop_ci_heartbeat
 CCACHE_DIR="$MINGW_PREFIX/ccache" ccache -s 2>/dev/null || true
 

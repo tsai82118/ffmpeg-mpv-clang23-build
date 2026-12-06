@@ -59,7 +59,9 @@ trap 'stop_ci_heartbeat' EXIT
 relocate_clang_symlinks() {
     local bin_dir="$1"
     python3 - "$bin_dir" <<'FIXSYM'
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -67,18 +69,27 @@ bdir = Path(sys.argv[1])
 if not bdir.is_dir():
     sys.exit(0)
 fixed = 0
-for p in bdir.iterdir():
+for p in sorted(bdir.iterdir()):
     if p.is_symlink():
-        target = str(p.readlink())
+        target = os.readlink(p)
         m = re.match(r'^.*/clang_root[^/]*/bin/([^/]+)$', target)
-        if m:
-            new_target = bdir / m.group(1)
-            if new_target.exists() and str(new_target) != target:
-                p.unlink()
-                p.symlink_to(new_target)
-                fixed += 1
+        cand_name = m.group(1) if m else (Path(target).name if not p.exists() else "")
+        if cand_name and (bdir / cand_name).exists() and target != cand_name:
+            p.unlink()
+            p.symlink_to(cand_name)
+            fixed += 1
+
+pkgconf_bin = shutil.which("pkgconf") or shutil.which("pkg-config")
+if pkgconf_bin:
+    for wrapper_name in ("x86_64-w64-mingw32-pkgconf", "x86_64-w64-mingw32-pkg-config"):
+        wp = bdir / wrapper_name
+        if (wp.is_symlink() and not wp.exists()) or not wp.exists():
+            if wp.is_symlink():
+                wp.unlink()
+            wp.symlink_to(pkgconf_bin)
+            fixed += 1
 if fixed:
-    print(f"  Relocated {fixed} cached toolchain symlink(s) to {bdir}")
+    print(f"  Relocated {fixed} cached toolchain symlink(s) to relative targets in {bdir}")
 FIXSYM
 }
 
@@ -216,6 +227,8 @@ if [[ ! -f "$BUILTINS_A" ]]; then
     echo "ERROR: Missing compiler-rt builtins archive: $BUILTINS_A" >&2
     exit 1
 fi
+
+relocate_clang_symlinks "$CLANG_ROOT/bin"
 
 # 3. Rust + targets + cargo-c
 if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" ]]; then

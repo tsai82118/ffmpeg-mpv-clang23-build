@@ -342,6 +342,10 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn("ci_heartbeat.sh", sh_txt)
             self.assertIn("start_ci_heartbeat", sh_txt)
             self.assertIn("stop_ci_heartbeat", sh_txt)
+            self.assertIn("relocate_clang_symlinks", sh_txt)
+            self.assertIn("p.symlink_to(cand_name)", sh_txt)
+        ci_txt = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        self.assertIn("dump_failed_logs", ci_txt)
         for p in lf_paths:
             self.assertTrue(p.is_file(), f"Expected file missing: {p}")
             raw = p.read_bytes()
