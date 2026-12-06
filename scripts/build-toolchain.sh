@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 OUT_DIR="/opt/toolchain"
 WORK_DIR="/tmp/toolchain-work"
 JOBS="$(nproc)"
 SEED_CACHE_DIR=""
+HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 CLEANUP=1
 
 show_help() {
@@ -21,6 +26,8 @@ Options:
   --jobs <N>              Parallel ninja jobs                     [nproc]
   --seed-cache-dir <dir>  Optional folder with prebuilt .tar.zst  [none]
                           toolchain archives to skip compilation
+  --heartbeat <sec>       VM/sub-build monitor interval seconds    [90]
+                          (0 disables background monitor)
   --no-cleanup            Keep --work-dir after completion
   -h, --help              Show this help and exit
 EOF
@@ -32,6 +39,7 @@ while [[ $# -gt 0 ]]; do
         --work-dir) WORK_DIR="$2"; shift 2 ;;
         --jobs) JOBS="$2"; shift 2 ;;
         --seed-cache-dir) SEED_CACHE_DIR="$2"; shift 2 ;;
+        --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
         --no-cleanup) CLEANUP=0; shift ;;
         -h|--help) show_help; exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -39,6 +47,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 log() { printf '\n==> [toolchain] %s\n' "$*"; }
+
+if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
+    source "$SCRIPT_DIR/ci_heartbeat.sh"
+else
+    start_ci_heartbeat() { :; }
+    stop_ci_heartbeat() { :; }
+fi
+trap 'stop_ci_heartbeat' EXIT
 
 relocate_clang_symlinks() {
     local bin_dir="$1"
@@ -140,6 +156,7 @@ configure_arch() {
 }
 
 # 1. Host LLVM/Clang + LLD
+start_ci_heartbeat "$WORK_DIR" "$HEARTBEAT_INTERVAL" "toolchain"
 configure_arch "x86-64"
 if [[ ! -x "$CLANG_ROOT/bin/clang" || ! -x "$CLANG_ROOT/bin/clang++" || ! -x "$CLANG_ROOT/bin/ld.lld" ]]; then
     log "Building host LLVM/Clang ${CLANG_VER} + LLD (ninja llvm)"
@@ -224,6 +241,7 @@ if [[ ! -x "$CARGO_HOME/bin/cargo-cinstall" ]]; then
 fi
 
 # 4. Metadata markers
+stop_ci_heartbeat
 printf '%s\n' "$CLANG_VER" > "$OUT_DIR/clang-version.txt"
 printf '%s\n' "$RECIPE_COMMIT" > "$OUT_DIR/recipe-commit.txt"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT_DIR/built-utc.txt"

@@ -24,6 +24,7 @@ STAMP="$(date -u +%Y%m%d-%H%M%S)"
 JOBS="$(nproc)"
 REPO_URL="https://github.com/tsai82118/ffmpeg-mpv-clang23-build"
 REPO_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 SKIP_SMOKE=0
 
 show_help() {
@@ -54,6 +55,7 @@ Options:
   --jobs <N>                  Parallel ninja/make jobs              [nproc]
   --repo-url <url>            Corresponding-source repository URL
   --repo-sha <sha>            Repository commit SHA
+  --heartbeat <sec>           VM/sub-build monitor interval seconds [90]
   --skip-smoke                Skip Wine smoke tests during verify_build.py
   -h, --help                  Show this help and exit
 EOF
@@ -80,6 +82,7 @@ while [[ $# -gt 0 ]]; do
         --jobs) JOBS="$2"; shift 2 ;;
         --repo-url) REPO_URL="$2"; shift 2 ;;
         --repo-sha) REPO_SHA="$2"; shift 2 ;;
+        --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
         --skip-smoke) SKIP_SMOKE=1; shift ;;
         -h|--help) show_help; exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -96,10 +99,18 @@ case "$LICENSE" in
     *) echo "ERROR: Invalid --license '$LICENSE' (expected gpl or nonfree)" >&2; exit 2 ;;
 esac
 
-cleanup_permissions() {
+if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
+    source "$SCRIPT_DIR/ci_heartbeat.sh"
+else
+    start_ci_heartbeat() { :; }
+    stop_ci_heartbeat() { :; }
+fi
+
+on_exit() {
+    stop_ci_heartbeat
     chmod -R a+rwX "$OUT_DIR" "$CCACHE_DIR" 2>/dev/null || true
 }
-trap cleanup_permissions EXIT
+trap on_exit EXIT
 
 log() { printf '\n==> [ci:%s:%s] %s\n' "$LICENSE" "$GCC_ARCH" "$*"; }
 
@@ -246,7 +257,10 @@ cmake -G Ninja \
     "${CMAKE_EXTRA[@]}"
 
 log "Building FFmpeg + mpv + dependencies (ninja mpv)"
+start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 ninja -C "$BUILD_DIR" -j "$JOBS" mpv
+stop_ci_heartbeat
+CCACHE_DIR="$MINGW_PREFIX/ccache" ccache -s 2>/dev/null || true
 
 # Snapshot exact upstream revisions
 REVISIONS_JSON="$WORK_DIR/revisions.json"

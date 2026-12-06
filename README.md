@@ -100,6 +100,8 @@ python.exe .\tests\test_offline.py
 
 ## 貢獻者與致謝 / Contributors & Credits
 
+詳細名單與分工請見 [`CONTRIBUTORS.md`](./CONTRIBUTORS.md)：
+
 - **Project Author & Maintainer:** [Peter Tsai (`@tsai82118`)](https://github.com/tsai82118)
-- **AI Co-Author & Engineering Assistant:** **Antigravity (Google DeepMind)** — CI/CD architecture, GPLv3 compliance overlays, curated shader license auditing, and cross-platform verification tooling
+- **AI Co-Author & Engineering Assistant:** **Antigravity (Google DeepMind)** — CI/CD architecture, GPLv3 compliance overlays, curated shader license auditing, live VM heartbeat telemetry, and cross-platform verification tooling
 - **Upstream Foundations:** [`shinchiro/mpv-winbuild-cmake`](https://github.com/shinchiro/mpv-winbuild-cmake), FFmpeg, mpv, LLVM/Clang, and the upstream GLSL shader authors

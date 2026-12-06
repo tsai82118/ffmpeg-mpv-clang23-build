@@ -53,6 +53,7 @@ RUN apt-get update -qq \
         ca-certificates \
         file \
         binutils \
+        procps \
         wine \
         xvfb \
     && python3 -m pip install --no-cache-dir --break-system-packages \

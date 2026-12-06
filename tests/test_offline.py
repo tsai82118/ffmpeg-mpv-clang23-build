@@ -327,8 +327,21 @@ class OfflineSuiteTests(unittest.TestCase):
             + list((REPO_ROOT / "scripts").glob("*.sh"))
             + list((REPO_ROOT / "tests").glob("*.py"))
             + list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
-            + [REPO_ROOT / "docker" / "Dockerfile.toolchain", REPO_ROOT / "README.md", REPO_ROOT / ".gitignore"]
+            + [
+                REPO_ROOT / "docker" / "Dockerfile.toolchain",
+                REPO_ROOT / "README.md",
+                REPO_ROOT / "CONTRIBUTORS.md",
+                REPO_ROOT / ".gitignore",
+            ]
         )
+        contrib_txt = (REPO_ROOT / "CONTRIBUTORS.md").read_text(encoding="utf-8")
+        self.assertIn("tsai82118", contrib_txt)
+        self.assertIn("Antigravity", contrib_txt)
+        for sh_name in ("build-toolchain.sh", "build-ci.sh"):
+            sh_txt = (REPO_ROOT / "scripts" / sh_name).read_text(encoding="utf-8")
+            self.assertIn("ci_heartbeat.sh", sh_txt)
+            self.assertIn("start_ci_heartbeat", sh_txt)
+            self.assertIn("stop_ci_heartbeat", sh_txt)
         for p in lf_paths:
             self.assertTrue(p.is_file(), f"Expected file missing: {p}")
             raw = p.read_bytes()
