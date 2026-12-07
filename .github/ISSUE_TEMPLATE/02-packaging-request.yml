@@ -1,6 +1,3 @@
-02-packaging-request.yml
-
-
 name: "建置配置／函式庫／著色器建議 / Build, Library or Shader Request"
 description: "提議新增或更新第三方依賴、調整 Clang 編譯參數、改善 CI／腳本或更新精選著色器清單。 / Propose dependency updates, Clang build configuration changes, CI or script improvements, or curated shader updates."
 title: "[Build Request]: "

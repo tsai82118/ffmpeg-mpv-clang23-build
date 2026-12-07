@@ -1,6 +1,3 @@
-01-toolchain-build-bug.yml
-
-
 name: "建置／編譯工具鏈問題回報 / Build & Toolchain Bug Report"
 description: "僅限本專案 Clang 23、編譯加固、連結、工具鏈、CI 與發行成品問題。上游軟體問題請使用對應的上游回報入口。 / For issues specific to this project's Clang 23 builds, hardening, linking, toolchain, CI, or release artifacts. Report upstream software bugs to their respective projects."
 title: "[Build/Toolchain]: "
