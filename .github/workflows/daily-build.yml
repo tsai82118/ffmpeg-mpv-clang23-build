@@ -147,6 +147,7 @@ jobs:
           key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: |
             ccache-clang23-${{ matrix.arch }}-
+          save-always: true
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4

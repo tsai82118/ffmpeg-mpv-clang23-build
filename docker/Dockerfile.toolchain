@@ -60,6 +60,9 @@ RUN apt-get update -qq \
         xsltproc \
         libxml2-utils \
         libglib2.0-dev-bin \
+        libltdl-dev \
+        autoconf-archive \
+        libgdk-pixbuf2.0-bin \
         python3-jinja2 \
         python3-yaml \
         python3-setuptools \

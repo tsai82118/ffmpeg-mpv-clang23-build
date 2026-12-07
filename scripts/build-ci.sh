@@ -222,36 +222,37 @@ if ninja_log is not None and ninja_log.is_file():
             add_candidate("FAILED TARGET", meson_log)
 
 # Priority 2: Unfinished step logs where matching stamp file does not exist
-pkg_root = bdir / "packages"
-all_logs: list[tuple[float, Path]] = []
-unfinished_logs: list[tuple[float, Path]] = []
-scan_root = pkg_root if pkg_root.is_dir() else bdir
-for p in scan_root.rglob("*"):
-    if not is_nonempty_file(p):
-        continue
-    name = p.name
-    matched_suffix = next((suf for suf in LOG_SUFFIXES if name.endswith(suf)), None)
-    if matched_suffix is None and name != "meson-log.txt":
-        continue
-    try:
-        mtime = p.stat().st_mtime
-    except OSError:
-        continue
-    all_logs.append((mtime, p))
-    if matched_suffix is not None:
-        base_stem = name[: -len("-out.log" if matched_suffix.endswith("-out.log") else "-err.log")]
-        if not (p.parent / base_stem).exists():
-            unfinished_logs.append((mtime, p))
-
-unfinished_logs.sort(key=lambda item: item[0], reverse=True)
-for _mtime, lp in unfinished_logs:
-    add_candidate("UNFINISHED STEP", lp)
-
-# Priority 3: Recent non-empty fallback only if Priority 1 & 2 found nothing
 if not selected:
-    all_logs.sort(key=lambda item: item[0], reverse=True)
-    for _mtime, lp in all_logs[:4]:
-        add_candidate("RECENT", lp)
+    pkg_root = bdir / "packages"
+    all_logs: list[tuple[float, Path]] = []
+    unfinished_logs: list[tuple[float, Path]] = []
+    scan_root = pkg_root if pkg_root.is_dir() else bdir
+    for p in scan_root.rglob("*"):
+        if not is_nonempty_file(p):
+            continue
+        name = p.name
+        matched_suffix = next((suf for suf in LOG_SUFFIXES if name.endswith(suf)), None)
+        if matched_suffix is None and name != "meson-log.txt":
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        all_logs.append((mtime, p))
+        if matched_suffix is not None:
+            base_stem = name[: -len("-out.log" if matched_suffix.endswith("-out.log") else "-err.log")]
+            if not (p.parent / base_stem).exists():
+                unfinished_logs.append((mtime, p))
+
+    unfinished_logs.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, lp in unfinished_logs:
+        add_candidate("UNFINISHED STEP", lp)
+
+    # Priority 3: Recent non-empty fallback only if Priority 1 & 2 found nothing
+    if not selected:
+        all_logs.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, lp in all_logs[:4]:
+            add_candidate("RECENT", lp)
 
 for tag, lp in selected[:8]:
     print(f"\n--- [{tag}] Tail of {lp} ---")
@@ -269,6 +270,7 @@ ensure_host_deps() {
     local missing_raw
     missing_raw="$(python3 - "$ENABLE_VMAF" <<'CHKDEPS'
 import importlib
+from pathlib import Path
 import shutil
 import sys
 
@@ -286,12 +288,17 @@ py_mod_to_apt = [
 bin_to_apt = [
     ("glib-mkenums", "libglib2.0-dev-bin"),
     ("glib-compile-resources", "libglib2.0-dev-bin"),
+    ("gdk-pixbuf-pixdata", "libgdk-pixbuf2.0-bin"),
     ("ps", "procps"),
     ("wget", "wget"),
     ("jq", "jq"),
     ("gawk", "gawk"),
     ("xsltproc", "xsltproc"),
     ("xmllint", "libxml2-utils"),
+]
+file_to_apt = [
+    ("/usr/share/aclocal/ltdl.m4", "libltdl-dev"),
+    ("/usr/share/aclocal/ax_check_compile_flag.m4", "autoconf-archive"),
 ]
 if enable_vmaf:
     bin_to_apt.append(("xxd", "xxd"))
@@ -309,6 +316,10 @@ for mod, pkg in py_mod_to_apt:
 
 for cmd_name, pkg in bin_to_apt:
     if shutil.which(cmd_name) is None:
+        add_pkg(pkg)
+
+for fpath, pkg in file_to_apt:
+    if not Path(fpath).is_file():
         add_pkg(pkg)
 
 print(" ".join(missing))
@@ -332,6 +343,11 @@ CHKDEPS
 
     if ! python3 -c 'import jinja2, mako, jsonschema, yaml, packaging, setuptools, docutils, lxml'; then
         echo "ERROR: Required Python build modules failed import verification." >&2
+        exit 1
+    fi
+
+    if [[ ! -f /usr/share/aclocal/ltdl.m4 ]]; then
+        echo "ERROR: Missing /usr/share/aclocal/ltdl.m4 (libltdl-dev) required by libffi autoreconf." >&2
         exit 1
     fi
 }
@@ -495,11 +511,12 @@ log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
+    CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
     dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
     exit 1
 fi
 stop_ci_heartbeat
-CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
+CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
 
 # Snapshot exact upstream revisions
 REVISIONS_JSON="$WORK_DIR/revisions.json"

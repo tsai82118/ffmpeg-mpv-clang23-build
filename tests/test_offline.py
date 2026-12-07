@@ -352,6 +352,9 @@ class OfflineSuiteTests(unittest.TestCase):
             "python3-docutils",
             "python3-lxml",
             "libglib2.0-dev-bin",
+            "libltdl-dev",
+            "autoconf-archive",
+            "libgdk-pixbuf2.0-bin",
             "gawk",
             "perl",
             "wget",
@@ -367,6 +370,10 @@ class OfflineSuiteTests(unittest.TestCase):
             "ensure_host_deps",
             "python3-jinja2",
             "libglib2.0-dev-bin",
+            "libltdl-dev",
+            "/usr/share/aclocal/ltdl.m4",
+            "autoconf-archive",
+            "libgdk-pixbuf2.0-bin",
             "NINJA_LOG=",
             'dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"',
         ):
@@ -447,6 +454,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertNotIn("`ffmpeg.exe`", line, "Unescaped backticks inside double-quoted echo")
         self.assertIn("--license gpl", daily_yml)
         self.assertNotIn("--license nonfree", daily_yml)
+        self.assertIn("save-always: true", daily_yml)
         self.assertIn("-Package ffmpeg -AllowOpenCL", daily_yml)
         self.assertIn("-Package mpv -ExpectCuratedShaders", daily_yml)
         self.assertIn("rows[14:]", daily_yml)
