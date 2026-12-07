@@ -31,7 +31,7 @@
 
 ## 發佈產物設計 / Release Artifacts
 
-每次建置皆於 GitHub Releases（含日期標籤 `build-YYYYMMDD-HHMM` 與滾動更新 `latest`）產出兩組**各自獨立**的壓縮包，支援 `x86-64`（相容所有 x64 CPU）與 `x86-64-v3`（Haswell+ / Zen+，含 AVX2 / BMI2 / FMA 指令集優化）：
+每次建置皆於 GitHub Releases（採日期標籤 `build-YYYYMMDD-HHMM` 並直接標示為 GitHub `Latest`，不重複建立多餘複本；`/releases/latest` 自動指向最新版）產出兩組**各自獨立**的壓縮包，支援 `x86-64`（相容所有 x64 CPU）與 `x86-64-v3`（Haswell+ / Zen+，含 AVX2 / BMI2 / FMA 指令集優化）：
 
 | Package | Contents | Architecture Matrix |
 |---|---|---|
@@ -137,13 +137,13 @@
    ```powershell
    gh workflow run daily-build.yml -R tsai82118/ffmpeg-mpv-clang23-build -f force_build=true -f archs=both
    ```
-   之後排程會在每日 `02:00 UTC` 先執行 `check_updates.py --ci-check` 比對 `shinchiro/mpv-winbuild-cmake`、依賴 repo 與本倉庫 commit；僅當上游或建置配方有更新時才自動觸發完整建置、於 `windows-latest` 跑完 `Verify-WindowsBuild.ps1` 煙霧與合規檢查，並更新日期版與 `latest` Release（保留最新 14 份歷史日期發佈）。
+   之後排程會在每日 `02:00 UTC` 先執行 `check_updates.py --ci-check` 比對 `shinchiro/mpv-winbuild-cmake`、依賴 repo 與本倉庫 commit；僅當上游或建置配方有更新時才自動觸發完整建置、於 `windows-latest` 跑完 `Verify-WindowsBuild.ps1` 煙霧與合規檢查，並發佈最新日期版自動設為 `Latest` Release（保留最新 14 份歷史日期發佈）。
 
 ---
 
 ## 預編譯 Clang 23 工具鏈散佈與雲端 VM 使用指南 / Prebuilt Toolchain Distribution & Cloud VM Usage
 
-從零編譯整套 **LLVM/Clang 23 + 雙架構 MinGW-w64 sysroot + Rust** 需耗時約 **1 小時 20 分鐘** 並消耗大量記憶體／swap，極易在 **Google Colab 免費版（約 12.7 GB RAM）** 或一般免費雲端 VM 觸發 LLVM OOM。因此 `toolchain.yml` 會同步把編譯好的工具鏈打包為 `.tar.zst` 散佈於 GitHub Releases（標籤 `toolchain-latest` 與日期標籤 `toolchain-llvm23-YYYYMMDD`，皆設定為 non-latest 以免覆蓋 FFmpeg/mpv `latest` 標籤）。
+從零編譯整套 **LLVM/Clang 23 + 雙架構 MinGW-w64 sysroot + Rust** 需耗時約 **1 小時 20 分鐘** 並消耗大量記憶體／swap，極易在 **Google Colab 免費版（約 12.7 GB RAM）** 或一般免費雲端 VM 觸發 LLVM OOM。因此 `toolchain.yml` 會同步把編譯好的工具鏈打包為 `.tar.zst` 散佈於 GitHub Releases（統一以滾動標籤 `toolchain-latest` 發佈並設為 non-latest 以免覆蓋 FFmpeg/mpv 的 `Latest` 標籤；各日期快照保留於 GHCR `:llvm23-YYYYMMDD`）。
 
 > **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。
 

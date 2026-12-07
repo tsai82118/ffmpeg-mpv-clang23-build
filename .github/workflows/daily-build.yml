@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/prev
-          gh release download latest -R "${{ github.repository }}" -p "revisions.json" -D /tmp/prev || true
+          gh release download -R "${{ github.repository }}" -p "revisions.json" -D /tmp/prev || true
 
       - name: Evaluate upstream deltas and matrix
         id: eval
@@ -276,6 +276,13 @@ jobs:
           {
             printf '%s\n' '## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GNU GPL-3.0-or-later)'
             printf '\n'
+            printf '%s\n' '### 繁體中文簡明說明 (zh-TW)'
+            printf '%s\n' '- **壓縮包內容：** `ffmpeg-*.zip`（含 `ffmpeg.exe` / `ffprobe.exe` / `ffplay.exe`）與 `mpv-*.zip`（含 `mpv.exe` / `mpv.com`、25 支授權稽核 GLSL 著色器與乾淨預設設定，不主動開啟重型濾鏡）。'
+            printf '%s\n' '- **架構選擇與 `x86-64-v3` 硬體前提：** 現代 CPU（Intel 第 4 代 Haswell 2013+ 且含 AVX2，或 AMD Excavator 2015 / Ryzen Zen 1+，Windows 10/11 x64）建議下載 **`x86-64-v3`**；若為舊 CPU、無 AVX2 的 Pentium/Celeron/Atom 或執行出現 `0xC000001D`（非法指令），請改抓通用 **`x86-64`** 版。'
+            printf '%s\n' '- **授權與專利提醒：** 二進位檔預期有效授權為 `GNU GPL-3.0-or-later`（不含 non-free 元件；25 支著色器為 GPLv3 §5 獨立聚合資源，維持原上游授權）；本發佈不授予 H.264/HEVC/VVC/LCEVC 第三方專利授權，詳見壓縮包內 `THIRD_PARTY_LICENSES.md` 與 `revisions.json`。'
+            printf '\n'
+            printf '%s\n' '---'
+            printf '\n'
             printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
             printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
             printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
@@ -299,7 +306,7 @@ jobs:
           } > /tmp/release-notes.md
           ls -lh "$ASSETS"
 
-      - name: Create dated release and update rolling latest
+      - name: Publish dated release as Latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -309,16 +316,8 @@ jobs:
           gh release create "$TAG" /tmp/release-assets/* \
             -R "${{ github.repository }}" \
             --target "main" \
-            --latest=false \
-            --title "Clang 23 GPLv3 Build (${STAMP})" \
-            --notes-file /tmp/release-notes.md
-
-          gh release delete latest -R "${{ github.repository }}" --cleanup-tag -y || true
-          gh release create latest /tmp/release-assets/* \
-            -R "${{ github.repository }}" \
-            --target "main" \
             --latest \
-            --title "Latest Clang 23 GPLv3 Build (${STAMP})" \
+            --title "Clang 23 GPLv3 Build (${STAMP})" \
             --notes-file /tmp/release-notes.md
 
       - name: Prune dated releases beyond newest 14

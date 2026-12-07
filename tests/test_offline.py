@@ -511,6 +511,12 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
         self.assertIn("    permissions:\n      contents: write", daily_yml)
         self.assertIn("    permissions:\n      contents: write\n      packages: write", toolchain_yml)
+        self.assertIn("gh release download -R", daily_yml)
+        self.assertNotIn("gh release download latest", daily_yml)
+        self.assertNotIn("gh release create latest", daily_yml)
+        self.assertNotIn('RELEASE_TAG="toolchain-llvm', toolchain_yml)
+        self.assertIn("繁體中文簡明說明 (zh-TW)", daily_yml)
+        self.assertIn("繁體中文簡明說明 (zh-TW)", toolchain_yml)
 
         bt_txt = (REPO_ROOT / "scripts" / "build-toolchain.sh").read_text(encoding="utf-8")
         self.assertIn("toolchain-llvm${CLANG_VER}-rustup.tar.zst", bt_txt)
