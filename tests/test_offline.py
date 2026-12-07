@@ -505,6 +505,12 @@ class OfflineSuiteTests(unittest.TestCase):
             "LICENSES-toolchain/",
         ):
             self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
+        self.assertIn('--target "main"', daily_yml)
+        self.assertIn('--target "main"', toolchain_yml)
+        self.assertNotIn('--target "${{ github.sha }}"', daily_yml)
+        self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
+        self.assertIn("    permissions:\n      contents: write", daily_yml)
+        self.assertIn("    permissions:\n      contents: write\n      packages: write", toolchain_yml)
 
         bt_txt = (REPO_ROOT / "scripts" / "build-toolchain.sh").read_text(encoding="utf-8")
         self.assertIn("toolchain-llvm${CLANG_VER}-rustup.tar.zst", bt_txt)

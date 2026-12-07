@@ -27,6 +27,9 @@ jobs:
     name: Build LLVM/Clang + Dual Sysroot + Rust Image
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -253,6 +256,7 @@ jobs:
             printf '\n'
             printf -- '- **Clang Version:** `LLVM/Clang %s`\n' "$CLANG_VER"
             printf -- '- **Built UTC:** `%s`\n' "${{ steps.meta.outputs.built_utc }}"
+            printf -- '- **Builder Commit:** `%s`\n' "${{ github.sha }}"
             printf -- '- **Upstream Recipe Commit:** `%s`\n' "${{ steps.meta.outputs.recipe_commit }}"
             printf -- '- **Host Requirement:** Ubuntu 24.04 LTS x86_64 or compatible (`glibc >= 2.39`, e.g. Google Colab Free, GitHub Actions `ubuntu-24.04`, WSL2 Ubuntu 24.04)\n'
             printf -- '- **GHCR Image:** `%s:llvm%s-%s`\n' "${{ steps.meta.outputs.image_name }}" "$CLANG_VER" "$DATE_TAG"
@@ -284,7 +288,7 @@ jobs:
           gh release delete "$RELEASE_TAG" -R "${{ github.repository }}" --cleanup-tag -y || true
           gh release create "$RELEASE_TAG" "$DIST"/* \
             -R "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
+            --target "main" \
             --latest=false \
             --title "LLVM/Clang ${CLANG_VER} Dual-Sysroot Toolchain (${DATE_TAG})" \
             --notes-file /tmp/toolchain-release-notes.md
@@ -292,7 +296,7 @@ jobs:
           gh release delete toolchain-latest -R "${{ github.repository }}" --cleanup-tag -y || true
           gh release create toolchain-latest "$DIST"/* \
             -R "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
+            --target "main" \
             --latest=false \
             --title "Latest Prebuilt LLVM/Clang ${CLANG_VER} Dual-Sysroot Toolchain (${DATE_TAG})" \
             --notes-file /tmp/toolchain-release-notes.md

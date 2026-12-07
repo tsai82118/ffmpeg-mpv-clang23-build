@@ -248,6 +248,8 @@ jobs:
     if: needs.check-updates.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -306,7 +308,7 @@ jobs:
           gh release delete "$TAG" -R "${{ github.repository }}" --cleanup-tag -y || true
           gh release create "$TAG" /tmp/release-assets/* \
             -R "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
+            --target "main" \
             --latest=false \
             --title "Clang 23 GPLv3 Build (${STAMP})" \
             --notes-file /tmp/release-notes.md
@@ -314,7 +316,7 @@ jobs:
           gh release delete latest -R "${{ github.repository }}" --cleanup-tag -y || true
           gh release create latest /tmp/release-assets/* \
             -R "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
+            --target "main" \
             --latest \
             --title "Latest Clang 23 GPLv3 Build (${STAMP})" \
             --notes-file /tmp/release-notes.md
