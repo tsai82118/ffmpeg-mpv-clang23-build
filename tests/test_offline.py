@@ -265,7 +265,23 @@ def create_compliant_mpv_stage(stage_dir: Path, clang_ver: str = "23") -> Path:
 
     lic_dir = stage_dir / "LICENSES" / "shaders"
     lic_dir.mkdir(parents=True, exist_ok=True)
-    (lic_dir / "SHADER_LICENSES_MANIFEST.md").write_text("# Shader Licenses Manifest\n", encoding="utf-8")
+    manifest_rows = [
+        "# Bundled mpv GLSL Shader Licenses",
+        "",
+        "- **GPLv3 Section 5 Aggregate Notice:** Separate runtime-loaded resources.",
+        "",
+        "| Shader (`portable_config/shaders/...`) | Upstream / Author | Revision / Tag | SPDX License | License Text File |",
+        "|---|---|---|---|---|",
+    ]
+    for spec in sync_mpv_shaders.OFFICIAL_MANIFEST:
+        manifest_rows.append(
+            f"| `{spec['TargetRel']}` | test | `rev1` | `{spec['License']}` | `mock.txt` |"
+        )
+    for rel in anime4k_rels:
+        manifest_rows.append(
+            f"| `{rel}` | bloc97/Anime4K | `v4.0.1` | `MIT` | `bloc97-Anime4K-MIT.txt` |"
+        )
+    (lic_dir / "SHADER_LICENSES_MANIFEST.md").write_text("\n".join(manifest_rows) + "\n", encoding="utf-8")
     for _o, _r, _b, lic_id, fname in sync_mpv_shaders.SHADER_REPO_LICENSES:
         (lic_dir / fname).write_text(f"{lic_id} License\n", encoding="utf-8")
     for gid, (lic_id, fname) in sync_mpv_shaders.GIST_LICENSE_FILES.items():
@@ -468,6 +484,14 @@ class OfflineSuiteTests(unittest.TestCase):
         for needle in ("x86-64-v3 Prerequisites", "AVX2", "Haswell", "STATUS_ILLEGAL_INSTRUCTION"):
             self.assertIn(needle, daily_yml, f"Missing x86-64-v3 prerequisite in daily-build.yml: {needle}")
         for needle in (
+            "GNU GPL-3.0-or-later",
+            "GPLv3 §5 aggregate",
+            "Corresponding Source (GPLv3 §6(d))",
+            "lcevc_dec",
+            "BSD-3-Clause-Clear",
+        ):
+            self.assertIn(needle, daily_yml, f"Missing licensing contract in daily-build.yml: {needle}")
+        for needle in (
             "contents: write",
             "repackage_only",
             "toolchain-latest",
@@ -475,6 +499,10 @@ class OfflineSuiteTests(unittest.TestCase):
             "toolchain-metadata.json",
             "--latest=false",
             "Extract existing GHCR :latest toolchain",
+            "bundle_toolchain_licenses.py",
+            "TOOLCHAIN_LICENSES.md",
+            "-licenses.tar.zst",
+            "LICENSES-toolchain/",
         ):
             self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
 
@@ -507,8 +535,17 @@ class OfflineSuiteTests(unittest.TestCase):
             "GUARD_CF",
             "ThinLTO",
             "repackage_only=true",
+            "Licensing, Redistribution & Patent Notice",
+            "GPL-3.0-only",
+            "GPL-3.0-or-later",
+            "Apache-2.0 WITH LLVM-exception",
+            "BSD-3-Clause-Clear",
+            "lcevc_dec",
+            "No Warranty",
+            "toolchain-llvm23-licenses.tar.zst",
         ):
             self.assertIn(needle, readme_txt, f"Missing expected section/keyword in README.md: {needle}")
+        self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
     def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -567,14 +604,51 @@ class OfflineSuiteTests(unittest.TestCase):
             for exe in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
                 make_minimal_pe64(stage / exe, guard_cf=True)
 
+            mock_src = Path(tmp) / "src"
+            (mock_src / "lcevcdec").mkdir(parents=True, exist_ok=True)
+            (mock_src / "lcevcdec" / "LICENSE.md").write_text("The Clear BSD License\n", encoding="utf-8")
+            (mock_src / "lcevcdec" / "COPYING").write_text(
+                "BSD-3-Clause-Clear\nLCEVCdec is a stand-alone project and is NOT A CONTRIBUTION to any other project.\n",
+                encoding="utf-8",
+            )
+            (mock_src / "vvenc").mkdir(parents=True, exist_ok=True)
+            (mock_src / "vvenc" / "LICENSE.txt").write_text("The Clear BSD License (VVenC)\n", encoding="utf-8")
+            (mock_src / "vvdec").mkdir(parents=True, exist_ok=True)
+            (mock_src / "vvdec" / "LICENSE.txt").write_text("The Clear BSD License (VVdeC)\n", encoding="utf-8")
+
             rev = stage / "revisions.json"
             rev.write_text(json.dumps({"clang_version": "23", "revisions": {"ffmpeg": "aaaa"}, "repo_urls": {}}), encoding="utf-8")
             subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts" / "bundle_licenses.py"), "--repo-license", str(REPO_ROOT / "LICENSE"), "--revisions", str(rev), "--out-dir", str(stage), "--package", "ffmpeg", "--license", "gpl", "--repo-sha", "abc"],
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bundle_licenses.py"),
+                    "--repo-license", str(REPO_ROOT / "LICENSE"),
+                    "--revisions", str(rev),
+                    "--out-dir", str(stage),
+                    "--package", "ffmpeg",
+                    "--license", "gpl",
+                    "--repo-sha", "abc",
+                    "--src-dir", str(mock_src),
+                ],
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+            lic_md = (stage / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
+            for needle in (
+                "GPL-3.0-or-later",
+                "GPL-3.0-only",
+                "BSD-3-Clause-Clear",
+                "NOT A CONTRIBUTION",
+                "legal@v-nova.com",
+                "Patent Notice",
+                "No Warranty",
+                "https://github.com/tsai82118/ffmpeg-mpv-clang23-build/tree/abc",
+                "/issues",
+            ):
+                self.assertIn(needle, lic_md, f"Missing license notice in THIRD_PARTY_LICENSES.md: {needle}")
+            for fname in ("lcevcdec-LICENSE.md", "lcevcdec-COPYING.txt", "vvenc-LICENSE.txt", "vvdec-LICENSE.txt"):
+                self.assertTrue((stage / "LICENSES" / "third-party" / fname).is_file(), f"Missing copied third-party license: {fname}")
 
             sys.path.insert(0, str(REPO_ROOT / "overlays"))
             import apply_wave3_parity  # type: ignore
@@ -633,6 +707,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 "CONFIG_LIBFDK_AAC=yes\n",
                 "CONFIG_LIBFDK_XHE_AAC=yes\n",
                 "CONFIG_LIBMPEGHDEC=yes\n",
+                "CONFIG_LIBNPP=yes\n",
             ):
                 bad_mak = Path(tmp) / "config-bad.mak"
                 bad_mak.write_text(f"CC=x86_64-w64-mingw32-clang\n{bad_line}", encoding="utf-8")
@@ -650,6 +725,27 @@ class OfflineSuiteTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(fail_res.returncode, 0, f"Leak check unexpectedly passed for: {bad_line}")
+
+            tp_lic = stage / "THIRD_PARTY_LICENSES.md"
+            tp_bak = tp_lic.read_text(encoding="utf-8")
+            tp_lic.unlink()
+            missing_doc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "verify_build.py"),
+                    "--stage-dir", str(stage),
+                    "--license", "gpl",
+                    "--package", "ffmpeg",
+                    "--config-mak", str(gpl_config_mak),
+                    "--mingw-prefix", str(mingw),
+                    "--expect-wave3",
+                    "--allow-opencl",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            tp_lic.write_text(tp_bak, encoding="utf-8")
+            self.assertNotEqual(missing_doc.returncode, 0, "Missing THIRD_PARTY_LICENSES.md must fail verification")
 
     def test_verify_build_mpv_curated_shaders_pass_and_leak_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -701,6 +797,22 @@ class OfflineSuiteTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(bad3.returncode, 0)
+            (stage / "portable_config" / "mpv.conf").write_text("vo=gpu-next\ngpu-api=auto\nhwdec=auto-safe\n", encoding="utf-8")
+
+            # Negative 4: disallowed or ambiguous shader SPDX cell in manifest
+            manifest_p = stage / "LICENSES" / "shaders" / "SHADER_LICENSES_MANIFEST.md"
+            orig_manifest = manifest_p.read_text(encoding="utf-8")
+            for bad_spdx in ("GPL-2.0-only", "SSPL", "UNLICENSED", "GPL-3.0"):
+                manifest_p.write_text(
+                    orig_manifest + f"| `bad/BadShader.glsl` | bad | `v1` | `{bad_spdx}` | `bad.txt` |\n",
+                    encoding="utf-8",
+                )
+                bad4 = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stage), "--license", "gpl", "--package", "mpv", "--expect-curated-shaders"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad4.returncode, 0, f"Manifest SPDX gate unexpectedly passed for {bad_spdx}")
 
     def test_check_updates_ci_check(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -735,7 +847,19 @@ class OfflineSuiteTests(unittest.TestCase):
             try:
                 check_updates.query_all_upstream = lambda _rd: (list(fake_revs), dict(fake_urls))
                 prev_json = root / "prev.json"
-                check_updates.save_snapshot(recipe, root / "empty-src", prev_json, repo_sha="sha111")
+                check_updates.save_snapshot(
+                    recipe,
+                    root / "empty-src",
+                    prev_json,
+                    repo_sha="sha111",
+                    repo_url="https://github.com/tsai82118/ffmpeg-mpv-clang23-build",
+                )
+                saved = json.loads(prev_json.read_text(encoding="utf-8"))
+                self.assertEqual(saved["repo_url"], "https://github.com/tsai82118/ffmpeg-mpv-clang23-build")
+                self.assertEqual(
+                    saved["repo_commit_url"],
+                    "https://github.com/tsai82118/ffmpeg-mpv-clang23-build/tree/sha111",
+                )
 
                 out1 = root / "out1.json"
                 check_updates.ci_check(recipe, prev_json, "sha111", out1)
@@ -753,6 +877,58 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertEqual(d3["changed_packages"], ["ffmpeg"])
             finally:
                 check_updates.query_all_upstream = orig_query
+
+    def test_bundle_toolchain_licenses_and_spdx_precision(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import sync_mpv_shaders  # type: ignore
+
+        allowed = {"MIT", "BSD-2-Clause", "LGPL-3.0-or-later"}
+        for item in sync_mpv_shaders.OFFICIAL_MANIFEST:
+            self.assertIn(item["License"], allowed, f"Non-exact or disallowed shader SPDX in manifest: {item}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = root / "toolchain"
+            work = root / "work"
+            for sub in ("clang_root_23/bin", "sysroot-x86-64-v3", "sysroot-x86-64"):
+                (tc / sub).mkdir(parents=True, exist_ok=True)
+            rust_doc = tc / "rustup" / ".rustup" / "toolchains" / "stable-x86_64" / "share" / "doc" / "rust"
+            rust_doc.mkdir(parents=True, exist_ok=True)
+            for rf in ("COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"):
+                (rust_doc / rf).write_text(f"Rust {rf}\n", encoding="utf-8")
+
+            (work / "src" / "llvm" / "llvm").mkdir(parents=True, exist_ok=True)
+            (work / "src" / "llvm" / "llvm" / "LICENSE.TXT").write_text("Apache-2.0 WITH LLVM-exception\n", encoding="utf-8")
+            (work / "mingw-w64").mkdir(parents=True, exist_ok=True)
+            (work / "mingw-w64" / "COPYING.MinGW-w64.txt").write_text("MinGW COPYING\n", encoding="utf-8")
+            (work / "mingw-w64" / "COPYING.MinGW-w64-runtime.txt").write_text("MinGW runtime COPYING\n", encoding="utf-8")
+            (work / "mingw-w64" / "DISCLAIMER").write_text("ZPL-2.1 Disclaimer\n", encoding="utf-8")
+            (work / "mingw-w64" / "DISCLAIMER.PD").write_text("Public Domain Disclaimer\n", encoding="utf-8")
+            (work / "cargo-c").mkdir(parents=True, exist_ok=True)
+            (work / "cargo-c" / "LICENSE").write_text("MIT License (cargo-c)\n", encoding="utf-8")
+            (work / "mimalloc").mkdir(parents=True, exist_ok=True)
+            (work / "mimalloc" / "LICENSE").write_text("MIT License (mimalloc)\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bundle_toolchain_licenses.py"),
+                    "--toolchain-dir", str(tc),
+                    "--work-dir", str(work),
+                    "--embed-into-subdirs",
+                    "--strict",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+
+            md = (tc / "LICENSES" / "TOOLCHAIN_LICENSES.md").read_text(encoding="utf-8")
+            for needle in ("NOT relicensed under GNU GPL-3.0", "Apache-2.0 WITH LLVM-exception", "MIT OR Apache-2.0", "ZPL-2.1"):
+                self.assertIn(needle, md)
+            for sub in ("clang_root_23", "sysroot-x86-64-v3", "sysroot-x86-64", "rustup"):
+                self.assertTrue((tc / sub / "LICENSES-toolchain" / "TOOLCHAIN_LICENSES.md").is_file(), f"Missing embedded manifest in {sub}")
+                self.assertTrue((tc / sub / "LICENSES-toolchain" / "llvm-LICENSE.txt").is_file(), f"Missing embedded llvm license in {sub}")
 
 
 if __name__ == "__main__":

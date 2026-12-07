@@ -259,8 +259,14 @@ if [[ ! -x "$CARGO_HOME/bin/cargo-cinstall" ]]; then
     fi
 fi
 
-# 4. Metadata markers
+# 4. Upstream toolchain license & notice bundle + Metadata markers
 stop_ci_heartbeat
+python3 "$SCRIPT_DIR/bundle_toolchain_licenses.py" \
+    --toolchain-dir "$OUT_DIR" \
+    --work-dir "$WORK_DIR" \
+    --fetch-upstream \
+    --embed-into-subdirs \
+    --strict
 printf '%s\n' "$CLANG_VER" > "$OUT_DIR/clang-version.txt"
 printf '%s\n' "$RECIPE_COMMIT" > "$OUT_DIR/recipe-commit.txt"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT_DIR/built-utc.txt"

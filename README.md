@@ -45,27 +45,55 @@
 | **`x86-64-v3`** *(推薦現代 CPU 使用)* | `AVX`, `AVX2`, `BMI1`, `BMI2`, `F16C`, `FMA`, `LZCNT`, `MOVBE`, `OSXSAVE`（含 `SSE`–`SSE4.2`） | **Intel Haswell（第 4 代 Core, 2013）+**<br>**AMD Excavator（2015）/ Ryzen Zen 1（2017）+**<br>需開啟 `OSXSAVE`（Windows 10 / 11 x64 或 Windows Server 2016+） | 部分無 AVX2 的 Pentium / Celeron / Atom 低階晶片及未透傳 AVX2 的虛擬機不適用；誤用會立刻以 `STATUS_ILLEGAL_INSTRUCTION` (`0xC000001D`) 崩潰 |
 | **`x86-64`** *(通用基準版)* | 標準 x86-64 (`SSE` / `SSE2`) | 幾乎所有 64 位元 x86 Windows 電腦與雲端 VM | 若執行 `x86-64-v3` 發生 `0xC000001D` 錯誤，請改用此版本 |
 
-### 授權邊界說明 / Licensing & GPLv3 Compliance
+### 授權邊界、再分發與專利聲明 / Licensing, Redistribution & Patent Notice
 
-- **Public GPLv3 Distribution (`--enable-gpl --enable-version3`, NO `--enable-nonfree`):**
-  本倉庫之公開發行版嚴格排除不具 GPL 再分發授權的元件（不含 `libfdk-aac`、`libfdk-xhe-aac` 與 `libmpeghdec`），並於 `scripts/verify_build.py` 與 `scripts/Verify-WindowsBuild.ps1` 內建防洩漏驗證門檻（若 `config.mak`、`-buildconf` 或 `-encoders`/`-decoders` 出現上述編解碼器立即判定失敗）。
-  若需個人私下自編 non-free 版本，建置腳本仍保留 `--license nonfree` 參數供本機開發測試使用（嚴禁公開散布）。
-- **OpenSSL 3.x + GPLv3 Compatibility:** 沿用上游 `shinchiro/mpv-winbuild-cmake` 的 OpenSSL 3.x（Apache-2.0），符合 FFmpeg `--enable-gpl --enable-version3 --enable-openssl` 相容規範。
-- **GPLv3 Section 6 Corresponding Source:** 每份壓縮包均隨附 [`LICENSE.txt`](./LICENSE)、`THIRD_PARTY_LICENSES.md` 與精確記錄 `mpv-winbuild-cmake` 及全數依賴 git commit SHA 的 `revisions.json`。
+本專案發佈物涵蓋四類性質不同的組件，其授權邊界各自獨立如下：
+
+#### 1. 專案建置腳本（Project Build Scripts — `GNU GPL-3.0-only`）
+- 除另有明文標示者外，本倉庫自行撰寫之建置腳本、CI 工作流程、Docker 組態及補丁配方（`scripts/`、`overlays/`、`docker/`、`.github/workflows/`）均依根目錄 [`LICENSE`](./LICENSE) 採 **GNU GPL-3.0**（`GPL-3.0-only`）授權。
+- 第三方原始碼、上游補丁及套件仍維持其各自原始授權；倉庫層級之授權不會覆蓋第三方材料之既有條款。
+
+#### 2. FFmpeg 與 mpv 二進位散佈包（Binary Distributions — `GNU GPL-3.0-or-later`）
+- 公開發行之 `ffmpeg-*.zip` 與 `mpv-*.zip`（內含 `.exe` / `.com`）採 `--enable-gpl --enable-version3`（相容 OpenSSL 3.x `Apache-2.0`），嚴格排除不可再散佈元件（不含 `libfdk-aac`、`libfdk-xhe-aac`、`libmpeghdec`、`libnpp`、`decklink`、`libndi-newtek`），整體預期有效授權為 **GNU GPL-3.0-or-later**（實際合併授權仍視編入並連結之全部第三方函式庫、靜態／動態連結方式與精確版本而定）。
+- **依賴稽核提醒：** README 所列套件清單僅供功能參考，不能替代實際依賴稽核；每次建置的精確組態與版本請以發佈包內 [`revisions.json`](./) 、`build-report-*.json` 及 `ffmpeg -buildconf` / `verify_build.py`（`Verify-WindowsBuild.ps1`）驗證結果為準。
+- **既有元件與未來引入防呆：**
+  - `libx265` 上游 `COPYING` 明定為 `GPL-2.0-or-later`（Debian 與 FFmpeg 官方皆依此認定可依第 3 條升級併入 GPLv3）。
+  - 日後新增依賴時，除維持現有 non-free 攔截閘門外，亦須排除 `GPL-2.0-only`、`SSPL`、`AGPL`、`CC-NC` 與 `UNLICENSED` 套件。
+  - 若需個人私下自編 non-free 版本，建置腳本仍保留 `--license nonfree` 參數（僅供本機個人測試，**嚴禁公開散布**）。
+
+#### 3. mpv 精選 25 支 GLSL 著色器（Curated GLSL Shaders — GPLv3 第 5 條聚合資源）
+- 隨附的 25 支 GLSL 著色器為純文字資源檔，僅於執行期由播放器／使用者另行載入，**並未靜態連結進 `mpv.exe`**，依 GNU GPLv3 第 5 條屬於獨立之**聚合（Aggregate）**資源，各自維持原上游授權（`MIT`、`BSD-2-Clause`、`LGPL-3.0-or-later`），**不因收錄於同一壓縮包而被重授權為 `GPL-3.0-only`/`GPL-3.0-or-later`**。
+- 完整逐檔授權表、版權聲明與 15 份上游授權／標頭全文隨附於發佈包內 `LICENSES/shaders/` 與 `SHADER_LICENSES_MANIFEST.md`。
+
+#### 4. 預編譯工具鏈散佈（Prebuilt Toolchain Distributions）
+- 另行於 `toolchain-latest` 標籤下散佈之 `.tar.zst` 與 GHCR 容器映像內含 **LLVM/Clang 23 + LLD + libc++ + compiler-rt**（`Apache-2.0 WITH LLVM-exception`）、**MinGW-w64**（`ZPL-2.1 AND MIT` 與 `Public Domain`）、**Rust / Cargo**（`MIT OR Apache-2.0`）、**cargo-c**（`MIT`）與 **mimalloc**（`MIT`）。
+- 上述工具鏈組件維持各自上游授權，**不因由本專案建置散佈而被重授權為 `GPL-3.0`**；上游完整授權條文、版權聲明、LLVM 例外條款與 NOTICE / DISCLAIMER 檔案均隨附於各工具鏈 `.tar.zst` 內的 `LICENSES-toolchain/`、獨立壓縮包 `toolchain-llvm23-licenses.tar.zst` 及 `TOOLCHAIN_LICENSES.md`。
+
+#### 5. 對應原始碼（Corresponding Source — GNU GPLv3 第 6(d) 條）
+- 每次公開發行之壓縮包皆隨附 [`LICENSE.txt`](./LICENSE)、`THIRD_PARTY_LICENSES.md` 與 `revisions.json`，精確記錄本倉庫該次建置之 **commit SHA / URL**（涵蓋 `overlays/` 全數補丁與建置配方）以及上游相依儲存庫之精確 commit SHA。
+- 依 GPLv3 第 6(d) 條，歷史發佈僅保留最新 **14** 份日期版以免留存無人維護之過期二進位檔；在二進位檔仍提供下載期間，對應原始碼參考皆維持可取得狀態，若任一第三方上游儲存庫發生 force-push、改名或移除導致連結失效，歡迎於 GitHub Issues 索取該版本原始碼快照。
+
+#### 6. 專利聲明與 `BSD-3-Clause-Clear` 組件（Patent Notice）
+- 本專案僅依各組件開源著作權授權提供軟體，**不授予亦不默示任何第三方技術之專利授權**。視訊與音訊編解碼標準及相關實作（包含但不限於 **H.264/AVC**、**H.265/HEVC**、**H.266/VVC** 與 **MPEG-5 LCEVC**）於特定司法管轄區可能涉及第三方標準必要專利（SEP）。
+- **VVenC / VVdeC / LCEVCdec 邊界：** 本建置納入之 Fraunhofer `libvvenc` / `libvvdec` 與 V-Nova `lcevc_dec` 採用 `BSD-3-Clause-Clear`（著作權與 GPLv3 二進位整合相容，但條文**明確排除任何明示或默示專利授權**）。其中 V-Nova `LCEVCdec` 特別規定其為獨立專案而非貢獻予他專案，整合時須完整保留 `BSD-3-Clause-Clear` 與其附加授權／無專利條款（不採納整合方授權），該等條文與上游 `LICENSE.md` / `COPYING` 均於發佈包內 `THIRD_PARTY_LICENSES.md` 與 `LICENSES/third-party/` 完整保留。
+- 下載者與商業使用／再散佈者須自行評估並向相關專利權人取得適用司法管轄區所需之一切專利授權。
+
+#### 7. 無擔保聲明（No Warranty）
+- 所有軟體均依其各自上游授權條款按「現狀（AS IS）」提供；除上游條款既有聲明外，本專案不提供任何額外品質保證、擔保或專利不侵權保證。
 
 ---
 
 ## mpv 精選 25 支着色器與使用說明 / Curated 25 GLSL Shaders for mpv
 
-為確保公開發行版完全合規，`mpv` 壓縮包僅預載經逐一核對授權的 **25 支精選升頻 / 銳化 / 去振鈴着色器**（`--mode Official --skip-input-plus --export-licenses-dir`），並附 14 份上游原始授權檔與 `LICENSES/shaders/SHADER_LICENSES_MANIFEST.md`：
+為確保公開發行版完全合規，`mpv` 壓縮包僅預載經逐一核對授權的 **25 支精選升頻 / 銳化 / 去振鈴着色器**（`--mode Official --skip-input-plus --export-licenses-dir`；屬於 GPLv3 §5 執行期獨立載入之聚合資源，維持各自原授權），並附完整上游授權／檔頭檔與 `LICENSES/shaders/SHADER_LICENSES_MANIFEST.md`：
 
-| Upstream Source | Shaders | Verified License |
+| Upstream Source | Shaders | Verified SPDX License |
 |---|---|---|
 | `bloc97/Anime4K` (`v4.0.1`) | 8 shaders (`Clamp_Highlights`, `Restore_CNN_{M,L}`, `Upscale_CNN_x2_{S,M,L}`, `AutoDownscalePre_x2/x4`) | `MIT` |
 | `Artoriuz` (`CfL_Prediction{,_Lite}`, `JointBilateral`, `PixelClipper`, `ArtCNN_C4F{16,32}`) | 6 shaders | `MIT` |
 | `agyild` Gists (`FSR`, `CAS-scaled`, `NVScaler`) | 3 shaders | `MIT` |
-| `funnyplanter/CuNNy` (`CuNNy-4x16-DS`, `CuNNy-4x16-DS-Q`) | 2 shaders | `LGPL-3.0` |
-| `igv/FSRCNN-TensorFlow` (`8-0-4-1`, `16-0-4-1`) | 2 shaders | `GPL-3.0` |
+| `funnyplanter/CuNNy` (`CuNNy-4x16-DS`, `CuNNy-4x16-DS-Q`) | 2 shaders | `LGPL-3.0-or-later` |
+| `igv/FSRCNN-TensorFlow` (`8-0-4-1`, `16-0-4-1`) | 2 shaders *(release `.glsl` headers: `LGPL-3.0-or-later`; training repo root `LICENSE`: `GPL-3.0-only`)* | `LGPL-3.0-or-later` |
 | `igv` Gists (`KrigBilateral`, `SSimSuperRes_RT`, `SSimDownscaler_RT`, `adaptive-sharpen_RT`) | 4 shaders (3× `LGPL-3.0-or-later`, 1× `BSD-2-Clause`) | `LGPL-3.0-or-later` / `BSD-2-Clause` |
 
 *(完整 25 支檔案、雜湊與授權全文請見發佈包內 `LICENSES/shaders/SHADER_LICENSES_MANIFEST.md` 與 `portable_config/SHADERS_CATALOG.md`。)*
@@ -124,6 +152,7 @@
 - `toolchain-llvm23-sysroot-x86-64-v3.tar.zst`：`-march=x86-64-v3` MinGW-w64 + `libc++` + `compiler-rt` sysroot（解壓至 `sysroot-x86-64-v3/`）
 - `toolchain-llvm23-sysroot-x86-64.tar.zst`：基準 `x86-64` MinGW-w64 + `libc++` + `compiler-rt` sysroot（解壓至 `sysroot-x86-64/`）
 - `toolchain-llvm23-rustup.tar.zst`：預裝 `x86_64-pc-windows-gnu`、`x86_64-pc-windows-gnullvm` 與 `cargo-c` 之 Rust 工具鏈（解壓至 `rustup/`）
+- `toolchain-llvm23-licenses.tar.zst` & `TOOLCHAIN_LICENSES.md`：完整上游工具鏈授權與 NOTICE 檔（亦已內嵌於各 `.tar.zst` 壓縮包內 `LICENSES-toolchain/`）
 - `SHA256SUMS-toolchain.txt` & `toolchain-metadata.json`：完整性校驗雜湊與版本資訊
 
 ### 方式一：使用 `scripts/fetch-toolchain.sh`（推薦用於 Google Colab / GitHub Actions / WSL2）

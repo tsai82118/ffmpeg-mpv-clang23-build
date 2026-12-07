@@ -181,10 +181,19 @@ jobs:
           rm -rf "$DIST"
           mkdir -p "$DIST"
 
+          python3 scripts/bundle_toolchain_licenses.py \
+            --toolchain-dir "$OUT" \
+            --work-dir /tmp/toolchain-work \
+            --fetch-upstream \
+            --embed-into-subdirs \
+            --strict
+          cp -f "$OUT/LICENSES/TOOLCHAIN_LICENSES.md" "$DIST/TOOLCHAIN_LICENSES.md"
+
           tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-host.tar.zst" -C "$OUT/clang_root_${CLANG_VER}" .
           tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-sysroot-x86-64-v3.tar.zst" -C "$OUT/sysroot-x86-64-v3" .
           tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-sysroot-x86-64.tar.zst" -C "$OUT/sysroot-x86-64" .
           tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-rustup.tar.zst" -C "$OUT/rustup" .
+          tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-licenses.tar.zst" -C "$OUT/LICENSES" .
 
           MAX_BYTES=$((1900 * 1024 * 1024))
           for f in "$DIST"/*.tar.zst; do
@@ -253,7 +262,13 @@ jobs:
             printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-sysroot-x86-64-v3.tar.zst\`: Prebuilt MinGW-w64 + libc++ + compiler-rt sysroot (\`-march=x86-64-v3\`)"
             printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-sysroot-x86-64.tar.zst\`: Prebuilt MinGW-w64 + libc++ + compiler-rt baseline sysroot (\`x86-64\`)"
             printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-rustup.tar.zst\`: Prebuilt Rust (\`x86_64-pc-windows-gnu\`, \`x86_64-pc-windows-gnullvm\`) + \`cargo-c\`"
+            printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-licenses.tar.zst\` & \`TOOLCHAIN_LICENSES.md\`: Verbatim upstream license texts, notices, and exceptions"
             printf '%s\n' '- `SHA256SUMS-toolchain.txt` & `toolchain-metadata.json`: Verification checksums and toolchain manifest'
+            printf '\n'
+            printf '%s\n' '### Upstream Licensing Notice (Not Relicensed Under GPL-3.0)'
+            printf '%s\n' '- The separately distributed toolchain archives (LLVM/Clang `Apache-2.0 WITH LLVM-exception`, MinGW-w64 `ZPL-2.1` / `MIT` / Public Domain, Rust/Cargo `MIT OR Apache-2.0`, `cargo-c` `MIT`, `mimalloc` `MIT`) remain governed solely by their respective upstream licenses and are **not** relicensed under GNU GPL-3.0.'
+            printf '%s\n' '- Verbatim upstream license texts, copyright notices, exceptions, and disclaimers are embedded in `LICENSES-toolchain/` inside each `.tar.zst` archive as well as in `TOOLCHAIN_LICENSES.md` and `toolchain-llvm'"${CLANG_VER}"'-licenses.tar.zst`.'
+            printf '%s\n' '- Provided AS IS without additional warranties or patent assurances.'
             printf '\n'
             printf '%s\n' '### Quick Download & Extract (Cloud VMs / Colab / CI)'
             printf '%s\n' '```bash'

@@ -550,7 +550,8 @@ CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CC
 REVISIONS_JSON="$WORK_DIR/revisions.json"
 python3 "$REPO_ROOT/scripts/check_updates.py" \
     --save "$REPO_DIR" "$SRC_DIR" "$REVISIONS_JSON" \
-    --repo-sha "$REPO_SHA"
+    --repo-sha "$REPO_SHA" \
+    --repo-url "$REPO_URL"
 
 # Stage TWO independent archives: ffmpeg and mpv
 STAGE_ROOT="$WORK_DIR/stage"
@@ -610,7 +611,8 @@ python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --package ffmpeg \
     --license "$LICENSE" \
     --repo-url "$REPO_URL" \
-    --repo-sha "$REPO_SHA"
+    --repo-sha "$REPO_SHA" \
+    --src-dir "$SRC_DIR"
 
 log "Staging mpv archive: $MPV_NAME"
 MPV_CAND_DIRS=()
@@ -649,9 +651,9 @@ from pathlib import Path
 text = """mpv Portable GLSL Shaders & Quick-Start Guide / mpv 可攜式着色器使用說明
 ========================================================================
 
-1. Pre-bundled Content (Redistributable Open-Source Shaders)
-   本發佈包已預設預載 25 支經嚴格授權稽核（MIT / BSD-2-Clause / LGPL-3.0 / GPL-3.0）
-   之精選升頻與畫質增強 GLSL 着色器，與各自原始授權全文：
+1. Pre-bundled Content (Redistributable Open-Source Shaders — GPLv3 Section 5 Aggregate)
+   本發佈包已預設預載 25 支經嚴格授權稽核（MIT / BSD-2-Clause / LGPL-3.0-or-later）
+   之精選升頻與畫質增強 GLSL 着色器，與各自原始授權全文；此等著色器為執行期外部載入之獨立文字資源（未靜態連結至 mpv.exe），維持各自原授權，不適用 GPL-3.0 傳染性：
    - Shaders:                  portable_config\\shaders\\ (25 .glsl files)
    - Per-file Licenses:        LICENSES\\shaders\\ (14 license .txt + SHADER_LICENSES_MANIFEST.md)
    - Shader Catalog & Presets: portable_config\\SHADERS_CATALOG.md
@@ -688,7 +690,8 @@ python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --package mpv \
     --license "$LICENSE" \
     --repo-url "$REPO_URL" \
-    --repo-sha "$REPO_SHA"
+    --repo-sha "$REPO_SHA" \
+    --src-dir "$SRC_DIR"
 
 # Verify both stages independently with verify_build.py
 FFMPEG_CONFIG_MAK="$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build/ffbuild/config.mak"

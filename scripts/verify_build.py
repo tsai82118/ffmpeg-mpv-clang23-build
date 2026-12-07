@@ -208,9 +208,39 @@ def verify_curated_shaders(stage_dir: Path) -> dict[str, object]:
     if len(lic_txts) < 10:
         raise RuntimeError(f"Expected >= 10 verbatim shader license .txt files under {shader_lic_dir}, found {len(lic_txts)}.")
 
+    allowed_spdx = {
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "LGPL-3.0-or-later",
+        "GPL-3.0-or-later",
+        "GPL-3.0-only",
+        "ISC",
+        "Apache-2.0",
+        "Zlib",
+    }
+    manifest_rows = 0
+    for raw_ln in manifest_p.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln.startswith("|"):
+            continue
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        if len(cells) < 5:
+            continue
+        if cells[0].startswith("---") or cells[0].startswith("Shader ("):
+            continue
+        spdx_cell = cells[3].strip("` ").strip()
+        if spdx_cell not in allowed_spdx:
+            raise RuntimeError(
+                f"Disallowed or ambiguous shader SPDX license in SHADER_LICENSES_MANIFEST.md: {spdx_cell!r}"
+            )
+        manifest_rows += 1
+    if manifest_rows == 0:
+        raise RuntimeError(f"No shader license table rows found in {manifest_p}")
+
     print(
         f"  [SHADERS OK] Verified 25 curated .glsl, clean mpv.conf, 4 config/catalog files, "
-        f"manifest + {len(lic_txts)} license .txt files (PlayKit & input_plus excluded)"
+        f"manifest ({manifest_rows} SPDX rows) + {len(lic_txts)} license .txt files (PlayKit & input_plus excluded)"
     )
     return {"GlslCount": len(glsl_files), "LicenseTxtCount": len(lic_txts), "CleanMpvConf": True}
 
@@ -317,6 +347,8 @@ def run_wine_smoke(stage_dir: Path, args: argparse.Namespace) -> dict:
                 forbidden_flags = [
                     "--enable-nonfree", "--enable-libfdk-aac",
                     "--enable-libfdk-xhe-aac", "--enable-libmpeghdec",
+                    "--enable-libnpp", "--enable-cuda-nvcc",
+                    "--enable-decklink", "--enable-libndi-newtek",
                 ]
                 leaked = [f for f in forbidden_flags if re.search(r"(?<!\S)" + re.escape(f) + r"(?!\S)", bc_text)]
                 if leaked:
@@ -628,6 +660,7 @@ def main() -> int:
                 forbidden_cfg = [
                     "CONFIG_NONFREE", "CONFIG_LIBFDK_AAC",
                     "CONFIG_LIBFDK_XHE_AAC", "CONFIG_LIBMPEGHDEC",
+                    "CONFIG_LIBNPP", "CONFIG_DECKLINK",
                 ]
                 leaked_cfg = [k for k in forbidden_cfg if cfg.get(k) in {"yes", "1"}]
                 if leaked_cfg:
@@ -700,6 +733,12 @@ def main() -> int:
                     raise RuntimeError(f"Expected #define X264_BIT_DEPTH 0 (8+10-bit) in {x264_hdr}, found {found_bd}")
                 x264_multilib_ok = True
                 print("  [HDR OK]  x264_config.h defines X264_BIT_DEPTH 0 (8+10-bit multilib)")
+
+        if args.license == "gpl" and args.package in ("ffmpeg", "mpv"):
+            for req_doc in ("LICENSE.txt", "THIRD_PARTY_LICENSES.md", "revisions.json"):
+                doc_p = stage_dir / req_doc
+                if not doc_p.is_file() or doc_p.stat().st_size == 0:
+                    raise RuntimeError(f"Missing required GPLv3 distribution notice/metadata file: {doc_p}")
 
         shaders_info: dict | None = None
         if args.expect_curated_shaders and args.package in ("combined", "mpv"):

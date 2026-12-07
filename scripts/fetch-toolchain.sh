@@ -191,6 +191,10 @@ done
 printf '%s\n' "$CLANG_VER" > "${OUT_DIR}/clang-version.txt"
 [[ -n "$BUILT_UTC" ]] && printf '%s\n' "$BUILT_UTC" > "${OUT_DIR}/built-utc.txt"
 [[ -n "$RECIPE_COMMIT" ]] && printf '%s\n' "$RECIPE_COMMIT" > "${OUT_DIR}/recipe-commit.txt"
+if [[ -d "${OUT_DIR}/clang_root_${CLANG_VER}/LICENSES-toolchain" ]]; then
+    rm -rf "${OUT_DIR}/LICENSES"
+    cp -a "${OUT_DIR}/clang_root_${CLANG_VER}/LICENSES-toolchain" "${OUT_DIR}/LICENSES"
+fi
 
 relocate_clang_symlinks() {
     local bin_dir="$1"

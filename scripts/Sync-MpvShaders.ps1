@@ -548,14 +548,14 @@ function Get-OfficialManifest {
             Id = 'FSRCNNX_x2_8-0-4-1'; Category = '超解析（寫實/通用 2x）'
             TargetRel = 'FSRCNNX/FSRCNNX_x2_8-0-4-1.glsl'; SourceKind = 'ReleaseAsset'
             Owner = 'igv'; Repo = 'FSRCNN-TensorFlow'; AssetName = 'FSRCNNX_x2_8-0-4-1.glsl'
-            License = 'GPL-3.0'; GpuTier = '內顯 iGPU / 入門獨顯'; Deps = 'LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）'
+            License = 'LGPL-3.0-or-later'; GpuTier = '內顯 iGPU / 入門獨顯'; Deps = 'LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）'
             Desc = '經典寫實/通用 2x CNN 亮度超解析（畫質自然、效能親民）'
         },
         @{
             Id = 'FSRCNNX_x2_16-0-4-1'; Category = '超解析（寫實/通用 2x）'
             TargetRel = 'FSRCNNX/FSRCNNX_x2_16-0-4-1.glsl'; SourceKind = 'ReleaseAsset'
             Owner = 'igv'; Repo = 'FSRCNN-TensorFlow'; AssetName = 'FSRCNNX_x2_16-0-4-1.glsl'
-            License = 'GPL-3.0'; GpuTier = '中高階獨顯'; Deps = 'LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）'
+            License = 'LGPL-3.0-or-later'; GpuTier = '中高階獨顯'; Deps = 'LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）'
             Desc = '16 特徵通道進階版 FSRCNNX 2x（細節比 8-0-4-1 更銳利豐富）'
         },
         @{
@@ -632,7 +632,7 @@ function Get-OfficialManifest {
             TargetRel = 'CuNNy/CuNNy-4x16-DS.glsl'; SourceKind = 'GitHubFile'
             Owner = 'funnyplanter'; Repo = 'CuNNy'; Branch = 'master'; RepoPath = 'mpv/ds/CuNNy-4x16-DS.glsl'
             RawUrl = 'https://raw.githubusercontent.com/funnyplanter/CuNNy/master/mpv/ds/CuNNy-4x16-DS.glsl'
-            License = 'LGPL-3.0'; GpuTier = '中階獨顯'; Deps = '需 vo=gpu-next；2x LUMA 帶降噪與銳化傾向'
+            License = 'LGPL-3.0-or-later'; GpuTier = '中階獨顯'; Deps = '需 vo=gpu-next；2x LUMA 帶降噪與銳化傾向'
             Desc = 'CuNNy 4層16通道去噪銳化動畫超分（D3D11 與 Vulkan 皆可用）'
         },
         @{
@@ -640,7 +640,7 @@ function Get-OfficialManifest {
             TargetRel = 'CuNNy/CuNNy-4x16-DS-Q.glsl'; SourceKind = 'GitHubFile'
             Owner = 'funnyplanter'; Repo = 'CuNNy'; Branch = 'master'; RepoPath = 'mpv/ds/dp4a/CuNNy-4x16-DS-Q.glsl'
             RawUrl = 'https://raw.githubusercontent.com/funnyplanter/CuNNy/master/mpv/ds/dp4a/CuNNy-4x16-DS-Q.glsl'
-            License = 'LGPL-3.0'; GpuTier = '中階獨顯（需 DP4A 硬體）'; Deps = '★ 必須搭配 vo=gpu-next 與 gpu-api=vulkan'
+            License = 'LGPL-3.0-or-later'; GpuTier = '中階獨顯（需 DP4A 硬體）'; Deps = '★ 必須搭配 vo=gpu-next 與 gpu-api=vulkan'
             Desc = 'CuNNy INT8 DP4A 加速版（支援 Vulkan DP4A 的顯卡速度大幅更快）'
         }
     )

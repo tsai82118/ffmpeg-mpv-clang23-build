@@ -93,7 +93,13 @@ def query_all_upstream(repo_dir: Path) -> tuple[list[tuple[str, str, str]], dict
     return results, repo_urls
 
 
-def save_snapshot(repo_dir: Path, src_dir: Path, out_json: Path, repo_sha: str = "") -> None:
+def save_snapshot(
+    repo_dir: Path,
+    src_dir: Path,
+    out_json: Path,
+    repo_sha: str = "",
+    repo_url: str = "",
+) -> None:
     results, repo_urls = query_all_upstream(repo_dir)
     revs: dict[str, str] = {}
     for name, _ref, sha in results:
@@ -112,6 +118,10 @@ def save_snapshot(repo_dir: Path, src_dir: Path, out_json: Path, repo_sha: str =
     }
     if repo_sha:
         payload["repo_sha"] = repo_sha
+    if repo_url:
+        payload["repo_url"] = repo_url
+        if repo_sha and repo_sha != "unknown":
+            payload["repo_commit_url"] = f"{repo_url.rstrip('/')}/tree/{repo_sha}"
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     print(f"[snapshot] Saved {len(revs)} upstream git revisions (clang {clang_ver}) to {out_json}")
@@ -253,8 +263,15 @@ def main() -> int:
         parser = argparse.ArgumentParser()
         parser.add_argument("--save", nargs=3, metavar=("REPO_DIR", "SRC_DIR", "OUT_JSON"), required=True)
         parser.add_argument("--repo-sha", default="")
+        parser.add_argument("--repo-url", default="")
         ns = parser.parse_args()
-        save_snapshot(Path(ns.save[0]), Path(ns.save[1]), Path(ns.save[2]), repo_sha=ns.repo_sha)
+        save_snapshot(
+            Path(ns.save[0]),
+            Path(ns.save[1]),
+            Path(ns.save[2]),
+            repo_sha=ns.repo_sha,
+            repo_url=ns.repo_url,
+        )
     elif mode == "--ci-check":
         parser = argparse.ArgumentParser()
         parser.add_argument("--ci-check", nargs=2, metavar=("REPO_DIR", "PREV_JSON"), required=True)

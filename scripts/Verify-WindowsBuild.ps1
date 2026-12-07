@@ -630,7 +630,29 @@ function Test-CuratedShadersBundle {
         throw "Expected >= 10 verbatim shader license .txt files under '$shaderLicDir', found $($licTxts.Count)."
     }
 
-    Write-Host ("  [SHADERS OK] Verified 25 curated .glsl, clean mpv.conf, 4 config/catalog files, manifest + {0} license .txt files (PlayKit & input_plus excluded)" -f $licTxts.Count) -ForegroundColor Green
+    $allowedSpdx = @(
+        'MIT', 'BSD-2-Clause', 'BSD-3-Clause',
+        'LGPL-3.0-or-later', 'GPL-3.0-or-later', 'GPL-3.0-only',
+        'ISC', 'Apache-2.0', 'Zlib'
+    )
+    $manifestRows = 0
+    foreach ($rawLn in [System.IO.File]::ReadAllLines($manifestPath)) {
+        $ln = $rawLn.Trim()
+        if (-not $ln.StartsWith('|')) { continue }
+        $cells = @($ln.Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+        if ($cells.Count -lt 5) { continue }
+        if ($cells[0].StartsWith('---') -or $cells[0].StartsWith('Shader (')) { continue }
+        $spdxCell = $cells[3].Trim('`', ' ')
+        if ($allowedSpdx -notcontains $spdxCell) {
+            throw "Disallowed or ambiguous shader SPDX license in SHADER_LICENSES_MANIFEST.md: '$spdxCell'"
+        }
+        $manifestRows++
+    }
+    if ($manifestRows -eq 0) {
+        throw "No shader license table rows found in $manifestPath"
+    }
+
+    Write-Host ("  [SHADERS OK] Verified 25 curated .glsl, clean mpv.conf, 4 config/catalog files, manifest ({0} SPDX rows) + {1} license .txt files (PlayKit & input_plus excluded)" -f $manifestRows, $licTxts.Count) -ForegroundColor Green
     return [ordered]@{
         GlslCount       = $glslFiles.Count
         LicenseTxtCount = $licTxts.Count
@@ -726,6 +748,15 @@ function Invoke-BuildVerification {
         Write-Host "  [HASH OK] Verified $sumsChecked binary hash(es) against SHA256SUMS.txt" -ForegroundColor Green
     }
 
+    if ($License -eq 'gpl' -and $Package -in @('ffmpeg', 'mpv')) {
+        foreach ($reqDoc in @('LICENSE.txt', 'THIRD_PARTY_LICENSES.md', 'revisions.json')) {
+            $docPath = Join-Path $dir $reqDoc
+            if (-not (Test-Path -LiteralPath $docPath -PathType Leaf) -or (Get-Item -LiteralPath $docPath).Length -eq 0) {
+                throw "Missing required GPLv3 distribution notice/metadata file: $docPath"
+            }
+        }
+    }
+
     # Checks 2-4: FFmpeg CLI / buildconf / registrations / smoke tests
     $versions = [ordered]@{}
     $compilerInfo = ''
@@ -763,7 +794,10 @@ function Invoke-BuildVerification {
         $flagsText = $bcRes.Lines -join ' '
 
         if ($License -eq 'gpl') {
-            $forbiddenFlags = @('--enable-nonfree', '--enable-libfdk-aac', '--enable-libfdk-xhe-aac', '--enable-libmpeghdec')
+            $forbiddenFlags = @(
+                '--enable-nonfree', '--enable-libfdk-aac', '--enable-libfdk-xhe-aac', '--enable-libmpeghdec',
+                '--enable-libnpp', '--enable-cuda-nvcc', '--enable-decklink', '--enable-libndi-newtek'
+            )
             $leakedFlags = @(foreach ($bf in $forbiddenFlags) {
                 if ($flagsText -match ('(?<!\S)' + [regex]::Escape($bf) + '(?!\S)')) { $bf }
             })

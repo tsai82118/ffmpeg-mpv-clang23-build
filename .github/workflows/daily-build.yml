@@ -272,12 +272,14 @@ jobs:
           (cd "$ASSETS" && sha256sum *.zip > SHA256SUMS.txt)
 
           {
-            printf '%s\n' '## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GPLv3)'
+            printf '%s\n' '## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GNU GPL-3.0-or-later)'
             printf '\n'
             printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
             printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
             printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
-            printf '%s\n' '- **License Variant:** `GPLv3` (`--enable-gpl --enable-version3`, redistributable; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`)'
+            printf '%s\n' '- **License Variant:** Intended effective binary license is `GNU GPL-3.0-or-later` (`--enable-gpl --enable-version3`, subject to all compiled/linked libraries; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`, `libnpp`, `decklink`, `libndi-newtek`). Project build scripts are `GPL-3.0-only`. The 25 bundled mpv GLSL shaders are runtime-loaded GPLv3 §5 aggregate resources retaining upstream `MIT` / `BSD-2-Clause` / `LGPL-3.0-or-later` licenses.'
+            printf -- '- **Corresponding Source (GPLv3 §6(d)):** Builder commit %s/tree/%s + bundled `revisions.json` & `THIRD_PARTY_LICENSES.md` (if any upstream link becomes unreachable while hosted, open an issue in this repo for a source snapshot).\n' "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
+            printf '%s\n' '- **Patent & Warranty Notice:** Provided AS IS under upstream copyright licenses with no patent license granted or implied (including H.264/AVC, H.265/HEVC, H.266/VVC, and MPEG-5 LCEVC). See `THIRD_PARTY_LICENSES.md` and `LICENSES/third-party/` for V-Nova `lcevc_dec` and Fraunhofer `libvvenc`/`libvvdec` `BSD-3-Clause-Clear` terms.'
             printf '%s\n' '- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`'
             printf '\n'
             printf '%s\n' '### Archives Included'

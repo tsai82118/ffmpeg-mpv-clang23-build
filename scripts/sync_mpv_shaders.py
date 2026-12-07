@@ -90,7 +90,7 @@ OFFICIAL_MANIFEST: list[dict[str, str]] = [
         "Owner": "igv",
         "Repo": "FSRCNN-TensorFlow",
         "AssetName": "FSRCNNX_x2_8-0-4-1.glsl",
-        "License": "GPL-3.0",
+        "License": "LGPL-3.0-or-later",
         "GpuTier": "內顯 iGPU / 入門獨顯",
         "Deps": "LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）",
         "Desc": "經典寫實/通用 2x CNN 亮度超解析（畫質自然、效能親民）",
@@ -103,7 +103,7 @@ OFFICIAL_MANIFEST: list[dict[str, str]] = [
         "Owner": "igv",
         "Repo": "FSRCNN-TensorFlow",
         "AssetName": "FSRCNNX_x2_16-0-4-1.glsl",
-        "License": "GPL-3.0",
+        "License": "LGPL-3.0-or-later",
         "GpuTier": "中高階獨顯",
         "Deps": "LUMA 2x 放大（建議放縮倍率 > 1.2x 時使用）",
         "Desc": "16 特徵通道進階版 FSRCNNX 2x（細節比 8-0-4-1 更銳利豐富）",
@@ -244,7 +244,7 @@ OFFICIAL_MANIFEST: list[dict[str, str]] = [
         "Branch": "master",
         "RepoPath": "mpv/ds/CuNNy-4x16-DS.glsl",
         "RawUrl": "https://raw.githubusercontent.com/funnyplanter/CuNNy/master/mpv/ds/CuNNy-4x16-DS.glsl",
-        "License": "LGPL-3.0",
+        "License": "LGPL-3.0-or-later",
         "GpuTier": "中階獨顯",
         "Deps": "需 vo=gpu-next；2x LUMA 帶降噪與銳化傾向",
         "Desc": "CuNNy 4層16通道去噪銳化動畫超分（D3D11 與 Vulkan 皆可用）",
@@ -259,7 +259,7 @@ OFFICIAL_MANIFEST: list[dict[str, str]] = [
         "Branch": "master",
         "RepoPath": "mpv/ds/dp4a/CuNNy-4x16-DS-Q.glsl",
         "RawUrl": "https://raw.githubusercontent.com/funnyplanter/CuNNy/master/mpv/ds/dp4a/CuNNy-4x16-DS-Q.glsl",
-        "License": "LGPL-3.0",
+        "License": "LGPL-3.0-or-later",
         "GpuTier": "中階獨顯（需 DP4A 硬體）",
         "Deps": "★ 必須搭配 vo=gpu-next 與 gpu-api=vulkan",
         "Desc": "CuNNy INT8 DP4A 加速版（支援 Vulkan DP4A 的顯卡速度大幅更快）",
@@ -451,18 +451,18 @@ SHADER_REPO_LICENSES: list[tuple[str, str, str, str, str]] = [
     ("Artoriuz", "glsl-joint-bilateral", "main", "MIT", "Artoriuz-glsl-joint-bilateral-MIT.txt"),
     ("Artoriuz", "glsl-pixel-clipper", "main", "MIT", "Artoriuz-glsl-pixel-clipper-MIT.txt"),
     ("Artoriuz", "ArtCNN", "main", "MIT", "Artoriuz-ArtCNN-MIT.txt"),
-    ("funnyplanter", "CuNNy", "master", "LGPL-3.0", "funnyplanter-CuNNy-LGPL-3.0.txt"),
-    ("igv", "FSRCNN-TensorFlow", "master", "GPL-3.0", "igv-FSRCNN-TensorFlow-GPL-3.0.txt"),
+    ("funnyplanter", "CuNNy", "master", "LGPL-3.0-or-later", "funnyplanter-CuNNy-LGPL-3.0-or-later.txt"),
+    ("igv", "FSRCNN-TensorFlow", "master", "GPL-3.0-only", "igv-FSRCNN-TensorFlow-repo-GPL-3.0-only.txt"),
     ("bloc97", "Anime4K", "master", "MIT", "bloc97-Anime4K-MIT.txt"),
 ]
 
 GIST_LICENSE_FILES: dict[str, tuple[str, str]] = {
-    "KrigBilateral": ("LGPL-3.0-or-later", "igv-KrigBilateral-LGPL-3.0.txt"),
+    "KrigBilateral": ("LGPL-3.0-or-later", "igv-KrigBilateral-LGPL-3.0-or-later.txt"),
     "FSR": ("MIT", "agyild-AMD-FSR-MIT.txt"),
     "CAS-scaled": ("MIT", "agyild-AMD-CAS-MIT.txt"),
     "NVScaler": ("MIT", "agyild-NVIDIA-NVScaler-MIT.txt"),
-    "SSimSuperRes_RT": ("LGPL-3.0-or-later", "igv-SSimSuperRes-LGPL-3.0.txt"),
-    "SSimDownscaler_RT": ("LGPL-3.0-or-later", "igv-SSimDownscaler-LGPL-3.0.txt"),
+    "SSimSuperRes_RT": ("LGPL-3.0-or-later", "igv-SSimSuperRes-LGPL-3.0-or-later.txt"),
+    "SSimDownscaler_RT": ("LGPL-3.0-or-later", "igv-SSimDownscaler-LGPL-3.0-or-later.txt"),
     "adaptive-sharpen_RT": ("BSD-2-Clause", "igv-adaptive-sharpen-BSD-2-Clause.txt"),
 }
 
@@ -853,6 +853,7 @@ def run_sync(args: argparse.Namespace) -> int:
     new_lock_items: dict[str, dict] = {}
     catalog_rows: list[dict[str, str]] = []
     gist_license_headers: dict[str, str] = {}
+    release_asset_headers: dict[str, str] = {}
     repo_license_lookup = {f"{owner}/{repo}": fname for owner, repo, _br, _spdx, fname in SHADER_REPO_LICENSES}
     cnt_up_to_date = 0
     cnt_updated = 0
@@ -993,6 +994,9 @@ def run_sync(args: argparse.Namespace) -> int:
                     raw_upstream_txt = raw_bytes.decode("utf-8", errors="replace")
                     if item["SourceKind"] == "Gist" and item["Id"] in GIST_LICENSE_FILES:
                         gist_license_headers[item["Id"]] = extract_gist_license_header(raw_upstream_txt)
+                    elif item["SourceKind"] == "ReleaseAsset" and item.get("Repo") == "FSRCNN-TensorFlow":
+                        if "igv-FSRCNNX-shaders-LGPL-3.0-or-later.txt" not in release_asset_headers:
+                            release_asset_headers["igv-FSRCNNX-shaders-LGPL-3.0-or-later.txt"] = extract_gist_license_header(raw_upstream_txt)
 
                     rt_patched = False
                     rt_note = ""
@@ -1017,7 +1021,10 @@ def run_sync(args: argparse.Namespace) -> int:
                     src_label = f"{item['Owner']}/{item['Repo']}" if "Owner" in item else f"gist:{item['GistId']}"
                     if "Owner" in item:
                         src_url = f"https://github.com/{item['Owner']}/{item['Repo']}"
-                        lic_file = repo_license_lookup.get(src_label, "")
+                        if item.get("Repo") == "FSRCNN-TensorFlow":
+                            lic_file = "igv-FSRCNNX-shaders-LGPL-3.0-or-later.txt"
+                        else:
+                            lic_file = repo_license_lookup.get(src_label, "")
                     else:
                         src_url = f"https://gist.github.com/{item['GistOwner']}/{item['GistId']}"
                         lic_file = GIST_LICENSE_FILES.get(item["Id"], ("", ""))[1]
@@ -1445,12 +1452,15 @@ def run_sync(args: argparse.Namespace) -> int:
                     print(f"  [FAILED    ] gist-license:{gist_id:<25} missing extracted copyright header")
                     continue
                 write_utf8_no_bom_lf(lic_dir / out_fname, hdr_txt)
+            for out_fname, hdr_txt in release_asset_headers.items():
+                write_utf8_no_bom_lf(lic_dir / out_fname, hdr_txt)
 
             manifest_lines = [
                 "# Bundled mpv GLSL Shader Licenses",
                 "",
                 f"- **Generated (UTC):** `{utc_now}` | **Mode:** `{args.mode}`",
-                "- **Public Redistribution Notice:** Only the 25 license-verified upstream GLSL shaders listed below are pre-bundled. Unlicensed/ambiguous third-party collections (`hooke007/mpv_PlayKit`, `scripts/input_plus.lua`) are excluded from redistributable archives.",
+                "- **GPLv3 Section 5 Aggregate Notice:** The 25 bundled GLSL shaders below are separate runtime-loaded text resources, are NOT statically linked into `mpv.exe`, and are NOT relicensed under `GPL-3.0-only`/`GPL-3.0-or-later`. Each shader retains its respective upstream license (`MIT`, `BSD-2-Clause`, or `LGPL-3.0-or-later`). Unlicensed/ambiguous third-party collections (`hooke007/mpv_PlayKit`, `scripts/input_plus.lua`) are excluded from redistributable archives.",
+                "- **FSRCNNX Upstream Note:** Released shader assets (`FSRCNNX_x2_8-0-4-1.glsl`, `FSRCNNX_x2_16-0-4-1.glsl`) carry `LGPL-3.0-or-later` file headers ([`igv-FSRCNNX-shaders-LGPL-3.0-or-later.txt`](./igv-FSRCNNX-shaders-LGPL-3.0-or-later.txt)); the upstream training repository root `LICENSE` (`GPL-3.0-only`) is also archived as [`igv-FSRCNN-TensorFlow-repo-GPL-3.0-only.txt`](./igv-FSRCNN-TensorFlow-repo-GPL-3.0-only.txt).",
                 "",
                 "| Shader (`portable_config/shaders/...`) | Upstream / Author | Revision / Tag | SPDX License | License Text File |",
                 "|---|---|---|---|---|",
