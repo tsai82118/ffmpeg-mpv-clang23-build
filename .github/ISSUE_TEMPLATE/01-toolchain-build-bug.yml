@@ -1,0 +1,174 @@
+01-toolchain-build-bug.yml
+
+
+name: "建置／編譯工具鏈問題回報 / Build & Toolchain Bug Report"
+description: "僅限本專案 Clang 23、編譯加固、連結、工具鏈、CI 與發行成品問題。上游軟體問題請使用對應的上游回報入口。 / For issues specific to this project's Clang 23 builds, hardening, linking, toolchain, CI, or release artifacts. Report upstream software bugs to their respective projects."
+title: "[Build/Toolchain]: "
+labels: ["build-issue", "triage"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### ⚠️ 回報前請先確認問題歸屬 / Scope Notice
+
+        本倉庫僅維護建置系統、LLVM/Clang 23 工具鏈、編譯加固參數（ThinLTO / `GUARD_CF` / `mimalloc`）、靜態連結、打包腳本與 CI/CD。
+
+        **可能屬於本倉庫範圍：**
+        - 同一操作在主流 GCC 發行版（BtbN / Gyan.dev / shinchiro GCC）正常，但僅在本專案 Clang 23 版本發生崩潰或結果異常。
+        - `x86-64` / `x86-64-v3` 架構隔離或指令集設定錯誤。
+        - 非預期 DLL 依賴、連結缺漏、工具鏈封裝、建置腳本或 CI 失敗。
+        - `GUARD_CF` 等預期的二進位安全防護設定失效。
+        - 發行包完整性、著色器同步或授權檔案遺漏。
+
+        **通常應回報上游的問題：**
+        - FFmpeg / mpv 本身的功能錯誤或解碼相容性問題。
+        - 顯示卡驅動程式問題。
+        - 第三方編解碼器或著色器演算法本身的缺陷。
+
+        如果問題歸屬不明，請先提供對照測試及重現資料。維護者確認後，可能會將問題轉介至上游並關閉本倉庫的 Issue。
+
+        上游修復不代表本倉庫會立即取得修補版本；依賴更新與後續建置仍須經過維護者確認。
+
+        ---
+
+        This repository maintains the build system, LLVM/Clang 23 toolchain, compiler hardening options (ThinLTO / `GUARD_CF` / `mimalloc`), static linking, packaging scripts, and CI/CD only.
+
+        **Potentially in scope:**
+        - The same operation works with mainstream GCC builds (BtbN / Gyan.dev / shinchiro GCC) but fails or behaves differently with this project's Clang 23 build.
+        - Incorrect `x86-64` / `x86-64-v3` architecture isolation or instruction-set configuration.
+        - Unexpected DLL dependencies, linking failures, toolchain packaging issues, build script or CI failures.
+        - Failure of expected binary security mitigations such as `GUARD_CF`.
+        - Release integrity, shader synchronization, or missing license files.
+
+        **Usually upstream issues:**
+        - Bugs in FFmpeg / mpv functionality or media decoding compatibility.
+        - Graphics driver issues.
+        - Defects in third-party codecs or shader algorithms.
+
+        If ownership is unclear, provide comparison tests and reproduction details. The maintainer may redirect confirmed upstream issues and close the issue in this repository.
+
+        An upstream fix does not guarantee an immediate update here. Dependency updates and subsequent builds remain subject to maintainer review.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "問題分類 / Issue Category"
+      options:
+        - "Clang 23 / ThinLTO / GUARD_CF / mimalloc 專屬執行期崩潰或行為異常 / Clang-specific runtime regression"
+        - "微架構或指令集問題 / Architecture or instruction-set issue"
+        - "靜態連結缺漏或非預期 DLL 依賴 / Linking failure or unexpected DLL dependency"
+        - "工具鏈封裝、GHCR 容器或建置腳本 / Toolchain packaging, GHCR image, or build script"
+        - "GitHub Actions CI 或自動化流程 / GitHub Actions CI or automation"
+        - "發行包完整性、著色器同步或授權檔案 / Release integrity, shader synchronization, or license files"
+        - "其他或不確定 / Other or unsure"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: artifact
+    attributes:
+      label: "受影響產物 / Affected Artifact"
+      options:
+        - "ffmpeg-gpl-win64-clang-x86-64-v3"
+        - "ffmpeg-gpl-win64-clang-x86-64"
+        - "mpv-gpl-win64-clang-x86-64-v3"
+        - "mpv-gpl-win64-clang-x86-64"
+        - "toolchain-latest (.tar.zst)"
+        - "GHCR container image"
+        - "Repository scripts / GitHub Actions CI"
+        - "Other / Not sure"
+    validations:
+      required: true
+
+  - type: input
+    id: release_tag
+    attributes:
+      label: "發行標籤、Commit 與依賴版本 / Release Tag, Commit & Dependency Revisions"
+      description: |
+        請填寫 Release Tag、相關 Git commit SHA，以及壓縮包內 revisions.json 的相關版本資訊。
+        若為 main 分支腳本或 CI 問題，請提供 commit SHA。
+        / Provide the release tag, relevant Git commit SHA, and dependency revisions from revisions.json. For main branch script or CI issues, provide the commit SHA.
+      placeholder: "build-YYYYMMDD-HHMM / commit SHA / ffmpeg-git-... / mpv-git-..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "執行環境 / Environment"
+      description: |
+        請盡可能提供 Windows 版本、CPU 型號、是否使用 VM、受影響架構及下載來源。
+        / Provide Windows version, CPU model, whether a VM is involved, affected architecture, and download source where applicable.
+      value: |
+        - Windows version:
+        - CPU model:
+        - VM / Virtualization (if applicable):
+        - Affected architecture (x86-64 / x86-64-v3):
+        - Download source:
+    validations:
+      required: true
+
+  - type: textarea
+    id: control_group
+    attributes:
+      label: "GCC 對照組測試結果 / Comparison Against GCC Builds"
+      description: |
+        對 FFmpeg / mpv 執行問題，請盡量使用相同操作、參數與輸入檔案，對照 BtbN / Gyan.dev / shinchiro GCC 版本。
+        建置腳本、CI 或工具鏈封裝問題可填寫 N/A，並說明原因。
+        GCC 對照僅供判斷問題來源，不能單獨證明或排除上游缺陷。
+
+        / For FFmpeg / mpv runtime issues, compare the same operation, arguments, and input files against BtbN / Gyan.dev / shinchiro GCC builds where possible. For build scripts, CI, or toolchain packaging issues, enter N/A and explain why. GCC comparison alone does not conclusively establish or rule out an upstream bug.
+      placeholder: |
+        - This project's Clang 23 build:
+        - GCC build and version:
+        - Result:
+        - N/A reason (if applicable):
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "預期結果 / Expected Behavior"
+      description: "請說明原本預期發生什麼事。 / Describe what you expected to happen."
+      placeholder: "Expected output or behavior..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: "重現步驟 / Reproduction Steps"
+      description: |
+        請提供最小可重現操作、完整命令列及必要設定。
+        / Provide the minimum reproduction steps, complete command line, and relevant configuration.
+      placeholder: |
+        1. Download / extract...
+        2. Run...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: "實際結果與錯誤紀錄 / Actual Behavior and Error Logs"
+      description: |
+        請提供錯誤訊息、Exit code、mpv --log-file 輸出或相關 CI log。
+        請先移除個人路徑、存取權杖及其他敏感資訊。不要在公開 Issue 上傳未公開的安全漏洞利用程式或私人資料。
+        / Include error messages, exit codes, mpv --log-file output, or relevant CI logs. Redact personal paths, access tokens, and other sensitive information. Do not upload exploit code for undisclosed vulnerabilities or private data to a public issue.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "提交前必要確認 / Pre-submission Checklist"
+      options:
+        - label: "我已確認此問題屬於本倉庫的建置、編譯器、工具鏈、連結、CI 或發行成品維護範疇。 / I confirm this issue concerns this repository's build system, compiler, toolchain, linking, CI, or release artifacts."
+          required: true
+        - label: "若使用 x86-64-v3 版本，我已確認 CPU 與作業系統支援完整 x86-64-v3 指令集需求；若不確定，已使用 x86-64 基準版本交叉測試。 / If using an x86-64-v3 build, I have checked full x86-64-v3 CPU and OS support; if unsure, I have also tested the x86-64 baseline build."
+          required: true
+        - label: "我已搜尋現有 Issues，並確認沒有重複回報。 / I have searched existing issues and confirmed this is not a duplicate."
+          required: true

@@ -1,0 +1,26 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: "FFmpeg 上游問題 / Upstream FFmpeg Issues"
+    url: https://code.ffmpeg.org/FFmpeg/FFmpeg/issues
+    about: "編解碼器、濾鏡、muxer/demuxer 或硬體加速邏輯問題。若 GCC 建置版本也能重現，請優先向 FFmpeg 上游回報。 / Report codec, filter, muxer/demuxer, or hardware acceleration issues. If reproducible with GCC builds, please report upstream first."
+
+  - name: "mpv 上游問題 / Upstream mpv Issues"
+    url: https://github.com/mpv-player/mpv/issues
+    about: "播放器行為、vo=gpu-next / libplacebo 渲染、字幕解析、Lua 腳本或按鍵設定問題。若 shinchiro GCC 版本也能重現，請優先向 mpv 上游回報。 / Report player behavior, vo=gpu-next / libplacebo rendering, subtitle parsing, Lua scripts, or input configuration issues. If reproducible with shinchiro's GCC builds, please report upstream first."
+
+  - name: "mpv-winbuild-cmake 上游建置配方 / Upstream Build Recipes"
+    url: https://github.com/shinchiro/mpv-winbuild-cmake/issues
+    about: "若問題來自 shinchiro/mpv-winbuild-cmake 的基礎套件配方，而非本專案的 overlays 或 Clang 23 客製整合，請向上游回報。 / Report issues with the base package recipes in shinchiro/mpv-winbuild-cmake, rather than this project's overlays or Clang 23 integration."
+
+  - name: "GLSL 著色器來源與問題 / GLSL Shader Sources and Issues"
+    url: https://github.com/tsai82118/ffmpeg-mpv-clang23-build#mpv-%E7%B2%BE%E9%81%B8-25-%E6%94%AF%E7%9D%80%E8%89%B2%E5%99%A8%E8%88%87%E4%BD%BF%E7%94%A8%E8%AA%AA%E6%98%8E--curated-25-glsl-shaders-for-mpv
+    about: "著色器演算法、畫質或效能問題，請先查閱 README 的 25 支著色器清單，辨識原作者及來源倉庫，再向對應上游回報。 / For shader algorithm, image quality, or performance issues, identify the original author and source repository in the README's curated shader list, then report upstream."
+
+  - name: "安全漏洞私下回報 / Private Security Vulnerability Report"
+    url: https://github.com/tsai82118/ffmpeg-mpv-clang23-build/security/advisories/new
+    about: "請勿公開揭露尚未修復的安全漏洞。請使用 GitHub Private Vulnerability Reporting 私下回報。 / Do not disclose unpatched vulnerabilities publicly. Use GitHub Private Vulnerability Reporting."
+
+  - name: "一般問題與討論 / Questions and Discussions"
+    url: https://github.com/tsai82118/ffmpeg-mpv-clang23-build/discussions
+    about: "一般使用問題、建議、功能討論或不確定應向哪個專案回報的問題，請在此交流。 / For usage questions, suggestions, feature discussions, or issues whose ownership is unclear, please use Discussions."

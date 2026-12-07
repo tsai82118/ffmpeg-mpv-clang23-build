@@ -1,0 +1,132 @@
+02-packaging-request.yml
+
+
+name: "建置配置／函式庫／著色器建議 / Build, Library or Shader Request"
+description: "提議新增或更新第三方依賴、調整 Clang 編譯參數、改善 CI／腳本或更新精選著色器清單。 / Propose dependency updates, Clang build configuration changes, CI or script improvements, or curated shader updates."
+title: "[Build Request]: "
+labels: ["enhancement", "triage"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 提案範圍 / Proposal Scope
+
+        本表單用於本專案的建置、工具鏈、第三方依賴整合、發行流程及著色器清單維護。
+
+        不適用於要求 FFmpeg / mpv 上游新增功能、修復播放器 Bug 或改變第三方著色器演算法。
+
+        第三方函式庫、著色器及其他資源必須保留正確的上游來源、版本與授權資訊。提出建議不代表該元件已獲准納入公開發行成品。
+
+        ---
+
+        This form is for proposals concerning this project's build system, toolchain, third-party dependency integration, release pipeline, and shader catalog.
+
+        Do not use this form to request new upstream FFmpeg / mpv features, player bug fixes, or changes to third-party shader algorithms.
+
+        Third-party libraries, shaders, and other resources must retain accurate upstream source, version, and license information. A proposal does not imply approval for inclusion in public release artifacts.
+
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: "建議類型 / Request Type"
+      options:
+        - "新增第三方函式庫或編解碼器 / Add a third-party library or codec"
+        - "更新既有依賴版本 / Update an existing dependency"
+        - "調整 Clang 編譯或連結參數 / Change Clang compiler or linker options"
+        - "改善 CI、建置腳本或工具鏈封裝 / Improve CI, build scripts, or toolchain packaging"
+        - "新增或更新精選 GLSL 著色器 / Add or update a curated GLSL shader"
+        - "改善雙架構 sysroot 或建置流程 / Improve dual-architecture sysroots or build procedures"
+        - "其他建置相關建議 / Other build-related proposal"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "建議變更內容 / Proposed Change"
+      description: |
+        請說明希望新增、更新或修改的項目，以及預期的實作方式。
+        / Describe what should be added, updated, or changed, and how you expect it to be implemented.
+      placeholder: |
+        Proposed component or change:
+        Upstream project:
+        Expected implementation:
+    validations:
+      required: true
+
+  - type: textarea
+    id: benefit
+    attributes:
+      label: "實際效益與使用情境 / Expected Benefits and Use Cases"
+      description: |
+        請說明對 Windows x64 使用者的實際效益，例如功能、效能、相容性或維護改善。
+        若涉及最佳化，請盡量提供基準測試或可量化的資料。
+        / Explain the practical benefits for Windows x64 users, such as functionality, performance, compatibility, or maintainability. For optimization proposals, provide benchmarks or measurable evidence where possible.
+      placeholder: |
+        - Current limitation:
+        - Expected improvement:
+        - Relevant benchmark or evidence:
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_url
+    attributes:
+      label: "上游專案與來源連結 / Upstream Project and Source URL"
+      description: |
+        若涉及第三方函式庫、依賴或著色器，請提供原作者倉庫或官方來源；若不適用，填寫 N/A。
+        / For third-party libraries, dependencies, or shaders, provide the original repository or official source. Enter N/A if not applicable.
+      placeholder: "https://github.com/... or N/A"
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_version
+    attributes:
+      label: "上游版本或 Commit / Upstream Version or Commit"
+      description: |
+        請提供具體版本、Tag 或 commit SHA；若不適用，填寫 N/A。
+        / Provide a specific version, tag, or commit SHA. Enter N/A if not applicable.
+      placeholder: "v1.2.3 / commit SHA / N/A"
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_license
+    attributes:
+      label: "SPDX 授權識別碼 / SPDX License Identifier"
+      description: |
+        請依上游授權文件提供 SPDX identifier。若為多重授權，請完整列出，例如 MIT OR Apache-2.0。若尚未確認，請填寫 Unknown，不要猜測。
+        / Provide the SPDX identifier from the upstream license. For dual licensing, include the full expression, such as MIT OR Apache-2.0. If unverified, enter Unknown rather than guessing.
+      placeholder: "MIT / Apache-2.0 / LGPL-2.1-or-later / GPL-3.0-or-later / Unknown / N/A"
+    validations:
+      required: true
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: "授權與整合注意事項 / Licensing and Integration Considerations"
+      description: |
+        請提供已知的授權限制、必要的版權聲明、NOTICE、專利聲明、建置依賴及其他整合要求。
+        若涉及著色器，請保留原作者、原始授權與來源，不要假設其授權會隨本專案的 GPLv3 授權而改變。
+        / Include known license restrictions, required copyright notices, NOTICE files, patent notices, build dependencies, and integration requirements. For shaders, preserve the original author, license, and source; do not assume their license changes to GPLv3 under this project.
+      placeholder: |
+        - License restrictions:
+        - Required notices:
+        - Patent or redistribution considerations:
+        - Build dependencies:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: license_check
+    attributes:
+      label: "提交前確認 / Pre-submission Checklist"
+      options:
+        - label: "我已確認此建議屬於本專案的建置、工具鏈、依賴整合、發行流程或著色器清單維護範疇，而非要求修改 FFmpeg / mpv 上游功能。 / I confirm this proposal concerns this project's build system, toolchain, dependency integration, release pipeline, or shader catalog, rather than upstream FFmpeg / mpv functionality."
+          required: true
+        - label: "若涉及第三方元件，我已盡可能提供正確的上游來源、版本與授權資訊；我理解最終授權相容性及公開再散布許可仍須由維護者審核。 / For third-party components, I have provided accurate upstream source, version, and license information to the best of my knowledge. I understand that final license compatibility and redistribution approval remain subject to maintainer review."
+          required: true
+        - label: "我理解提交建議不代表該元件必然會被納入預設 GPL 公開發行路徑。 / I understand that submitting a proposal does not guarantee inclusion in the default GPL public distribution configuration."
+          required: true
