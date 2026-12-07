@@ -605,7 +605,7 @@ for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do
 done
 
 python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
-    --repo-license "$REPO_ROOT/LICENSE" \
+    --repo-license "$REPO_ROOT/licenses/GPL-3.0.txt" \
     --revisions "$REVISIONS_JSON" \
     --out-dir "$FFMPEG_STAGE" \
     --package ffmpeg \
@@ -684,7 +684,7 @@ Path(sys.argv[1]).write_bytes(b"\xef\xbb\xbf" + norm.encode("utf-8"))
 README_EOF
 
 python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
-    --repo-license "$REPO_ROOT/LICENSE" \
+    --repo-license "$REPO_ROOT/licenses/GPL-3.0.txt" \
     --revisions "$REVISIONS_JSON" \
     --out-dir "$MPV_STAGE" \
     --package mpv \

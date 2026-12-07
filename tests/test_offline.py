@@ -304,7 +304,7 @@ def create_compliant_mpv_stage(stage_dir: Path, clang_ver: str = "23") -> Path:
             sys.executable,
             str(REPO_ROOT / "scripts" / "bundle_licenses.py"),
             "--repo-license",
-            str(REPO_ROOT / "LICENSE"),
+            str(REPO_ROOT / "licenses" / "GPL-3.0.txt"),
             "--revisions",
             str(rev_path),
             "--out-dir",
@@ -345,11 +345,22 @@ class OfflineSuiteTests(unittest.TestCase):
             + list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
             + [
                 REPO_ROOT / "docker" / "Dockerfile.toolchain",
+                REPO_ROOT / "LICENSE",
+                REPO_ROOT / "licenses" / "GPL-3.0.txt",
                 REPO_ROOT / "README.md",
                 REPO_ROOT / "CONTRIBUTORS.md",
                 REPO_ROOT / ".gitignore",
             ]
         )
+        root_lic_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        for needle in ("MIT License", "Permission is hereby granted, free of charge", "Peter Tsai"):
+            self.assertIn(needle, root_lic_txt)
+        self.assertNotIn("GNU GENERAL PUBLIC LICENSE", root_lic_txt)
+
+        gpl_archive_lic_txt = (REPO_ROOT / "licenses" / "GPL-3.0.txt").read_text(encoding="utf-8")
+        for needle in ("GNU GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007"):
+            self.assertIn(needle, gpl_archive_lic_txt)
+        self.assertNotIn("Permission is hereby granted, free of charge", gpl_archive_lic_txt)
         contrib_txt = (REPO_ROOT / "CONTRIBUTORS.md").read_text(encoding="utf-8")
         self.assertIn("tsai82118", contrib_txt)
         self.assertIn("Antigravity", contrib_txt)
@@ -395,9 +406,11 @@ class OfflineSuiteTests(unittest.TestCase):
             'cp -a "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"',
             "toolchain/rustup.cmake",
             'ln -sfn "$CCACHE_DIR" "$MINGW_PREFIX/ccache"',
+            '--repo-license "$REPO_ROOT/licenses/GPL-3.0.txt"',
         ):
             self.assertIn(needle, ci_txt, f"Missing expected contract in build-ci.sh: {needle}")
         self.assertNotIn('ln -sfn "$SRC_RUSTUP/.rustup"', ci_txt)
+        self.assertNotIn('--repo-license "$REPO_ROOT/LICENSE"', ci_txt)
         for p in lf_paths:
             self.assertTrue(p.is_file(), f"Expected file missing: {p}")
             raw = p.read_bytes()
@@ -489,6 +502,8 @@ class OfflineSuiteTests(unittest.TestCase):
             "Corresponding Source (GPLv3 §6(d))",
             "lcevc_dec",
             "BSD-3-Clause-Clear",
+            "Project build scripts are `MIT`",
+            "licenses/GPL-3.0.txt",
         ):
             self.assertIn(needle, daily_yml, f"Missing licensing contract in daily-build.yml: {needle}")
         for needle in (
@@ -503,6 +518,7 @@ class OfflineSuiteTests(unittest.TestCase):
             "TOOLCHAIN_LICENSES.md",
             "-licenses.tar.zst",
             "LICENSES-toolchain/",
+            "Not Relicensed Under MIT or GPL-3.0",
         ):
             self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
         self.assertIn('--target "main"', daily_yml)
@@ -548,7 +564,10 @@ class OfflineSuiteTests(unittest.TestCase):
             "ThinLTO",
             "repackage_only=true",
             "Licensing, Redistribution & Patent Notice",
-            "GPL-3.0-only",
+            "Project Build Scripts — `MIT`",
+            "licenses/GPL-3.0.txt",
+            "v9-libvvdec.patch",
+            "LGPL-2.1-or-later",
             "GPL-3.0-or-later",
             "Apache-2.0 WITH LLVM-exception",
             "BSD-3-Clause-Clear",
@@ -634,7 +653,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 [
                     sys.executable,
                     str(REPO_ROOT / "scripts" / "bundle_licenses.py"),
-                    "--repo-license", str(REPO_ROOT / "LICENSE"),
+                    "--repo-license", str(REPO_ROOT / "licenses" / "GPL-3.0.txt"),
                     "--revisions", str(rev),
                     "--out-dir", str(stage),
                     "--package", "ffmpeg",
@@ -649,7 +668,9 @@ class OfflineSuiteTests(unittest.TestCase):
             lic_md = (stage / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
             for needle in (
                 "GPL-3.0-or-later",
-                "GPL-3.0-only",
+                "Project Build Scripts License:** `MIT`",
+                "LGPL-2.1-or-later",
+                "v9-libvvdec.patch",
                 "BSD-3-Clause-Clear",
                 "NOT A CONTRIBUTION",
                 "legal@v-nova.com",
@@ -759,6 +780,46 @@ class OfflineSuiteTests(unittest.TestCase):
             tp_lic.write_text(tp_bak, encoding="utf-8")
             self.assertNotEqual(missing_doc.returncode, 0, "Missing THIRD_PARTY_LICENSES.md must fail verification")
 
+            # Negative 1: bundle_licenses.py must reject passing root MIT LICENSE for --license gpl
+            leak_stage = Path(tmp) / "mit-leak-stage"
+            mit_bundle = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bundle_licenses.py"),
+                    "--repo-license", str(REPO_ROOT / "LICENSE"),
+                    "--revisions", str(rev),
+                    "--out-dir", str(leak_stage),
+                    "--package", "ffmpeg",
+                    "--license", "gpl",
+                    "--repo-sha", "abc",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(mit_bundle.returncode, 0, "bundle_licenses.py unexpectedly accepted root MIT LICENSE for gpl mode")
+
+            # Negative 2: verify_build.py must fail if LICENSE.txt in FFmpeg GPL stage contains MIT text
+            lic_txt_path = stage / "LICENSE.txt"
+            lic_txt_bak = lic_txt_path.read_text(encoding="utf-8")
+            lic_txt_path.write_text((REPO_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
+            bad_lic_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "verify_build.py"),
+                    "--stage-dir", str(stage),
+                    "--license", "gpl",
+                    "--package", "ffmpeg",
+                    "--config-mak", str(gpl_config_mak),
+                    "--mingw-prefix", str(mingw),
+                    "--expect-wave3",
+                    "--allow-opencl",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            lic_txt_path.write_text(lic_txt_bak, encoding="utf-8")
+            self.assertNotEqual(bad_lic_res.returncode, 0, "verify_build.py unexpectedly accepted MIT LICENSE.txt in FFmpeg GPL archive")
+
     def test_verify_build_mpv_curated_shaders_pass_and_leak_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stage = create_compliant_mpv_stage(Path(tmp) / "mpv-gpl-win64-clang-x86-64-v3-cfg-20261206-0000")
@@ -825,6 +886,18 @@ class OfflineSuiteTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(bad4.returncode, 0, f"Manifest SPDX gate unexpectedly passed for {bad_spdx}")
+
+            # Negative 5: MIT LICENSE.txt inside mpv GPL stage must fail verification
+            mpv_lic_path = stage / "LICENSE.txt"
+            mpv_lic_bak = mpv_lic_path.read_text(encoding="utf-8")
+            mpv_lic_path.write_text((REPO_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
+            bad5 = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stage), "--license", "gpl", "--package", "mpv", "--expect-curated-shaders"],
+                capture_output=True,
+                text=True,
+            )
+            mpv_lic_path.write_text(mpv_lic_bak, encoding="utf-8")
+            self.assertNotEqual(bad5.returncode, 0, "verify_build.py unexpectedly accepted MIT LICENSE.txt in mpv GPL archive")
 
     def test_check_updates_ci_check(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

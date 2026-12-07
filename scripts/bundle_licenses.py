@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bundle GPLv3 LICENSE, upstream revisions snapshot, and THIRD_PARTY_LICENSES.md for CI stages."""
+"""Bundle GPLv3 LICENSE.txt, upstream revisions snapshot, and THIRD_PARTY_LICENSES.md for CI stages."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ CORE_NOTES_BY_PACKAGE: dict[str, list[tuple[str, str, str]]] = {
         ("LLVM / Clang / LLD / compiler-rt / libc++ / libunwind", "Apache-2.0 WITH LLVM-exception", "https://github.com/llvm/llvm-project"),
         ("MinGW-w64 runtime & winpthreads", "ZPL-2.1 AND MIT (and Public Domain)", "https://www.mingw-w64.org/"),
         ("Rust / Cargo", "MIT OR Apache-2.0", "https://github.com/rust-lang/rust"),
-        ("mpv-winbuild-cmake build orchestration", "ISC / MIT", "https://github.com/shinchiro/mpv-winbuild-cmake"),
+        ("mpv-winbuild-cmake build recipes (cloned dynamically at build time)", "Upstream repo (no top-level LICENSE)", "https://github.com/shinchiro/mpv-winbuild-cmake"),
     ],
     "ffmpeg": [
         ("FFmpeg (ffmpeg.exe, ffprobe.exe, ffplay.exe)", "GPL-3.0-or-later (effective combined binary license)", "https://git.ffmpeg.org/ffmpeg.git"),
@@ -62,7 +62,7 @@ def copy_third_party_notices(src_dir: Path | None, out_dir: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Bundle license documentation and corresponding-source manifest into staging dir.")
-    parser.add_argument("--repo-license", required=True, type=Path, help="Path to GPLv3 LICENSE file")
+    parser.add_argument("--repo-license", required=True, type=Path, help="Path to binary archive GPLv3 license file (e.g., licenses/GPL-3.0.txt)")
     parser.add_argument("--revisions", required=True, type=Path, help="Path to revisions.json")
     parser.add_argument("--out-dir", required=True, type=Path, help="Destination staging directory")
     parser.add_argument("--package", required=True, choices=["ffmpeg", "mpv"], help="Target archive type")
@@ -81,6 +81,19 @@ def main() -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     license_text = args.repo_license.read_text(encoding="utf-8", errors="replace")
+    if args.license == "gpl":
+        first_lines = [ln.strip() for ln in license_text.lstrip("\ufeff").splitlines()[:5]]
+        has_gpl3 = ("GNU GENERAL PUBLIC LICENSE" in license_text) and ("Version 3, 29 June 2007" in license_text)
+        has_mit = ("Permission is hereby granted, free of charge" in license_text) or any(
+            ln.startswith("MIT License") for ln in first_lines
+        )
+        if not has_gpl3 or has_mit:
+            print(
+                f"ERROR: --repo-license for --license gpl must be the full GNU GPLv3 text "
+                f"(pass licenses/GPL-3.0.txt, not the repository root MIT LICENSE): {args.repo_license}",
+                file=sys.stderr,
+            )
+            return 1
     write_utf8_lf(args.out_dir / "LICENSE.txt", license_text)
 
     copied_third_party = copy_third_party_notices(args.src_dir, args.out_dir)
@@ -110,7 +123,7 @@ def main() -> int:
         f"# Third-Party Licenses, Corresponding Source & Patent Notice ({args.package})",
         "",
         f"- **Binary Distribution License:** {license_label}",
-        f"- **Project Build Scripts License:** `GPL-3.0-only` ([{repo_base}]({repo_base}))",
+        f"- **Project Build Scripts License:** `MIT` ([{repo_base}]({repo_base})) (third-party patch `overlays/patches/v9-libvvdec.patch` retains upstream `LGPL-2.1-or-later`)",
         f"- **Full License Text:** See [`LICENSE.txt`](./LICENSE.txt) (GNU General Public License v3.0)",
         f"- **Snapshot Timestamp (UTC):** `{saved_utc}` | **Compiler:** LLVM/Clang `{clang_ver}`",
         "",
@@ -138,7 +151,10 @@ def main() -> int:
         "|---|---|---|",
     ])
     rows = (
-        [("Project build scripts, CI workflows & patches", "GPL-3.0-only", repo_base)]
+        [
+            ("Project build scripts, CI workflows, Docker & overlays", "MIT", repo_base),
+            ("Third-party FFmpeg libvvdec patch (overlays/patches/v9-libvvdec.patch)", "LGPL-2.1-or-later", f"{repo_base}/blob/main/overlays/patches/v9-libvvdec.patch"),
+        ]
         + CORE_NOTES_BY_PACKAGE["toolchain"]
         + CORE_NOTES_BY_PACKAGE[args.package]
     )

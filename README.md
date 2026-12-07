@@ -49,12 +49,12 @@
 
 本專案發佈物涵蓋四類性質不同的組件，其授權邊界各自獨立如下：
 
-#### 1. 專案建置腳本（Project Build Scripts — `GNU GPL-3.0-only`）
-- 除另有明文標示者外，本倉庫自行撰寫之建置腳本、CI 工作流程、Docker 組態及補丁配方（`scripts/`、`overlays/`、`docker/`、`.github/workflows/`）均依根目錄 [`LICENSE`](./LICENSE) 採 **GNU GPL-3.0**（`GPL-3.0-only`）授權。
-- 第三方原始碼、上游補丁及套件仍維持其各自原始授權；倉庫層級之授權不會覆蓋第三方材料之既有條款。
+#### 1. 專案建置腳本（Project Build Scripts — `MIT`）
+- 除另有明文標示者外，本倉庫自行撰寫之建置腳本、CI 工作流程、Docker 組態及 overlay 輔助腳本（`scripts/`、`overlays/`、`docker/`、`.github/workflows/`）均依根目錄 [`LICENSE`](./LICENSE) 採 **MIT License**（`MIT`）授權；`shinchiro/mpv-winbuild-cmake` 係於建置期動態 `git clone`，本倉庫未直接複製貼上任何上游 `.cmake` 配方檔。
+- 第三方原始碼、套件及第三方 FFmpeg 補丁 [`overlays/patches/v9-libvvdec.patch`](./overlays/patches/v9-libvvdec.patch)（`LGPL-2.1-or-later`，Copyright (C) 2022 Thomas Siedel 等作者）仍維持其各自原始授權，不受倉庫層級 MIT 授權覆蓋。
 
 #### 2. FFmpeg 與 mpv 二進位散佈包（Binary Distributions — `GNU GPL-3.0-or-later`）
-- 公開發行之 `ffmpeg-*.zip` 與 `mpv-*.zip`（內含 `.exe` / `.com`）採 `--enable-gpl --enable-version3`（相容 OpenSSL 3.x `Apache-2.0`），嚴格排除不可再散佈元件（不含 `libfdk-aac`、`libfdk-xhe-aac`、`libmpeghdec`、`libnpp`、`decklink`、`libndi-newtek`），整體預期有效授權為 **GNU GPL-3.0-or-later**（實際合併授權仍視編入並連結之全部第三方函式庫、靜態／動態連結方式與精確版本而定）。
+- 公開發行之 `ffmpeg-*.zip` 與 `mpv-*.zip`（內含 `.exe` / `.com`）採 `--enable-gpl --enable-version3`（相容 OpenSSL 3.x `Apache-2.0`），嚴格排除不可再散佈元件（不含 `libfdk-aac`、`libfdk-xhe-aac`、`libmpeghdec`、`libnpp`、`decklink`、`libndi-newtek`），整體預期有效授權為 **GNU GPL-3.0-or-later**（實際合併授權仍視編入並連結之全部第三方函式庫、靜態／動態連結方式與精確版本而定），並固定將 [`licenses/GPL-3.0.txt`](./licenses/GPL-3.0.txt) 全文複製為壓縮包內的 `LICENSE.txt`（絕不將根目錄 MIT `LICENSE` 誤封裝進發行壓縮包；已由 `bundle_licenses.py`、`verify_build.py` 與 `Verify-WindowsBuild.ps1` 三道自動防呆閘門強制驗證）。
 - **依賴稽核提醒：** README 所列套件清單僅供功能參考，不能替代實際依賴稽核；每次建置的精確組態與版本請以發佈包內 [`revisions.json`](./) 、`build-report-*.json` 及 `ffmpeg -buildconf` / `verify_build.py`（`Verify-WindowsBuild.ps1`）驗證結果為準。
 - **既有元件與未來引入防呆：**
   - `libx265` 上游 `COPYING` 明定為 `GPL-2.0-or-later`（Debian 與 FFmpeg 官方皆依此認定可依第 3 條升級併入 GPLv3）。
@@ -62,15 +62,15 @@
   - 若需個人私下自編 non-free 版本，建置腳本仍保留 `--license nonfree` 參數（僅供本機個人測試，**嚴禁公開散布**）。
 
 #### 3. mpv 精選 25 支 GLSL 著色器（Curated GLSL Shaders — GPLv3 第 5 條聚合資源）
-- 隨附的 25 支 GLSL 著色器為純文字資源檔，僅於執行期由播放器／使用者另行載入，**並未靜態連結進 `mpv.exe`**，依 GNU GPLv3 第 5 條屬於獨立之**聚合（Aggregate）**資源，各自維持原上游授權（`MIT`、`BSD-2-Clause`、`LGPL-3.0-or-later`），**不因收錄於同一壓縮包而被重授權為 `GPL-3.0-only`/`GPL-3.0-or-later`**。
+- 隨附的 25 支 GLSL 著色器為純文字資源檔，僅於執行期由播放器／使用者另行載入，**並未靜態連結進 `mpv.exe`**，依 GNU GPLv3 第 5 條屬於獨立之**聚合（Aggregate）**資源，各自維持原上游授權（`MIT`、`BSD-2-Clause`、`LGPL-3.0-or-later`），**不因收錄於同一壓縮包而被重授權為 `GPL-3.0-or-later` 或 `MIT`**。
 - 完整逐檔授權表、版權聲明與 15 份上游授權／標頭全文隨附於發佈包內 `LICENSES/shaders/` 與 `SHADER_LICENSES_MANIFEST.md`。
 
 #### 4. 預編譯工具鏈散佈（Prebuilt Toolchain Distributions）
 - 另行於 `toolchain-latest` 標籤下散佈之 `.tar.zst` 與 GHCR 容器映像內含 **LLVM/Clang 23 + LLD + libc++ + compiler-rt**（`Apache-2.0 WITH LLVM-exception`）、**MinGW-w64**（`ZPL-2.1 AND MIT` 與 `Public Domain`）、**Rust / Cargo**（`MIT OR Apache-2.0`）、**cargo-c**（`MIT`）與 **mimalloc**（`MIT`）。
-- 上述工具鏈組件維持各自上游授權，**不因由本專案建置散佈而被重授權為 `GPL-3.0`**；上游完整授權條文、版權聲明、LLVM 例外條款與 NOTICE / DISCLAIMER 檔案均隨附於各工具鏈 `.tar.zst` 內的 `LICENSES-toolchain/`、獨立壓縮包 `toolchain-llvm23-licenses.tar.zst` 及 `TOOLCHAIN_LICENSES.md`。
+- 上述工具鏈組件維持各自上游授權，**不因由本專案建置散佈而被重授權為 `MIT` 或 `GPL-3.0`**；上游完整授權條文、版權聲明、LLVM 例外條款與 NOTICE / DISCLAIMER 檔案均隨附於各工具鏈 `.tar.zst` 內的 `LICENSES-toolchain/`、獨立壓縮包 `toolchain-llvm23-licenses.tar.zst` 及 `TOOLCHAIN_LICENSES.md`。
 
 #### 5. 對應原始碼（Corresponding Source — GNU GPLv3 第 6(d) 條）
-- 每次公開發行之壓縮包皆隨附 [`LICENSE.txt`](./LICENSE)、`THIRD_PARTY_LICENSES.md` 與 `revisions.json`，精確記錄本倉庫該次建置之 **commit SHA / URL**（涵蓋 `overlays/` 全數補丁與建置配方）以及上游相依儲存庫之精確 commit SHA。
+- 每次公開發行之壓縮包皆隨附 [`LICENSE.txt`](./licenses/GPL-3.0.txt)、`THIRD_PARTY_LICENSES.md` 與 `revisions.json`，精確記錄本倉庫該次建置之 **commit SHA / URL**（涵蓋 `overlays/` 全數補丁與建置配方）以及上游相依儲存庫之精確 commit SHA。
 - 依 GPLv3 第 6(d) 條，歷史發佈僅保留最新 **14** 份日期版以免留存無人維護之過期二進位檔；在二進位檔仍提供下載期間，對應原始碼參考皆維持可取得狀態，若任一第三方上游儲存庫發生 force-push、改名或移除導致連結失效，歡迎於 GitHub Issues 索取該版本原始碼快照。
 
 #### 6. 專利聲明與 `BSD-3-Clause-Clear` 組件（Patent Notice）

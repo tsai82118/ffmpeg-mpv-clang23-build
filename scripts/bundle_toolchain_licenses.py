@@ -226,7 +226,7 @@ def collect_toolchain_licenses(
         "# Prebuilt Toolchain Upstream Licenses, Notices & Exceptions",
         "",
         f"- **Generated (UTC):** `{utc_now}`",
-        "- **Non-Relicensing Notice:** The separately distributed **LLVM/Clang**, **LLD**, **compiler-rt**, **libc++**, **libunwind**, **MinGW-w64**, **Rust**, **Cargo**, **cargo-c**, and **mimalloc** components in these toolchain archives/containers are governed solely by their respective upstream open-source licenses. **These components are NOT relicensed under GNU GPL-3.0 merely by being built or distributed by this project.**",
+        "- **Non-Relicensing Notice:** The separately distributed **LLVM/Clang**, **LLD**, **compiler-rt**, **libc++**, **libunwind**, **MinGW-w64**, **Rust**, **Cargo**, **cargo-c**, and **mimalloc** components in these toolchain archives/containers are governed solely by their respective upstream open-source licenses. **These components are NOT relicensed under GNU GPL-3.0 or this repository's MIT license merely by being built or distributed by this project.**",
         "",
         "## Included Upstream Components & License Files",
         "",

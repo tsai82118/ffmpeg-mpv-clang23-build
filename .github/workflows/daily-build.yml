@@ -279,14 +279,14 @@ jobs:
             printf '%s\n' '### 繁體中文簡明說明 (zh-TW)'
             printf '%s\n' '- **壓縮包內容：** `ffmpeg-*.zip`（含 `ffmpeg.exe` / `ffprobe.exe` / `ffplay.exe`）與 `mpv-*.zip`（含 `mpv.exe` / `mpv.com`、25 支授權稽核 GLSL 著色器與乾淨預設設定，不主動開啟重型濾鏡）。'
             printf '%s\n' '- **架構選擇與 `x86-64-v3` 硬體前提：** 現代 CPU（Intel 第 4 代 Haswell 2013+ 且含 AVX2，或 AMD Excavator 2015 / Ryzen Zen 1+，Windows 10/11 x64）建議下載 **`x86-64-v3`**；若為舊 CPU、無 AVX2 的 Pentium/Celeron/Atom 或執行出現 `0xC000001D`（非法指令），請改抓通用 **`x86-64`** 版。'
-            printf '%s\n' '- **授權與專利提醒：** 二進位檔預期有效授權為 `GNU GPL-3.0-or-later`（不含 non-free 元件；25 支著色器為 GPLv3 §5 獨立聚合資源，維持原上游授權）；本發佈不授予 H.264/HEVC/VVC/LCEVC 第三方專利授權，詳見壓縮包內 `THIRD_PARTY_LICENSES.md` 與 `revisions.json`。'
+            printf '%s\n' '- **授權與專利提醒：** 本倉庫建置腳本採 MIT，二進位壓縮包維持 `GNU GPL-3.0-or-later`（不含 non-free 元件，並隨附 GPLv3 全文 `LICENSE.txt`；25 支著色器為 GPLv3 §5 獨立聚合資源，維持原上游授權）；本發佈不授予 H.264/HEVC/VVC/LCEVC 第三方專利授權，詳見壓縮包內 `THIRD_PARTY_LICENSES.md` 與 `revisions.json`。'
             printf '\n'
             printf '%s\n' '---'
             printf '\n'
             printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
             printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
             printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
-            printf '%s\n' '- **License Variant:** Intended effective binary license is `GNU GPL-3.0-or-later` (`--enable-gpl --enable-version3`, subject to all compiled/linked libraries; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`, `libnpp`, `decklink`, `libndi-newtek`). Project build scripts are `GPL-3.0-only`. The 25 bundled mpv GLSL shaders are runtime-loaded GPLv3 §5 aggregate resources retaining upstream `MIT` / `BSD-2-Clause` / `LGPL-3.0-or-later` licenses.'
+            printf '%s\n' '- **License Variant:** Intended effective binary license is `GNU GPL-3.0-or-later` (`--enable-gpl --enable-version3`, subject to all compiled/linked libraries; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`, `libnpp`, `decklink`, `libndi-newtek`). Project build scripts are `MIT` (third-party `overlays/patches/v9-libvvdec.patch` retains upstream `LGPL-2.1-or-later`); binary archives ship full GNU GPLv3 text (`licenses/GPL-3.0.txt`) as `LICENSE.txt`. The 25 bundled mpv GLSL shaders are runtime-loaded GPLv3 §5 aggregate resources retaining upstream `MIT` / `BSD-2-Clause` / `LGPL-3.0-or-later` licenses.'
             printf -- '- **Corresponding Source (GPLv3 §6(d)):** Builder commit %s/tree/%s + bundled `revisions.json` & `THIRD_PARTY_LICENSES.md` (if any upstream link becomes unreachable while hosted, open an issue in this repo for a source snapshot).\n' "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
             printf '%s\n' '- **Patent & Warranty Notice:** Provided AS IS under upstream copyright licenses with no patent license granted or implied (including H.264/AVC, H.265/HEVC, H.266/VVC, and MPEG-5 LCEVC). See `THIRD_PARTY_LICENSES.md` and `LICENSES/third-party/` for V-Nova `lcevc_dec` and Fraunhofer `libvvenc`/`libvvdec` `BSD-3-Clause-Clear` terms.'
             printf '%s\n' '- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`'

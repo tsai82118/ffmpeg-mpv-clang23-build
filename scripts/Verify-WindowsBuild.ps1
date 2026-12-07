@@ -755,6 +755,15 @@ function Invoke-BuildVerification {
                 throw "Missing required GPLv3 distribution notice/metadata file: $docPath"
             }
         }
+        $licPath = Join-Path $dir 'LICENSE.txt'
+        $licTxt = [System.IO.File]::ReadAllText($licPath, (New-Object System.Text.UTF8Encoding($false)))
+        $hasGpl3 = ($licTxt.IndexOf('GNU GENERAL PUBLIC LICENSE', [System.StringComparison]::Ordinal) -ge 0) -and
+                   ($licTxt.IndexOf('Version 3, 29 June 2007', [System.StringComparison]::Ordinal) -ge 0)
+        $hasMit = ($licTxt.IndexOf('Permission is hereby granted, free of charge', [System.StringComparison]::Ordinal) -ge 0) -or
+                  ($licTxt -match '(?m)^\s*MIT License\s*$')
+        if (-not $hasGpl3 -or $hasMit) {
+            throw "LICENSE.txt in GPLv3 archive ($dir) must contain full GNU GPLv3 text, not MIT or another license."
+        }
     }
 
     # Checks 2-4: FFmpeg CLI / buildconf / registrations / smoke tests

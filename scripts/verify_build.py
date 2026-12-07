@@ -739,6 +739,16 @@ def main() -> int:
                 doc_p = stage_dir / req_doc
                 if not doc_p.is_file() or doc_p.stat().st_size == 0:
                     raise RuntimeError(f"Missing required GPLv3 distribution notice/metadata file: {doc_p}")
+            lic_txt = (stage_dir / "LICENSE.txt").read_text(encoding="utf-8", errors="replace")
+            first_lines = [ln.strip() for ln in lic_txt.lstrip("\ufeff").splitlines() if ln.strip()][:5]
+            has_gpl3 = ("GNU GENERAL PUBLIC LICENSE" in lic_txt) and ("Version 3, 29 June 2007" in lic_txt)
+            has_mit = ("Permission is hereby granted, free of charge" in lic_txt) or any(
+                ln == "MIT License" for ln in first_lines
+            )
+            if not has_gpl3 or has_mit:
+                raise RuntimeError(
+                    f"LICENSE.txt in GPLv3 archive ({stage_dir}) must contain the full GNU GPLv3 text, not MIT or another license."
+                )
 
         shaders_info: dict | None = None
         if args.expect_curated_shaders and args.package in ("combined", "mpv"):
