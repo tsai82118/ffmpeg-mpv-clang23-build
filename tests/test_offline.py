@@ -376,8 +376,11 @@ class OfflineSuiteTests(unittest.TestCase):
             "libgdk-pixbuf2.0-bin",
             "NINJA_LOG=",
             'dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"',
+            'cp -a "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"',
+            "toolchain/rustup.cmake",
         ):
             self.assertIn(needle, ci_txt, f"Missing expected contract in build-ci.sh: {needle}")
+        self.assertNotIn('ln -sfn "$SRC_RUSTUP/.rustup"', ci_txt)
         for p in lf_paths:
             self.assertTrue(p.is_file(), f"Expected file missing: {p}")
             raw = p.read_bytes()
@@ -454,7 +457,10 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertNotIn("`ffmpeg.exe`", line, "Unescaped backticks inside double-quoted echo")
         self.assertIn("--license gpl", daily_yml)
         self.assertNotIn("--license nonfree", daily_yml)
-        self.assertIn("save-always: true", daily_yml)
+        self.assertIn("actions/cache/restore@v6", daily_yml)
+        self.assertIn("actions/cache/save@v6", daily_yml)
+        self.assertIn("ccache-check", daily_yml)
+        self.assertNotIn("save-always:", daily_yml)
         self.assertIn("-Package ffmpeg -AllowOpenCL", daily_yml)
         self.assertIn("-Package mpv -ExpectCuratedShaders", daily_yml)
         self.assertIn("rows[14:]", daily_yml)

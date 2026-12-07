@@ -410,9 +410,10 @@ fi
 log "Copying prebuilt sysroot-${GCC_ARCH} into writable $MINGW_PREFIX"
 cp -a "$SRC_SYSROOT/." "$MINGW_PREFIX/"
 
+log "Copying prebuilt Rust toolchain into writable $RUSTUP_DIR"
 rm -rf "$RUSTUP_DIR"
 mkdir -p "$RUSTUP_DIR"
-ln -sfn "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"
+cp -a "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"
 cp -a "$SRC_RUSTUP/.cargo" "$RUSTUP_DIR/.cargo"
 
 export CLANG_ROOT
@@ -440,6 +441,27 @@ for cross_bin in x86_64-w64-mingw32-ar x86_64-w64-mingw32-ranlib x86_64-w64-ming
         exit 1
     fi
 done
+
+if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" || ! -x "$RUSTUP_DIR/.cargo/bin/rustc" ]]; then
+    echo "ERROR: Prebuilt Rust toolchain incomplete in $RUSTUP_DIR" >&2
+    exit 1
+fi
+
+if [[ -f "$REPO_DIR/toolchain/rustup.cmake" ]]; then
+    cat > "$REPO_DIR/toolchain/rustup.cmake" <<'RUSTUP_NOOP_EOF'
+ExternalProject_Add(rustup
+    DOWNLOAD_COMMAND ""
+    UPDATE_COMMAND ""
+    PATCH_COMMAND ""
+    SOURCE_DIR rustup-prefix/src
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ""
+    INSTALL_COMMAND ""
+)
+
+cleanup(rustup install)
+RUSTUP_NOOP_EOF
+fi
 
 log "Using prebuilt LLVM/Clang: $("$CLANG_ROOT/bin/clang" --version | head -n1)"
 

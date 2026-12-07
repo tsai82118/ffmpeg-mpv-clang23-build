@@ -141,13 +141,12 @@ jobs:
           free -h
 
       - name: Restore ccache (${{ matrix.arch }})
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/ccache
           key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: |
             ccache-clang23-${{ matrix.arch }}-
-          save-always: true
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -179,6 +178,23 @@ jobs:
               --repo-url "${{ github.server_url }}/${{ github.repository }}" \
               --repo-sha "${{ github.sha }}"
           ls -lh /tmp/out
+
+      - name: Check ccache contents (${{ matrix.arch }})
+        id: ccache-check
+        if: always()
+        run: |
+          if [[ -d /tmp/ccache ]] && [[ -n "$(find /tmp/ccache -type f -size +0c 2>/dev/null | head -n1)" ]]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save ccache (${{ matrix.arch }})
+        if: always() && steps.ccache-check.outputs.has_files == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /tmp/ccache
+          key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
 
       - name: Upload build artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
