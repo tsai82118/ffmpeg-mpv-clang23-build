@@ -158,40 +158,182 @@ FIXSYM
 
 dump_failed_logs() {
     local bdir="$1"
-    python3 - "$bdir" <<'DUMPLOG'
-import os
+    local ninja_log="${2:-}"
+    python3 - "$bdir" "$ninja_log" <<'DUMPLOG'
+import glob
+import re
 import sys
 from pathlib import Path
 
 bdir = Path(sys.argv[1])
+ninja_log = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
 if not bdir.is_dir():
     sys.exit(0)
 
-candidates = []
-for p in bdir.rglob("*"):
-    if not p.is_file():
+LOG_SUFFIXES = (
+    "-configure-out.log",
+    "-configure-err.log",
+    "-build-out.log",
+    "-build-err.log",
+    "-install-out.log",
+    "-install-err.log",
+)
+
+def is_nonempty_file(p: Path) -> bool:
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+selected: list[tuple[str, Path]] = []
+seen: set[Path] = set()
+
+def add_candidate(tag: str, p: Path) -> None:
+    if not is_nonempty_file(p):
+        return
+    try:
+        key = p.resolve()
+    except OSError:
+        key = p
+    if key in seen:
+        return
+    seen.add(key)
+    selected.append((tag, p))
+
+# Priority 1: Exact failed target / See also logs from ninja output
+if ninja_log is not None and ninja_log.is_file():
+    try:
+        ntxt = ninja_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        ntxt = ""
+
+    for pat in re.findall(r"(/[^ \t\r\n]+-stamp/[^ \t\r\n]+\.log)", ntxt):
+        for matched in sorted(glob.glob(pat)):
+            add_candidate("FAILED TARGET", Path(matched))
+
+    for ln in ntxt.splitlines():
+        if not ln.startswith("FAILED:"):
+            continue
+        for pkg, step in re.findall(r"(?:^|\s)(?:[^\s]*/)?packages/([^/\s]+)-prefix/src/\1-stamp/([A-Za-z0-9_.+-]+)", ln):
+            stamp_dir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
+            add_candidate("FAILED TARGET", stamp_dir / f"{step}-out.log")
+            add_candidate("FAILED TARGET", stamp_dir / f"{step}-err.log")
+            meson_log = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build" / "meson-logs" / "meson-log.txt"
+            add_candidate("FAILED TARGET", meson_log)
+
+# Priority 2: Unfinished step logs where matching stamp file does not exist
+pkg_root = bdir / "packages"
+all_logs: list[tuple[float, Path]] = []
+unfinished_logs: list[tuple[float, Path]] = []
+scan_root = pkg_root if pkg_root.is_dir() else bdir
+for p in scan_root.rglob("*"):
+    if not is_nonempty_file(p):
         continue
     name = p.name
-    if (
-        name.endswith(("-configure-out.log", "-configure-err.log", "-build-out.log", "-build-err.log", "-install-out.log", "-install-err.log"))
-        or name == "meson-log.txt"
-    ):
-        try:
-            candidates.append((p.stat().st_mtime, p))
-        except OSError:
-            pass
+    matched_suffix = next((suf for suf in LOG_SUFFIXES if name.endswith(suf)), None)
+    if matched_suffix is None and name != "meson-log.txt":
+        continue
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        continue
+    all_logs.append((mtime, p))
+    if matched_suffix is not None:
+        base_stem = name[: -len("-out.log" if matched_suffix.endswith("-out.log") else "-err.log")]
+        if not (p.parent / base_stem).exists():
+            unfinished_logs.append((mtime, p))
 
-candidates.sort(reverse=True)
-for _mtime, lp in candidates[:4]:
-    print(f"\n--- Tail of {lp} ---")
+unfinished_logs.sort(key=lambda item: item[0], reverse=True)
+for _mtime, lp in unfinished_logs:
+    add_candidate("UNFINISHED STEP", lp)
+
+# Priority 3: Recent non-empty fallback only if Priority 1 & 2 found nothing
+if not selected:
+    all_logs.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, lp in all_logs[:4]:
+        add_candidate("RECENT", lp)
+
+for tag, lp in selected[:8]:
+    print(f"\n--- [{tag}] Tail of {lp} ---")
     try:
         lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         print(f"(unable to read: {exc})")
         continue
-    for ln in lines[-80:]:
+    for ln in lines[-100:]:
         print(ln)
 DUMPLOG
+}
+
+ensure_host_deps() {
+    local missing_raw
+    missing_raw="$(python3 - "$ENABLE_VMAF" <<'CHKDEPS'
+import importlib
+import shutil
+import sys
+
+enable_vmaf = sys.argv[1] == "1"
+py_mod_to_apt = [
+    ("jinja2", "python3-jinja2"),
+    ("yaml", "python3-yaml"),
+    ("setuptools", "python3-setuptools"),
+    ("docutils", "python3-docutils"),
+    ("lxml", "python3-lxml"),
+    ("mako", "python3-mako"),
+    ("jsonschema", "python3-jsonschema"),
+    ("packaging", "python3-packaging"),
+]
+bin_to_apt = [
+    ("glib-mkenums", "libglib2.0-dev-bin"),
+    ("glib-compile-resources", "libglib2.0-dev-bin"),
+    ("ps", "procps"),
+    ("wget", "wget"),
+    ("jq", "jq"),
+    ("gawk", "gawk"),
+    ("xsltproc", "xsltproc"),
+    ("xmllint", "libxml2-utils"),
+]
+if enable_vmaf:
+    bin_to_apt.append(("xxd", "xxd"))
+
+missing: list[str] = []
+def add_pkg(pkg: str) -> None:
+    if pkg not in missing:
+        missing.append(pkg)
+
+for mod, pkg in py_mod_to_apt:
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        add_pkg(pkg)
+
+for cmd_name, pkg in bin_to_apt:
+    if shutil.which(cmd_name) is None:
+        add_pkg(pkg)
+
+print(" ".join(missing))
+CHKDEPS
+)"
+    if [[ -n "$missing_raw" ]]; then
+        local -a missing=()
+        read -r -a missing <<< "$missing_raw"
+        log "Installing missing host build dependencies: ${missing[*]}"
+        if [[ "$(id -u)" -eq 0 ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+        elif command -v sudo >/dev/null 2>&1; then
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+        else
+            echo "ERROR: Missing host dependencies (${missing[*]}) and cannot elevate to install. Run: sudo apt-get install -y --no-install-recommends ${missing[*]}" >&2
+            exit 1
+        fi
+    fi
+
+    if ! python3 -c 'import jinja2, mako, jsonschema, yaml, packaging, setuptools, docutils, lxml'; then
+        echo "ERROR: Required Python build modules failed import verification." >&2
+        exit 1
+    fi
 }
 
 REPO_DIR="$WORK_DIR/mpv-winbuild-cmake"
@@ -201,6 +343,8 @@ MINGW_PREFIX="$BUILD_DIR/x86_64-w64-mingw32"
 RUSTUP_DIR="$WORK_DIR/rustup"
 
 mkdir -p "$WORK_DIR" "$SRC_DIR" "$BUILD_DIR" "$MINGW_PREFIX" "$CCACHE_DIR" "$OUT_DIR"
+
+ensure_host_deps
 
 if [[ "$ENABLE_VMAF" -eq 1 ]] && ! command -v xxd >/dev/null 2>&1; then
     echo "ERROR: Missing 'xxd' (required by libvmaf -Dbuilt_in_models=true)." >&2
@@ -345,15 +489,17 @@ cmake -G Ninja \
     -DCCACHE_DIR="$CCACHE_DIR" \
     "${CMAKE_EXTRA[@]}"
 
+NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"
+rm -f "$NINJA_LOG"
 log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
-if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv; then
+if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
-    dump_failed_logs "$BUILD_DIR"
+    dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
     exit 1
 fi
 stop_ci_heartbeat
-CCACHE_DIR="$MINGW_PREFIX/ccache" ccache -s 2>/dev/null || true
+CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
 
 # Snapshot exact upstream revisions
 REVISIONS_JSON="$WORK_DIR/revisions.json"

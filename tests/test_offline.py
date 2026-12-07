@@ -344,8 +344,33 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn("stop_ci_heartbeat", sh_txt)
             self.assertIn("relocate_clang_symlinks", sh_txt)
             self.assertIn("p.symlink_to(cand_name)", sh_txt)
+        dockerfile_txt = (REPO_ROOT / "docker" / "Dockerfile.toolchain").read_text(encoding="utf-8")
+        for pkg in (
+            "python3-jinja2",
+            "python3-yaml",
+            "python3-setuptools",
+            "python3-docutils",
+            "python3-lxml",
+            "libglib2.0-dev-bin",
+            "gawk",
+            "perl",
+            "wget",
+            "jq",
+            "xsltproc",
+            "libxml2-utils",
+            "procps",
+        ):
+            self.assertIn(pkg, dockerfile_txt, f"Missing container package in Dockerfile.toolchain: {pkg}")
         ci_txt = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
-        self.assertIn("dump_failed_logs", ci_txt)
+        for needle in (
+            "dump_failed_logs",
+            "ensure_host_deps",
+            "python3-jinja2",
+            "libglib2.0-dev-bin",
+            "NINJA_LOG=",
+            'dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"',
+        ):
+            self.assertIn(needle, ci_txt, f"Missing expected contract in build-ci.sh: {needle}")
         for p in lf_paths:
             self.assertTrue(p.is_file(), f"Expected file missing: {p}")
             raw = p.read_bytes()
@@ -413,6 +438,7 @@ class OfflineSuiteTests(unittest.TestCase):
                     run_indent = indent
         self.assertIn("toolchain=/tmp/toolchain-out", toolchain_yml)
         self.assertIn("--user --no-cache-dir", toolchain_yml)
+        self.assertIn("python3-jinja2", toolchain_yml)
         self.assertIn("tr '[:upper:]' '[:lower:]'", toolchain_yml)
         self.assertIn('.get("reason"', daily_yml)
         self.assertNotIn('["summary"]', daily_yml)

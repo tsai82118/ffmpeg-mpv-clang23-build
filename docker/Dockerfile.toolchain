@@ -53,6 +53,18 @@ RUN apt-get update -qq \
         ca-certificates \
         file \
         binutils \
+        gawk \
+        perl \
+        wget \
+        jq \
+        xsltproc \
+        libxml2-utils \
+        libglib2.0-dev-bin \
+        python3-jinja2 \
+        python3-yaml \
+        python3-setuptools \
+        python3-docutils \
+        python3-lxml \
         procps \
         wine \
         xvfb \
