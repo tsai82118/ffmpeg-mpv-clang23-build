@@ -7,11 +7,15 @@ on:
         description: "Force rebuild without Docker layer cache"
         type: boolean
         default: false
+      repackage_only:
+        description: "Repackage existing ghcr.io :latest toolchain into downloadable .tar.zst Release assets without recompiling LLVM/sysroots"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 0 * * 0"
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
@@ -38,6 +42,7 @@ jobs:
           df -h /
 
       - name: Configure 6 GB swapfile
+        if: ${{ inputs.repackage_only != true }}
         run: |
           swapon --show || true
           if [[ ! -f /swapfile-ci ]]; then
@@ -50,6 +55,7 @@ jobs:
           free -h
 
       - name: Install host LLVM & MinGW build prerequisites
+        if: ${{ inputs.repackage_only != true }}
         run: |
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
@@ -70,25 +76,13 @@ jobs:
           git config --global advice.detachedHead false
 
       - name: Build Clang + dual MinGW-w64 sysroots (x86-64-v3 then x86-64) + Rust
+        if: ${{ inputs.repackage_only != true }}
         run: |
           export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
           bash scripts/build-toolchain.sh \
             --out-dir /tmp/toolchain-out \
             --work-dir /tmp/toolchain-work
           df -h /
-
-      - name: Compute image metadata
-        id: meta
-        run: |
-          CLANG_VER="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-version.txt)"
-          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
-          DATE_TAG="$(date -u +%Y%m%d)"
-          echo "clang_ver=${CLANG_VER}" >> "$GITHUB_OUTPUT"
-          echo "image_name=ghcr.io/${REPO_LOWER}/toolchain" >> "$GITHUB_OUTPUT"
-          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -97,7 +91,71 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Extract existing GHCR :latest toolchain (repackage_only)
+        if: ${{ inputs.repackage_only == true }}
+        run: |
+          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
+          echo "Pulling existing toolchain image: $IMAGE"
+          docker pull "$IMAGE"
+          rm -rf /tmp/toolchain-out
+          mkdir -p /tmp/toolchain-out
+          cid="$(docker create "$IMAGE")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/opt/toolchain/." /tmp/toolchain-out/
+          docker rm -f "$cid"
+          CLANG_VER="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-version.txt)"
+          CLANG_BIN="/tmp/toolchain-out/clang_root_${CLANG_VER}/bin"
+          python3 -c '
+          import os, sys
+          clang_ver = sys.argv[1]
+          bin_dir = sys.argv[2]
+          if os.path.isdir(bin_dir):
+              prefixes = (f"/opt/toolchain/clang_root_{clang_ver}/", f"/tmp/toolchain-out/clang_root_{clang_ver}/")
+              fixed = 0
+              for name in os.listdir(bin_dir):
+                  p = os.path.join(bin_dir, name)
+                  if not os.path.islink(p):
+                      continue
+                  target = os.readlink(p)
+                  if target.startswith("/"):
+                      rel_inside = None
+                      for pref in prefixes:
+                          if target.startswith(pref):
+                              rel_inside = target[len(pref):]
+                              break
+                      if rel_inside is not None:
+                          new_target = os.path.relpath(os.path.join(os.path.dirname(bin_dir), rel_inside), bin_dir)
+                          os.unlink(p)
+                          os.symlink(new_target, p)
+                          fixed += 1
+              print(f"Relocated {fixed} absolute symlinks in {bin_dir}")
+          ' "$CLANG_VER" "$CLANG_BIN"
+          ls -lh /tmp/toolchain-out
+          "$CLANG_BIN/clang" --version || true
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          CLANG_VER="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-version.txt)"
+          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          DATE_TAG="$(date -u +%Y%m%d)"
+          BUILT_UTC=""
+          RECIPE_COMMIT=""
+          [[ -f /tmp/toolchain-out/built-utc.txt ]] && BUILT_UTC="$(tr -d '[:space:]' < /tmp/toolchain-out/built-utc.txt)"
+          [[ -f /tmp/toolchain-out/recipe-commit.txt ]] && RECIPE_COMMIT="$(tr -d '[:space:]' < /tmp/toolchain-out/recipe-commit.txt)"
+          echo "clang_ver=${CLANG_VER}" >> "$GITHUB_OUTPUT"
+          echo "image_name=ghcr.io/${REPO_LOWER}/toolchain" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "built_utc=${BUILT_UTC}" >> "$GITHUB_OUTPUT"
+          echo "recipe_commit=${RECIPE_COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: ${{ inputs.repackage_only != true }}
+        uses: docker/setup-buildx-action@v4
+
       - name: Build and push toolchain Docker image
+        if: ${{ inputs.repackage_only != true }}
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -110,3 +168,123 @@ jobs:
             ${{ steps.meta.outputs.image_name }}:latest
             ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}
             ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}-${{ steps.meta.outputs.date_tag }}
+
+      - name: Package redistributable toolchain .tar.zst archives
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          CLANG_VER="${{ steps.meta.outputs.clang_ver }}"
+          OUT="/tmp/toolchain-out"
+          DIST="/tmp/toolchain-dist"
+          rm -rf "$DIST"
+          mkdir -p "$DIST"
+
+          tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-host.tar.zst" -C "$OUT/clang_root_${CLANG_VER}" .
+          tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-sysroot-x86-64-v3.tar.zst" -C "$OUT/sysroot-x86-64-v3" .
+          tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-sysroot-x86-64.tar.zst" -C "$OUT/sysroot-x86-64" .
+          tar -I "zstd -T0 -15" -cf "$DIST/toolchain-llvm${CLANG_VER}-rustup.tar.zst" -C "$OUT/rustup" .
+
+          MAX_BYTES=$((1900 * 1024 * 1024))
+          for f in "$DIST"/*.tar.zst; do
+            SZ="$(stat -c%s "$f")"
+            echo "$(basename "$f"): $((SZ / 1024 / 1024)) MiB (${SZ} bytes)"
+            if [[ "$SZ" -gt "$MAX_BYTES" ]]; then
+              echo "ERROR: Archive $(basename "$f") exceeds 1900 MiB GitHub Release asset safety cap ($SZ > $MAX_BYTES)" >&2
+              exit 1
+            fi
+          done
+
+          (cd "$DIST" && sha256sum *.tar.zst > SHA256SUMS-toolchain.txt)
+
+          python3 -c '
+          import hashlib, json, os, sys
+          dist, clang_ver, date_tag, built_utc, recipe_commit, image_name, repo = sys.argv[1:8]
+          archives = {}
+          for name in sorted(os.listdir(dist)):
+              if not name.endswith(".tar.zst"):
+                  continue
+              p = os.path.join(dist, name)
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              archives[name] = {
+                  "size_bytes": os.path.getsize(p),
+                  "sha256": h.hexdigest(),
+              }
+          meta = {
+              "repository": repo,
+              "clang_version": clang_ver,
+              "date_tag": date_tag,
+              "built_utc": built_utc,
+              "recipe_commit": recipe_commit,
+              "ghcr_image": f"{image_name}:llvm{clang_ver}-{date_tag}",
+              "ghcr_latest": f"{image_name}:latest",
+              "host_requirement": "Ubuntu 24.04+ x86_64 (glibc >= 2.39)",
+              "archives": archives,
+          }
+          with open(os.path.join(dist, "toolchain-metadata.json"), "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+              fh.write("\n")
+          ' "$DIST" "$CLANG_VER" "${{ steps.meta.outputs.date_tag }}" "${{ steps.meta.outputs.built_utc }}" "${{ steps.meta.outputs.recipe_commit }}" "${{ steps.meta.outputs.image_name }}" "${{ github.repository }}"
+          ls -lh "$DIST"
+
+      - name: Publish prebuilt toolchain release (toolchain-latest & dated tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CLANG_VER="${{ steps.meta.outputs.clang_ver }}"
+          DATE_TAG="${{ steps.meta.outputs.date_tag }}"
+          RELEASE_TAG="toolchain-llvm${CLANG_VER}-${DATE_TAG}"
+          DIST="/tmp/toolchain-dist"
+          {
+            printf '%s\n' "## Prebuilt LLVM/Clang ${CLANG_VER} + Dual MinGW-w64 Sysroots + Rust Toolchain"
+            printf '\n'
+            printf -- '- **Clang Version:** `LLVM/Clang %s`\n' "$CLANG_VER"
+            printf -- '- **Built UTC:** `%s`\n' "${{ steps.meta.outputs.built_utc }}"
+            printf -- '- **Upstream Recipe Commit:** `%s`\n' "${{ steps.meta.outputs.recipe_commit }}"
+            printf -- '- **Host Requirement:** Ubuntu 24.04 LTS x86_64 or compatible (`glibc >= 2.39`, e.g. Google Colab Free, GitHub Actions `ubuntu-24.04`, WSL2 Ubuntu 24.04)\n'
+            printf -- '- **GHCR Image:** `%s:llvm%s-%s`\n' "${{ steps.meta.outputs.image_name }}" "$CLANG_VER" "$DATE_TAG"
+            printf '\n'
+            printf '%s\n' '### Included Archives (`.tar.zst`)'
+            printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-host.tar.zst\`: Host LLVM/Clang ${CLANG_VER} compiler, \`lld\`, \`llvm-ar\`, and MinGW wrappers (\`clang_root_${CLANG_VER}/\`)"
+            printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-sysroot-x86-64-v3.tar.zst\`: Prebuilt MinGW-w64 + libc++ + compiler-rt sysroot (\`-march=x86-64-v3\`)"
+            printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-sysroot-x86-64.tar.zst\`: Prebuilt MinGW-w64 + libc++ + compiler-rt baseline sysroot (\`x86-64\`)"
+            printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-rustup.tar.zst\`: Prebuilt Rust (\`x86_64-pc-windows-gnu\`, \`x86_64-pc-windows-gnullvm\`) + \`cargo-c\`"
+            printf '%s\n' '- `SHA256SUMS-toolchain.txt` & `toolchain-metadata.json`: Verification checksums and toolchain manifest'
+            printf '\n'
+            printf '%s\n' '### Quick Download & Extract (Cloud VMs / Colab / CI)'
+            printf '%s\n' '```bash'
+            printf '%s\n' "bash scripts/fetch-toolchain.sh --arch x86-64-v3 --out-dir /opt/toolchain"
+            printf '%s\n' '```'
+            printf '\n'
+            printf '%s\n' '### SHA-256 Checksums'
+            printf '%s\n' '```text'
+            cat "$DIST/SHA256SUMS-toolchain.txt"
+            printf '%s\n' '```'
+          } > /tmp/toolchain-release-notes.md
+
+          gh release delete "$RELEASE_TAG" -R "${{ github.repository }}" --cleanup-tag -y || true
+          gh release create "$RELEASE_TAG" "$DIST"/* \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --latest=false \
+            --title "LLVM/Clang ${CLANG_VER} Dual-Sysroot Toolchain (${DATE_TAG})" \
+            --notes-file /tmp/toolchain-release-notes.md
+
+          gh release delete toolchain-latest -R "${{ github.repository }}" --cleanup-tag -y || true
+          gh release create toolchain-latest "$DIST"/* \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --latest=false \
+            --title "Latest Prebuilt LLVM/Clang ${CLANG_VER} Dual-Sysroot Toolchain (${DATE_TAG})" \
+            --notes-file /tmp/toolchain-release-notes.md
+
+          OLD_TAGS="$(gh release list -R "${{ github.repository }}" --limit 100 --json tagName,createdAt \
+            | python3 -c 'import json,sys; rows=[r for r in json.load(sys.stdin) if r["tagName"].startswith("toolchain-llvm")]; rows.sort(key=lambda r: r["createdAt"], reverse=True); print("\n".join(r["tagName"] for r in rows[4:]))')"
+          for old in $OLD_TAGS; do
+            echo "Pruning old toolchain release: $old"
+            gh release delete "$old" -R "${{ github.repository }}" --cleanup-tag -y || true
+          done

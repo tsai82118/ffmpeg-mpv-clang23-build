@@ -378,6 +378,7 @@ class OfflineSuiteTests(unittest.TestCase):
             'dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"',
             'cp -a "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"',
             "toolchain/rustup.cmake",
+            'ln -sfn "$CCACHE_DIR" "$MINGW_PREFIX/ccache"',
         ):
             self.assertIn(needle, ci_txt, f"Missing expected contract in build-ci.sh: {needle}")
         self.assertNotIn('ln -sfn "$SRC_RUSTUP/.rustup"', ci_txt)
@@ -464,6 +465,50 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("-Package ffmpeg -AllowOpenCL", daily_yml)
         self.assertIn("-Package mpv -ExpectCuratedShaders", daily_yml)
         self.assertIn("rows[14:]", daily_yml)
+        for needle in ("x86-64-v3 Prerequisites", "AVX2", "Haswell", "STATUS_ILLEGAL_INSTRUCTION"):
+            self.assertIn(needle, daily_yml, f"Missing x86-64-v3 prerequisite in daily-build.yml: {needle}")
+        for needle in (
+            "contents: write",
+            "repackage_only",
+            "toolchain-latest",
+            "SHA256SUMS-toolchain.txt",
+            "toolchain-metadata.json",
+            "--latest=false",
+            "Extract existing GHCR :latest toolchain",
+        ):
+            self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
+
+        bt_txt = (REPO_ROOT / "scripts" / "build-toolchain.sh").read_text(encoding="utf-8")
+        self.assertIn("toolchain-llvm${CLANG_VER}-rustup.tar.zst", bt_txt)
+
+        fetch_path = REPO_ROOT / "scripts" / "fetch-toolchain.sh"
+        self.assertTrue(fetch_path.exists(), "Missing scripts/fetch-toolchain.sh")
+        fetch_txt = fetch_path.read_text(encoding="utf-8")
+        for needle in (
+            "toolchain-latest",
+            "SHA256SUMS-toolchain.txt",
+            "toolchain-metadata.json",
+            "--arch",
+            "--out-dir",
+            "--no-verify",
+            "relocate_clang_symlinks",
+            "glibc",
+        ):
+            self.assertIn(needle, fetch_txt, f"Missing expected contract in fetch-toolchain.sh: {needle}")
+
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for needle in (
+            "為什麼值得做",
+            "x86-64-v3",
+            "STATUS_ILLEGAL_INSTRUCTION",
+            "scripts/fetch-toolchain.sh",
+            "toolchain-latest",
+            "Google Colab",
+            "GUARD_CF",
+            "ThinLTO",
+            "repackage_only=true",
+        ):
+            self.assertIn(needle, readme_txt, f"Missing expected section/keyword in README.md: {needle}")
 
     def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

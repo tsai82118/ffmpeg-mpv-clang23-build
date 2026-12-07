@@ -130,6 +130,12 @@ if [[ -n "$SEED_CACHE_DIR" && -d "$SEED_CACHE_DIR" ]]; then
             touch "$SYSROOT_DIR/.llvm-clang-toolchain-complete"
         fi
     done
+    RUSTUP_ARCHIVE="$SEED_CACHE_DIR/toolchain-llvm${CLANG_VER}-rustup.tar.zst"
+    if [[ -f "$RUSTUP_ARCHIVE" && ! -x "$RUSTUP_DIR/.cargo/bin/cargo" ]]; then
+        log "Extracting Rust toolchain seed archive: $RUSTUP_ARCHIVE"
+        mkdir -p "$RUSTUP_DIR"
+        tar --zstd -xf "$RUSTUP_ARCHIVE" -C "$RUSTUP_DIR"
+    fi
 fi
 
 CMAKE_COMMON=(

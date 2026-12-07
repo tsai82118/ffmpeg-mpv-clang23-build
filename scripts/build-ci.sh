@@ -409,6 +409,12 @@ fi
 
 log "Copying prebuilt sysroot-${GCC_ARCH} into writable $MINGW_PREFIX"
 cp -a "$SRC_SYSROOT/." "$MINGW_PREFIX/"
+if [[ -n "${CCACHE_DIR:-}" ]]; then
+    log "Linking $MINGW_PREFIX/ccache -> $CCACHE_DIR"
+    mkdir -p "$CCACHE_DIR"
+    rm -rf "$MINGW_PREFIX/ccache"
+    ln -sfn "$CCACHE_DIR" "$MINGW_PREFIX/ccache"
+fi
 
 log "Copying prebuilt Rust toolchain into writable $RUSTUP_DIR"
 rm -rf "$RUSTUP_DIR"

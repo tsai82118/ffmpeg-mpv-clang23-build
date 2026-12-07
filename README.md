@@ -6,6 +6,29 @@
 
 ---
 
+## 為什麼值得做？ / Why This Build?
+
+市面上已有許多優質的 Windows 預編譯版本（如 **BtbN/FFmpeg-Builds**、**Gyan.dev** 與 **shinchiro/mpv-winbuild-cmake**），但大多以 GCC 工具鏈為預設，或未同時涵蓋統一加固的雙架構 `FFmpeg` + `mpv` 組合。本專案的核心價值如下：
+
+### 1. LLVM/Clang 23 相較傳統 GCC 工具鏈的優勢
+- **ThinLTO 跨模組最佳化與極致連結效率：** 相較傳統逐檔最佳化，LLVM ThinLTO 在保持高並行編譯／連結速度 (`lld`) 的同時，能跨編譯單元進行函式內聯與死碼消除，特別有益於 FFmpeg 多層濾鏡管線與小型視訊／音訊 DSP 熱點。
+- **Control Flow Guard (`GUARD_CF`) 全鏈路記憶體防護：** 從基底 MinGW-w64、`libc++`、`compiler-rt` sysroot 到所有第三方相依函式庫與最終 `ffmpeg.exe` / `mpv.exe`，統一啟用 `-mguard=cf` / `--guard-cf`（並由 `Verify-WindowsBuild.ps1` 實測驗證 PE `GUARD_CF` 旗標），緩解間接呼叫與函式指標劫持風險。
+- **純 LLVM 執行期堆疊 + `mimalloc`：** 以 `Clang 23 + lld + libc++ + compiler-rt` 取代混編 GNU 執行期，提升現代 C++20/23 多媒體套件（`OpenColorIO`、`whisper.cpp`、`vvenc`、`libplacebo`）的編譯相容性，並以 `mimalloc` 降低多執行緒高併發記憶體配置競爭。
+- **獨立雙 sysroot 編譯順序設計：** 先編 `x86-64-v3` 再編基準 `x86-64` 以保護共用 `libclang_rt.builtins.a` 不誤含 AVX2 指令，使兩個架構版本在同一工具鏈中乾淨隔離、各得其所。
+
+### 2. 與主流預編譯版本之差異比較
+
+| 比較項目 | 本專案 (`ffmpeg-mpv-clang23-build`) | 主流預編譯 FFmpeg (`BtbN` / `Gyan.dev`) | 主流 `mpv` 預編譯 (`shinchiro`) |
+|---|---|---|---|
+| **編譯器與連結器** | **LLVM/Clang 23 + `lld` + ThinLTO** | GCC (`x86_64-w64-mingw32-gcc`) | GCC / Clang-MinGW |
+| **記憶體安全加固** | 全鏈路 **`GUARD_CF` (`-mguard=cf`)** + 驗證門檻 | 多未全鏈路啟用 `GUARD_CF` | 預設架構組建未統一強制驗證 `GUARD_CF` |
+| **微架構分級** | **`x86-64-v3` (AVX2/FMA) + `x86-64` 雙版並發** | 主要為通用 `x86-64` | 雙架構 |
+| **FFmpeg 覆蓋範圍** | `ffmpeg` + `ffprobe` + `ffplay` + **`libvmaf` / `whisper.cpp` / `librsvg` / `OpenColorIO` / Wave-3 parity** | 完整 `ffmpeg` / `ffprobe` / `ffplay` 與豐富擴充庫 | 以 `mpv` 為主 |
+| **mpv 著色器與授權** | **25 支授權逐一稽核著色器** + 14 份原版授權全文 + 乾淨預設組態 + `Sync-MpvShaders.ps1` | 不適用 | 未預載本專案之 25 支授權稽核套件清單 |
+| **可再用編譯工具鏈** | **提供 `toolchain-latest` `.tar.zst` 與 GHCR 容器**，免重編 LLVM | 內建於各自的 build env | 需自行執行 buildbot / bootstrap |
+
+---
+
 ## 發佈產物設計 / Release Artifacts
 
 每次建置皆於 GitHub Releases（含日期標籤 `build-YYYYMMDD-HHMM` 與滾動更新 `latest`）產出兩組**各自獨立**的壓縮包，支援 `x86-64`（相容所有 x64 CPU）與 `x86-64-v3`（Haswell+ / Zen+，含 AVX2 / BMI2 / FMA 指令集優化）：
@@ -14,6 +37,13 @@
 |---|---|---|
 | `ffmpeg-gpl-win64-clang-<arch>-cfg-<stamp>.zip` | `ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`, `LICENSE.txt`, `THIRD_PARTY_LICENSES.md`, `revisions.json` | `x86-64-v3`, `x86-64` |
 | `mpv-gpl-win64-clang-<arch>-cfg-<stamp>.zip` | `mpv.exe`, `mpv.com`, 25 curated GLSL shaders (`portable_config/shaders/`), `LICENSES/shaders/`, `Sync-MpvShaders.ps1`, 4 config/catalog files, clean `portable_config/mpv.conf`, `README-MPV-SHADERS.txt`, `LICENSE.txt`, `THIRD_PARTY_LICENSES.md`, `revisions.json` | `x86-64-v3`, `x86-64` |
+
+### 架構選擇與 x86-64-v3 硬體前提 / Architecture Selection & x86-64-v3 Prerequisites
+
+| 版本 | 必要 CPU 指令集擴充 | 建議／支援處理器世代與系統條件 | 相容性備註 |
+|---|---|---|---|
+| **`x86-64-v3`** *(推薦現代 CPU 使用)* | `AVX`, `AVX2`, `BMI1`, `BMI2`, `F16C`, `FMA`, `LZCNT`, `MOVBE`, `OSXSAVE`（含 `SSE`–`SSE4.2`） | **Intel Haswell（第 4 代 Core, 2013）+**<br>**AMD Excavator（2015）/ Ryzen Zen 1（2017）+**<br>需開啟 `OSXSAVE`（Windows 10 / 11 x64 或 Windows Server 2016+） | 部分無 AVX2 的 Pentium / Celeron / Atom 低階晶片及未透傳 AVX2 的虛擬機不適用；誤用會立刻以 `STATUS_ILLEGAL_INSTRUCTION` (`0xC000001D`) 崩潰 |
+| **`x86-64`** *(通用基準版)* | 標準 x86-64 (`SSE` / `SSE2`) | 幾乎所有 64 位元 x86 Windows 電腦與雲端 VM | 若執行 `x86-64-v3` 發生 `0xC000001D` 錯誤，請改用此版本 |
 
 ### 授權邊界說明 / Licensing & GPLv3 Compliance
 
@@ -80,6 +110,78 @@
    gh workflow run daily-build.yml -R tsai82118/ffmpeg-mpv-clang23-build -f force_build=true -f archs=both
    ```
    之後排程會在每日 `02:00 UTC` 先執行 `check_updates.py --ci-check` 比對 `shinchiro/mpv-winbuild-cmake`、依賴 repo 與本倉庫 commit；僅當上游或建置配方有更新時才自動觸發完整建置、於 `windows-latest` 跑完 `Verify-WindowsBuild.ps1` 煙霧與合規檢查，並更新日期版與 `latest` Release（保留最新 14 份歷史日期發佈）。
+
+---
+
+## 預編譯 Clang 23 工具鏈散佈與雲端 VM 使用指南 / Prebuilt Toolchain Distribution & Cloud VM Usage
+
+從零編譯整套 **LLVM/Clang 23 + 雙架構 MinGW-w64 sysroot + Rust** 需耗時約 **1 小時 20 分鐘** 並消耗大量記憶體／swap，極易在 **Google Colab 免費版（約 12.7 GB RAM）** 或一般免費雲端 VM 觸發 LLVM OOM。因此 `toolchain.yml` 會同步把編譯好的工具鏈打包為 `.tar.zst` 散佈於 GitHub Releases（標籤 `toolchain-latest` 與日期標籤 `toolchain-llvm23-YYYYMMDD`，皆設定為 non-latest 以免覆蓋 FFmpeg/mpv `latest` 標籤）。
+
+> **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。
+
+### 散佈檔案清單（Release Tag: `toolchain-latest`）
+- `toolchain-llvm23-host.tar.zst`：Host LLVM/Clang 23、`lld`、`llvm-ar` 與 MinGW 包裝腳本（解壓至 `clang_root_23/`）
+- `toolchain-llvm23-sysroot-x86-64-v3.tar.zst`：`-march=x86-64-v3` MinGW-w64 + `libc++` + `compiler-rt` sysroot（解壓至 `sysroot-x86-64-v3/`）
+- `toolchain-llvm23-sysroot-x86-64.tar.zst`：基準 `x86-64` MinGW-w64 + `libc++` + `compiler-rt` sysroot（解壓至 `sysroot-x86-64/`）
+- `toolchain-llvm23-rustup.tar.zst`：預裝 `x86_64-pc-windows-gnu`、`x86_64-pc-windows-gnullvm` 與 `cargo-c` 之 Rust 工具鏈（解壓至 `rustup/`）
+- `SHA256SUMS-toolchain.txt` & `toolchain-metadata.json`：完整性校驗雜湊與版本資訊
+
+### 方式一：使用 `scripts/fetch-toolchain.sh`（推薦用於 Google Colab / GitHub Actions / WSL2）
+
+```bash
+# 1. 安裝基本解壓與相依工具（若為乾淨 Ubuntu 24.04 VM / Colab）
+sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends curl tar zstd
+
+# 2. 下載本倉庫並一鍵拉取 + 校驗 + 解壓預編譯工具鏈（預設抓取 x86-64-v3，可改 --arch x86-64 或 both）
+git clone --depth 1 https://github.com/tsai82118/ffmpeg-mpv-clang23-build.git
+cd ffmpeg-mpv-clang23-build
+bash scripts/fetch-toolchain.sh --arch x86-64-v3 --out-dir /opt/toolchain
+
+# 3. 直接開始編譯 FFmpeg + mpv，完全跳過 LLVM 編譯與 OOM 風險
+bash scripts/build-ci.sh \
+  --arch x86-64-v3 \
+  --toolchain-dir /opt/toolchain \
+  --work-dir /tmp/work \
+  --ccache-dir /tmp/ccache \
+  --out-dir /tmp/out \
+  --skip-smoke
+```
+
+### 方式二：在自訂外部腳本中直接以 `curl | tar --zstd` 抓取（無須 clone 本倉庫）
+
+```bash
+TOOLCHAIN_DIR="/opt/toolchain"
+BASE_URL="https://github.com/tsai82118/ffmpeg-mpv-clang23-build/releases/download/toolchain-latest"
+mkdir -p "$TOOLCHAIN_DIR"/{clang_root_23,sysroot-x86-64-v3,rustup}
+
+curl -fsSL "$BASE_URL/SHA256SUMS-toolchain.txt" -o /tmp/SHA256SUMS-toolchain.txt
+for pkg in toolchain-llvm23-host.tar.zst toolchain-llvm23-sysroot-x86-64-v3.tar.zst toolchain-llvm23-rustup.tar.zst; do
+  curl -fL --retry 3 "$BASE_URL/$pkg" -o "/tmp/$pkg"
+  (cd /tmp && grep " $pkg\$" SHA256SUMS-toolchain.txt | sha256sum -c -)
+done
+
+tar --zstd --no-same-owner -xf /tmp/toolchain-llvm23-host.tar.zst -C "$TOOLCHAIN_DIR/clang_root_23"
+tar --zstd --no-same-owner -xf /tmp/toolchain-llvm23-sysroot-x86-64-v3.tar.zst -C "$TOOLCHAIN_DIR/sysroot-x86-64-v3"
+tar --zstd --no-same-owner -xf /tmp/toolchain-llvm23-rustup.tar.zst -C "$TOOLCHAIN_DIR/rustup"
+printf '23\n' > "$TOOLCHAIN_DIR/clang-version.txt"
+
+export PATH="$TOOLCHAIN_DIR/clang_root_23/bin:$TOOLCHAIN_DIR/rustup/.cargo/bin:$PATH"
+export RUSTUP_HOME="$TOOLCHAIN_DIR/rustup/.rustup"
+export CARGO_HOME="$TOOLCHAIN_DIR/rustup/.cargo"
+clang --version
+```
+
+### 方式三：於支援 Docker 的環境直接使用 GHCR 容器（如 GitHub Actions / Kaggle Docker / 本機 Linux）
+
+```bash
+docker pull ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain:latest
+```
+
+### 維護者快速重打包指令（免重編 LLVM，直接將現有 GHCR `:latest` 轉發為 `.tar.zst` Release）
+
+```powershell
+gh workflow run toolchain.yml -R tsai82118/ffmpeg-mpv-clang23-build -f repackage_only=true
+```
 
 ---
 
