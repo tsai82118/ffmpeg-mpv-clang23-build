@@ -159,6 +159,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 - `toolchain-llvm23-licenses.tar.zst` & `TOOLCHAIN_LICENSES.md`：完整上游工具鏈授權與 NOTICE 檔（亦已內嵌於各 `.tar.zst` 壓縮包內 `LICENSES-toolchain/`）
 - `SHA256SUMS-toolchain.txt` & `toolchain-metadata.json`：完整性校驗雜湊與版本資訊
 
+2026-12-09 重建之工具鏈 archive SHA-256 快照記錄於 [SHA256SUMS-toolchain-2026-12-09.txt](SHA256SUMS-toolchain-2026-12-09.txt)。這是日期快照；下載滾動標籤 `toolchain-latest` 時，仍請使用該次 Release 內的 `SHA256SUMS-toolchain.txt` 校驗。
+
 ### 方式一：使用 `scripts/fetch-toolchain.sh`（推薦用於 Google Colab / GitHub Actions / WSL2）
 
 ```bash
