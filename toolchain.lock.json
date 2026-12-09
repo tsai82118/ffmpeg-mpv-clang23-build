@@ -1,6 +1,6 @@
 {
   "image_repo": "ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain",
-  "image_digest": "sha256:7419447801fcaea893941aadb63e16c3066fef219713690d19c8ea22406f5239",
+  "image_digest": "sha256:ec561d8b1652c980b6f1748eb6defd905284a035f80e2f1636f8678f342fea6a",
   "clang_version": "23",
   "clang_full_version": "23.1.8",
   "llvm_commit": "07d1eed783f3672af9c2d126a13339cad0fe0273",
@@ -9,5 +9,5 @@
   "rust_release_version": "1.100.1",
   "mingw_version": "v14.0.0",
   "cargo_c_version": "v0.10.28",
-  "definition_sha256": "stale"
+  "definition_sha256": "1c42d8545b7877c27e4b85ace4785de0ea786033e937cfce1baf20dfd2c02fec"
 }

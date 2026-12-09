@@ -5,12 +5,14 @@ set -euo pipefail
 # toolchain archives (.tar.zst) published by build-toolchain workflow.
 # Designed for Google Colab Free, Kaggle Notebooks, GitHub Actions, WSL2, and Linux CI.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ARCH="x86-64-v3"
 OUT_DIR="/opt/toolchain"
 TAG="toolchain-latest"
 REPO="tsai82118/ffmpeg-mpv-clang23-build"
 CLANG_VER=""
 VERIFY=1
+EXPECTED_SUMS_SHA256=""
 
 show_help() {
     cat <<'EOF'
@@ -25,6 +27,7 @@ Options:
   --tag <release-tag>             GitHub Release tag           (default: toolchain-latest)
   --repo <owner/repo>             Source GitHub repository     (default: tsai82118/ffmpeg-mpv-clang23-build)
   --clang-ver <ver>               Override Clang major version (default: auto from metadata or 23)
+  --expected-sums-sha256 <sha256> Pin the SHA-256 of SHA256SUMS-toolchain.txt
   --no-verify                     Skip SHA-256 verification against SHA256SUMS-toolchain.txt
   -h, --help                      Show this help and exit
 
@@ -44,11 +47,17 @@ while [[ $# -gt 0 ]]; do
         --tag) TAG="$2"; shift 2 ;;
         --repo) REPO="$2"; shift 2 ;;
         --clang-ver) CLANG_VER="$2"; shift 2 ;;
+        --expected-sums-sha256) EXPECTED_SUMS_SHA256="$2"; shift 2 ;;
         --no-verify) VERIFY=0; shift ;;
         -h|--help) show_help; exit 0 ;;
         *) echo "ERROR: Unknown argument: $1" >&2; show_help >&2; exit 2 ;;
     esac
 done
+
+if [[ -n "$EXPECTED_SUMS_SHA256" && ! "$EXPECTED_SUMS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERROR: --expected-sums-sha256 must be exactly 64 hexadecimal characters." >&2
+    exit 2
+fi
 
 case "$ARCH" in
     x86-64-v3|x86-64|both) ;;
@@ -69,11 +78,6 @@ for cmd in curl tar zstd; do
         exit 1
     fi
 done
-
-if [[ "$VERIFY" -eq 1 ]] && ! command -v sha256sum >/dev/null 2>&1; then
-    echo "ERROR: Missing 'sha256sum' (or pass --no-verify to skip checksum verification)." >&2
-    exit 1
-fi
 
 check_glibc_version() {
     local raw_ver ver_num major minor
@@ -104,7 +108,7 @@ BUILT_UTC=""
 RECIPE_COMMIT=""
 
 log "Fetching toolchain metadata from ${BASE_URL}/toolchain-metadata.json"
-if curl -fsSL --retry 3 --retry-delay 2 -o "$META_FILE" "${BASE_URL}/toolchain-metadata.json"; then
+if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$META_FILE" "${BASE_URL}/toolchain-metadata.json"; then
     if command -v python3 >/dev/null 2>&1; then
         readarray -t META_FIELDS < <(python3 -c '
 import json, sys
@@ -120,6 +124,10 @@ print(d.get("recipe_commit", ""))
         [[ -z "$CLANG_VER" ]] && CLANG_VER="$(grep -oE '"clang_version"[[:space:]]*:[[:space:]]*"[^"]+"' "$META_FILE" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     fi
 else
+    if [[ "$VERIFY" -eq 1 ]]; then
+        echo "ERROR: Could not download toolchain-metadata.json from tag '${TAG}'." >&2
+        exit 1
+    fi
     warn "Could not download toolchain-metadata.json from tag '${TAG}'; falling back to --clang-ver or default 23."
 fi
 
@@ -147,7 +155,7 @@ fi
 
 if [[ "$VERIFY" -eq 1 ]]; then
     log "Downloading SHA-256 manifest: ${BASE_URL}/SHA256SUMS-toolchain.txt"
-    curl -fsSL --retry 3 --retry-delay 2 -o "$SUMS_FILE" "${BASE_URL}/SHA256SUMS-toolchain.txt"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$SUMS_FILE" "${BASE_URL}/SHA256SUMS-toolchain.txt"
 fi
 
 CURL_PROGRESS=(-sS)
@@ -157,24 +165,23 @@ fi
 
 for archive in "${ARCHIVES[@]}"; do
     log "Downloading ${archive}..."
-    curl -fL --retry 3 --retry-delay 3 "${CURL_PROGRESS[@]}" \
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 3 "${CURL_PROGRESS[@]}" \
         -o "${DL_DIR}/${archive}" \
         "${BASE_URL}/${archive}"
 done
 
 if [[ "$VERIFY" -eq 1 ]]; then
-    log "Verifying SHA-256 checksums against SHA256SUMS-toolchain.txt"
-    SELECTED_SUMS="$DL_DIR/selected.sha256"
-    : > "$SELECTED_SUMS"
-    for archive in "${ARCHIVES[@]}"; do
-        line="$(grep -E "[[:space:]](\./)?${archive}$" "$SUMS_FILE" | head -n1 || true)"
-        if [[ -z "$line" ]]; then
-            echo "ERROR: Archive '${archive}' missing from SHA256SUMS-toolchain.txt" >&2
-            exit 1
-        fi
-        printf '%s\n' "$line" >> "$SELECTED_SUMS"
-    done
-    (cd "$DL_DIR" && sha256sum -c selected.sha256)
+    log "Verifying release manifest, archive hashes, repository metadata, and host glibc"
+    VERIFY_ARGS=(
+        verify-manifest
+        --sums-file "$SUMS_FILE"
+        --metadata-file "$META_FILE"
+        --repo "$REPO"
+        --check-glibc
+    )
+    [[ -n "$EXPECTED_SUMS_SHA256" ]] && VERIFY_ARGS+=(--expected-sums-sha256 "$EXPECTED_SUMS_SHA256")
+    [[ -n "$CLANG_VER" ]] && VERIFY_ARGS+=(--expected-clang-ver "$CLANG_VER")
+    python3 "$SCRIPT_DIR/verify_toolchain_release.py" "${VERIFY_ARGS[@]}"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -183,9 +190,24 @@ for idx in "${!ARCHIVES[@]}"; do
     subdir="${SUBDIRS[$idx]}"
     dest="${OUT_DIR}/${subdir}"
     log "Extracting ${archive} -> ${dest}"
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    tar --zstd --no-same-owner -xf "${DL_DIR}/${archive}" -C "$dest"
+    EXTRACT_ARGS=(safe-extract --archive "${DL_DIR}/${archive}" --dest "$dest")
+    if [[ "$VERIFY" -eq 1 ]]; then
+        readarray -t ARCHIVE_META < <(python3 - "$META_FILE" "$archive" <<'PY_ARCHIVE_META'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+item = data["archives"][sys.argv[2]]
+print(item["sha256"])
+print(item["size_bytes"])
+PY_ARCHIVE_META
+        )
+        if [[ "${#ARCHIVE_META[@]}" -ne 2 ]]; then
+            echo "ERROR: Could not read verified SHA-256 and size for ${archive}." >&2
+            exit 1
+        fi
+        EXTRACT_ARGS+=(--expected-sha256 "${ARCHIVE_META[0]}" --expected-size "${ARCHIVE_META[1]}")
+    fi
+    python3 "$SCRIPT_DIR/verify_toolchain_release.py" "${EXTRACT_ARGS[@]}"
 done
 
 for sarch in "${SYSROOT_ARCHES[@]}"; do
