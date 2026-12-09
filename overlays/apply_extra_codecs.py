@@ -166,6 +166,9 @@ def build_rav1e(src_dir: Path, prefix: Path, rustup_dir: Path) -> None:
     env["RUSTUP_HOME"] = str(rustup_dir / ".rustup")
     env["CARGO_HOME"] = str(rustup_dir / ".cargo")
     env["PATH"] = f"{cargo_bin}:{install_bin}:{env.get('PATH', '')}"
+    env.setdefault("CARGO_PROFILE_RELEASE_OPT_LEVEL", "3")
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
+    env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "4")
     if os.environ.get("CARGO_BUILD_JOBS"):
         env["CARGO_BUILD_JOBS"] = os.environ["CARGO_BUILD_JOBS"]
 
