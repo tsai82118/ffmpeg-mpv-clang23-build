@@ -145,6 +145,8 @@
 
 從零編譯整套 **LLVM/Clang 23 + 雙架構 MinGW-w64 sysroot + Rust** 需耗時約 **1 小時 20 分鐘** 並消耗大量記憶體／swap，極易在 **Google Colab 免費版（約 12.7 GB RAM）** 或一般免費雲端 VM 觸發 LLVM OOM。因此 `toolchain.yml` 會同步把編譯好的工具鏈打包為 `.tar.zst` 散佈於 GitHub Releases（統一以滾動標籤 `toolchain-latest` 發佈並設為 non-latest 以免覆蓋 FFmpeg/mpv 的 `Latest` 標籤；各日期快照保留於 GHCR `:llvm23-YYYYMMDD`）。
 
+Daily workflow 預設依根目錄 `toolchain.lock.json` 使用不可變 GHCR digest；手動執行時 `toolchain_ref` 可留空使用鎖定版本、設為 `latest` 解析當下 digest，或提供 `sha256:<64 位小寫十六進位>`。`ffmpeg_ref` 可指定經驗證的 FFmpeg 分支、標籤或提交。工具鏈 workflow 預設使用鎖定版本；手動設 `track_upstream=true` 可追蹤上游，週期排程也會追蹤。
+
 > **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。
 
 ### 散佈檔案清單（Release Tag: `toolchain-latest`）

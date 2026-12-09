@@ -124,6 +124,10 @@ else
 fi
 
 CLANG_VER="${CLANG_VER:-23}"
+if [[ ! "$CLANG_VER" =~ ^[0-9]{1,3}$ ]]; then
+    echo "ERROR: Invalid Clang major version '${CLANG_VER}' (expected 1-3 decimal digits)." >&2
+    exit 2
+fi
 log "Resolved Clang major version: ${CLANG_VER}"
 
 ARCHIVES=("toolchain-llvm${CLANG_VER}-host.tar.zst" "toolchain-llvm${CLANG_VER}-rustup.tar.zst")
@@ -214,11 +218,30 @@ relocate_clang_symlinks() {
 relocate_clang_symlinks "${OUT_DIR}/clang_root_${CLANG_VER}/bin"
 
 CLANG_BIN="${OUT_DIR}/clang_root_${CLANG_VER}/bin/clang"
+CLANG_CROSS_BIN="${OUT_DIR}/clang_root_${CLANG_VER}/bin/x86_64-w64-mingw32-clang"
 CARGO_BIN="${OUT_DIR}/rustup/.cargo/bin/cargo"
-if [[ ! -x "$CLANG_BIN" ]]; then
-    echo "ERROR: Missing clang binary after extraction: $CLANG_BIN" >&2
+if [[ ! -x "$CLANG_BIN" || ! -x "$CLANG_CROSS_BIN" ]]; then
+    echo "ERROR: Missing Clang or cross compiler after extraction: $CLANG_BIN / $CLANG_CROSS_BIN" >&2
     exit 1
 fi
+for clang_bin in "$CLANG_BIN" "$CLANG_CROSS_BIN"; do
+    if ! "$clang_bin" --version 2>&1 | python3 -c '
+import re, sys
+expected = sys.argv[1]
+text = sys.stdin.read()
+m = re.search(r"\bclang version\s+(\d+)", text)
+if not m:
+    print("ERROR: Could not parse Clang version output", file=sys.stderr)
+    raise SystemExit(1)
+if m.group(1) != expected:
+    print(f"ERROR: Clang major version {m.group(1)} does not match expected {expected}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"Clang major version verified: {m.group(1)}")
+' "$CLANG_VER"; then
+        echo "ERROR: Failed executing or validating extracted Clang compiler ($clang_bin); check host glibc >= 2.39." >&2
+        exit 1
+    fi
+done
 if ! "$CLANG_BIN" --version | head -n1; then
     echo "ERROR: Failed executing extracted clang binary ($CLANG_BIN); check host glibc >= 2.39." >&2
     exit 1

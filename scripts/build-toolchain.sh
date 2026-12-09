@@ -11,6 +11,8 @@ JOBS="$(nproc)"
 SEED_CACHE_DIR=""
 HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 CLEANUP=1
+LOCK_FILE=""
+TRACK_UPSTREAM=0
 
 show_help() {
 cat <<'EOF'
@@ -26,6 +28,8 @@ Options:
   --jobs <N>              Parallel ninja jobs                     [nproc]
   --seed-cache-dir <dir>  Optional folder with prebuilt .tar.zst  [none]
                           toolchain archives to skip compilation
+  --use-lock <file>       Pin recipe, LLVM, Clang, and Rust from JSON lock
+  --track-upstream        Follow current mpv-winbuild-cmake / LLVM / Rust upstream
   --heartbeat <sec>       VM/sub-build monitor interval seconds    [90]
                           (0 disables background monitor)
   --no-cleanup            Keep --work-dir after completion
@@ -41,12 +45,66 @@ while [[ $# -gt 0 ]]; do
         --seed-cache-dir) SEED_CACHE_DIR="$2"; shift 2 ;;
         --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
         --no-cleanup) CLEANUP=0; shift ;;
+        --use-lock) LOCK_FILE="$2"; shift 2 ;;
+        --track-upstream) TRACK_UPSTREAM=1; shift ;;
         -h|--help) show_help; exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
 log() { printf '\n==> [toolchain] %s\n' "$*"; }
+
+if [[ -n "$LOCK_FILE" && "$TRACK_UPSTREAM" -eq 1 ]]; then
+    echo "ERROR: --use-lock and --track-upstream are mutually exclusive." >&2
+    exit 2
+fi
+
+LOCK_RECIPE_COMMIT=""
+LOCK_LLVM_COMMIT=""
+LOCK_CLANG_VER=""
+LOCK_CLANG_FULL_VERSION=""
+LOCK_RUST_TOOLCHAIN=""
+LOCK_FINGERPRINT=""
+if [[ -n "$LOCK_FILE" ]]; then
+    LOCK_LINES="$(python3 - "$LOCK_FILE" <<'PY_LOCK'
+import json, re, sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+fields = {
+    "clang_version": str(data.get("clang_version", "")),
+    "clang_full_version": str(data.get("clang_full_version", "")),
+    "llvm_commit": str(data.get("llvm_commit", "")).lower(),
+    "rust_toolchain": str(data.get("rust_toolchain", "")),
+    "recipe_commit": str(data.get("recipe_commit", "")).lower(),
+}
+if not re.fullmatch(r"ghcr\.io/[a-z0-9._/-]+", str(data.get("image_repo", ""))):
+    raise SystemExit("ERROR: toolchain lock image_repo is invalid")
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(data.get("image_digest", ""))):
+    raise SystemExit("ERROR: toolchain lock image_digest must be sha256:<64 lowercase hex characters>")
+if not re.fullmatch(r"[0-9]{1,3}", fields["clang_version"]):
+    raise SystemExit("ERROR: toolchain lock clang_version must be 1-3 decimal digits")
+if not re.fullmatch(r"[0-9]{1,3}\.[0-9]+\.[0-9]+", fields["clang_full_version"]):
+    raise SystemExit("ERROR: toolchain lock clang_full_version must be major.minor.patch")
+if fields["clang_full_version"].split(".", 1)[0] != fields["clang_version"]:
+    raise SystemExit("ERROR: toolchain lock clang_full_version major does not match clang_version")
+if not re.fullmatch(r"[0-9a-f]{40}", fields["llvm_commit"]):
+    raise SystemExit("ERROR: toolchain lock llvm_commit must be a full 40-character SHA")
+if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", fields["rust_toolchain"]):
+    raise SystemExit("ERROR: toolchain lock rust_toolchain is invalid")
+if not re.fullmatch(r"[0-9a-f]{40}", fields["recipe_commit"]):
+    raise SystemExit("ERROR: toolchain lock recipe_commit must be a full 40-character SHA")
+print("\n".join(fields[k] for k in ("clang_version", "clang_full_version", "llvm_commit", "rust_toolchain", "recipe_commit")))
+PY_LOCK
+)" || exit 2
+    mapfile -t LOCK_FIELDS <<< "$LOCK_LINES"
+    LOCK_CLANG_VER="${LOCK_FIELDS[0]}"
+    LOCK_CLANG_FULL_VERSION="${LOCK_FIELDS[1]}"
+    LOCK_LLVM_COMMIT="${LOCK_FIELDS[2]}"
+    LOCK_RUST_TOOLCHAIN="${LOCK_FIELDS[3]}"
+    LOCK_RECIPE_COMMIT="${LOCK_FIELDS[4]}"
+    LOCK_FINGERPRINT="$(sha256sum "$LOCK_FILE" | awk '{print $1}')"
+fi
 
 if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
     source "$SCRIPT_DIR/ci_heartbeat.sh"
@@ -94,6 +152,9 @@ FIXSYM
 }
 
 mkdir -p "$OUT_DIR" "$WORK_DIR"
+if [[ -z "$LOCK_FILE" ]]; then
+    rm -f "$OUT_DIR/.toolchain-lock.sha256"
+fi
 REPO_DIR="$WORK_DIR/mpv-winbuild-cmake"
 SRC_DIR="$WORK_DIR/src"
 RUSTUP_DIR="$OUT_DIR/rustup"
@@ -104,16 +165,89 @@ if [[ ! -d "$REPO_DIR/.git" ]]; then
     git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git "$REPO_DIR"
 fi
 
+if [[ -n "$LOCK_RECIPE_COMMIT" ]]; then
+    log "Pinning upstream recipe to toolchain.lock.json commit $LOCK_RECIPE_COMMIT"
+    git -C "$REPO_DIR" fetch --depth 1 origin "$LOCK_RECIPE_COMMIT"
+    git -C "$REPO_DIR" checkout --detach "$LOCK_RECIPE_COMMIT"
+elif [[ "$TRACK_UPSTREAM" -eq 1 ]]; then
+    log "Refreshing upstream recipe master"
+    git -C "$REPO_DIR" fetch --depth 1 origin master
+    git -C "$REPO_DIR" checkout --force master
+    git -C "$REPO_DIR" reset --hard FETCH_HEAD
+    git -C "$REPO_DIR" clean -fd
+fi
+
 RECIPE_COMMIT="$(git -C "$REPO_DIR" rev-parse HEAD)"
 CLANG_VER="$(sed -n 's/^set(clang_version "\([^"]*\)").*/\1/p' "$REPO_DIR/toolchain/llvm/llvm.cmake" | head -n1)"
 CLANG_VER="${CLANG_VER:-23}"
+if [[ -n "$LOCK_CLANG_VER" ]]; then
+    CLANG_VER="$LOCK_CLANG_VER"
+fi
+if [[ ! "$CLANG_VER" =~ ^[0-9]{1,3}$ ]]; then
+    echo "ERROR: Invalid Clang major version '${CLANG_VER}' (expected 1-3 decimal digits)." >&2
+    exit 1
+fi
+
+RUST_TOOLCHAIN="${LOCK_RUST_TOOLCHAIN:-nightly}"
+if [[ -n "$LOCK_LLVM_COMMIT" ]]; then
+    python3 - "$REPO_DIR/toolchain/llvm/llvm.cmake" "$LOCK_LLVM_COMMIT" <<'PIN_LLVM'
+import re, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+text, count = re.subn(r"(?m)^(\s*GIT_TAG\s+)\S+", rf"\g<1>{sys.argv[2]}", text, count=1)
+if count != 1:
+    raise SystemExit(f"ERROR: Could not set pinned LLVM GIT_TAG in {path}")
+path.write_text(text, encoding="utf-8", newline="\n")
+PIN_LLVM
+    python3 - "$REPO_DIR/toolchain/rustup.cmake" "$RUST_TOOLCHAIN" <<'PIN_RUST'
+import re, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+channel = sys.argv[2]
+text, default_count = re.subn(r"(--default-toolchain\s+)\S+", rf"\g<1>{channel}", text, count=1)
+text, update_count = re.subn(
+    r"(?m)^(\s*BUILD_COMMAND\s+\$\{EXEC\}\s+)rustup update\s*$",
+    rf"\g<1>rustup toolchain install {channel}",
+    text,
+    count=1,
+)
+if default_count != 1 or update_count != 1:
+    raise SystemExit(f"ERROR: Could not pin Rust toolchain commands in {path}")
+path.write_text(text, encoding="utf-8", newline="\n")
+PIN_RUST
+fi
 CLANG_ROOT="$OUT_DIR/clang_root_${CLANG_VER}"
 mkdir -p "$CLANG_ROOT"
+
+if [[ -n "$LOCK_FILE" ]]; then
+    HAS_CACHED_TOOLCHAIN=0
+    for cached_path in \
+        "$CLANG_ROOT/bin/clang" \
+        "$OUT_DIR/sysroot-x86-64-v3/.llvm-clang-toolchain-complete" \
+        "$OUT_DIR/sysroot-x86-64/.llvm-clang-toolchain-complete" \
+        "$RUSTUP_DIR/.cargo/bin/cargo"; do
+        if [[ -e "$cached_path" ]]; then
+            HAS_CACHED_TOOLCHAIN=1
+            break
+        fi
+    done
+    LOCK_MARKER="$OUT_DIR/.toolchain-lock.sha256"
+    if [[ "$HAS_CACHED_TOOLCHAIN" -eq 1 ]]; then
+        if [[ ! -f "$LOCK_MARKER" ]] || [[ "$(<"$LOCK_MARKER")" != "$LOCK_FINGERPRINT" ]]; then
+            echo "ERROR: Existing toolchain cache has no matching lock fingerprint. Use a fresh --out-dir or remove the stale output before building with --use-lock." >&2
+            exit 2
+        fi
+    fi
+fi
 
 log "Upstream recipe commit: $RECIPE_COMMIT | clang_version: $CLANG_VER | jobs: $JOBS"
 
 # Optional offline/local seed cache extraction (never used by GitHub Actions CI)
-if [[ -n "$SEED_CACHE_DIR" && -d "$SEED_CACHE_DIR" ]]; then
+if [[ -n "$SEED_CACHE_DIR" && -d "$SEED_CACHE_DIR" && -z "$LOCK_FILE" ]]; then
     HOST_ARCHIVE="$SEED_CACHE_DIR/toolchain-llvm${CLANG_VER}-host.tar.zst"
     if [[ -f "$HOST_ARCHIVE" && ! -x "$CLANG_ROOT/bin/clang" ]]; then
         log "Extracting host compiler seed archive: $HOST_ARCHIVE"
@@ -203,10 +337,21 @@ for arch in x86-64-v3 x86-64; do
     configure_arch "$arch"
     if ! sysroot_ready "$SYSROOT_DIR"; then
         if [[ ! -d "$SRC_DIR/llvm/compiler-rt" ]]; then
-            log "Sparse-cloning llvm-project runtimes (release/${CLANG_VER}.x)"
+            if [[ -n "$LOCK_LLVM_COMMIT" ]]; then
+                log "Sparse-cloning llvm-project runtimes at $LOCK_LLVM_COMMIT"
+            else
+                log "Sparse-cloning llvm-project runtimes (release/${CLANG_VER}.x)"
+            fi
             rm -rf "$SRC_DIR/llvm"
-            git clone --depth 1 --branch "release/${CLANG_VER}.x" --filter=blob:none --sparse \
-                https://github.com/llvm/llvm-project.git "$SRC_DIR/llvm"
+            if [[ -n "$LOCK_LLVM_COMMIT" ]]; then
+                git clone --depth 1 --filter=blob:none --sparse \
+                    https://github.com/llvm/llvm-project.git "$SRC_DIR/llvm"
+                git -C "$SRC_DIR/llvm" fetch --depth 1 origin "$LOCK_LLVM_COMMIT"
+                git -C "$SRC_DIR/llvm" checkout --detach "$LOCK_LLVM_COMMIT"
+            else
+                git clone --depth 1 --branch "release/${CLANG_VER}.x" --filter=blob:none --sparse \
+                    https://github.com/llvm/llvm-project.git "$SRC_DIR/llvm"
+            fi
             git -C "$SRC_DIR/llvm" sparse-checkout set \
                 cmake llvm/cmake llvm/utils/llvm-lit compiler-rt libcxx libcxxabi libunwind libc runtimes third-party
         fi
@@ -236,6 +381,28 @@ fi
 
 relocate_clang_symlinks "$CLANG_ROOT/bin"
 
+CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+if [[ ! -x "$CROSS_CLANG" ]]; then
+    echo "ERROR: Missing cross Clang compiler: $CROSS_CLANG" >&2
+    exit 1
+fi
+if ! "$CROSS_CLANG" --version 2>&1 | python3 -c '
+import re, sys
+expected = sys.argv[1]
+text = sys.stdin.read()
+m = re.search(r"\bclang version\s+(\d+)", text)
+if not m:
+    print("ERROR: Could not parse cross Clang version output", file=sys.stderr)
+    raise SystemExit(1)
+if m.group(1) != expected:
+    print(f"ERROR: Cross Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"Cross Clang major version verified: {m.group(1)}")
+' "$CLANG_VER"; then
+    echo "ERROR: Failed to validate $CROSS_CLANG version." >&2
+    exit 1
+fi
+
 # 3. Rust + targets + cargo-c
 if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" ]]; then
     log "Installing Rust toolchain into $RUSTUP_DIR (ninja rustup)"
@@ -246,8 +413,22 @@ export RUSTUP_HOME="$RUSTUP_DIR/.rustup"
 export CARGO_HOME="$RUSTUP_DIR/.cargo"
 export PATH="$CARGO_HOME/bin:$PATH"
 
-log "Ensuring Rust Windows GNU targets (x86_64-pc-windows-gnu, x86_64-pc-windows-gnullvm)"
-"$CARGO_HOME/bin/rustup" target add x86_64-pc-windows-gnu x86_64-pc-windows-gnullvm
+log "Ensuring Rust toolchain $RUST_TOOLCHAIN and Windows GNU targets"
+"$CARGO_HOME/bin/rustup" toolchain install "$RUST_TOOLCHAIN"
+"$CARGO_HOME/bin/rustup" default "$RUST_TOOLCHAIN"
+"$CARGO_HOME/bin/rustup" target add --toolchain "$RUST_TOOLCHAIN" x86_64-pc-windows-gnu x86_64-pc-windows-gnullvm
+
+if [[ -z "$LOCK_RUST_TOOLCHAIN" ]]; then
+    RUST_VERSION_LINE="$("$CARGO_HOME/bin/rustc" +nightly --version)"
+    RUST_DATE="$(python3 -c '
+import re, sys
+m = re.search(r"\(([0-9a-f]{8,12}) (\d{4}-\d{2}-\d{2})\)", sys.argv[1])
+if not m:
+    raise SystemExit(f"ERROR: Could not identify the installed nightly Rust date: {sys.argv[1]}")
+print(m.group(2))
+' "$RUST_VERSION_LINE")"
+    RUST_TOOLCHAIN="nightly-$RUST_DATE"
+fi
 
 if [[ ! -x "$CARGO_HOME/bin/cargo-cinstall" ]]; then
     log "Installing prebuilt cargo-c into $CARGO_HOME/bin"
@@ -269,7 +450,32 @@ python3 "$SCRIPT_DIR/bundle_toolchain_licenses.py" \
     --strict
 printf '%s\n' "$CLANG_VER" > "$OUT_DIR/clang-version.txt"
 printf '%s\n' "$RECIPE_COMMIT" > "$OUT_DIR/recipe-commit.txt"
+printf '%s\n' "$RUST_TOOLCHAIN" > "$OUT_DIR/rust-toolchain.txt"
+CLANG_FULL_VERSION="$("$CLANG_ROOT/bin/clang" --version | sed -n 's/.*clang version \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+if [[ -z "$CLANG_FULL_VERSION" || "$CLANG_FULL_VERSION" != "${CLANG_VER}."* ]]; then
+    echo "ERROR: Could not verify full Clang version '${CLANG_FULL_VERSION}' against major ${CLANG_VER}." >&2
+    exit 1
+fi
+if [[ -n "$LOCK_CLANG_FULL_VERSION" && "$CLANG_FULL_VERSION" != "$LOCK_CLANG_FULL_VERSION" ]]; then
+    echo "ERROR: Built Clang version $CLANG_FULL_VERSION does not match toolchain.lock.json ($LOCK_CLANG_FULL_VERSION)." >&2
+    exit 1
+fi
+printf '%s\n' "$CLANG_FULL_VERSION" > "$OUT_DIR/clang-full-version.txt"
+ACTUAL_LLVM_COMMIT="$LOCK_LLVM_COMMIT"
+if git -C "$SRC_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    ACTUAL_LLVM_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
+elif git -C "$SRC_DIR/llvm" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    ACTUAL_LLVM_COMMIT="$(git -C "$SRC_DIR/llvm" rev-parse HEAD)"
+fi
+if [[ -n "$ACTUAL_LLVM_COMMIT" && ! "$ACTUAL_LLVM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: Invalid LLVM source commit recorded: $ACTUAL_LLVM_COMMIT" >&2
+    exit 1
+fi
+printf '%s\n' "$ACTUAL_LLVM_COMMIT" > "$OUT_DIR/llvm-commit.txt"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$OUT_DIR/built-utc.txt"
+if [[ -n "$LOCK_FILE" ]]; then
+    printf '%s\n' "$LOCK_FINGERPRINT" > "$OUT_DIR/.toolchain-lock.sha256"
+fi
 
 log "Toolchain build complete:"
 log "  CLANG_ROOT:  $CLANG_ROOT ($("$CLANG_ROOT/bin/clang" --version | head -n1))"
