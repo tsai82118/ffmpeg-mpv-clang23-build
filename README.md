@@ -126,12 +126,12 @@
 
 本倉庫採用「雙層 CI」架構以節省每日建置時間：
 
-1. **步驟一：建置基礎工具鏈映像檔（每週自動更新或手動執行一次）**
+1. **步驟一：手動建置或重打包基礎工具鏈映像檔**
    建立包含 LLVM/Clang 23、雙架構 MinGW-w64 sysroot（先 `x86-64-v3` 後 `x86-64`，確保共用的 `libclang_rt.builtins.a` 相容基準 x64）與 Rust + `cargo-c` 的 GHCR 容器映像：
    ```powershell
    gh workflow run toolchain.yml -R tsai82118/ffmpeg-mpv-clang23-build
    ```
-   *(等待 `toolchain.yml` 成功將映像推播至 `ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain:latest`。)*
+   *(`toolchain.yml` 僅手動執行；每週更新監看由 `toolchain-watch.yml` 發 issue 通知，不會自動重建工具鏈。等待手動 workflow 成功將映像推播至 GHCR。)*
 
 2. **步驟二：執行每日雙架構 GPLv3 建置、原生 Windows 驗證與發佈**
    ```powershell
@@ -147,7 +147,9 @@
 
 Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.json` 使用不可變 GHCR digest；手動執行時 `toolchain_ref` 可留空使用鎖定版本、設為 `latest` 解析一次當下 digest，或提供 `sha256:<64 位小寫十六進位>`。`ffmpeg_ref` 可指定經驗證的 FFmpeg 分支、標籤或提交。`toolchain.yml` 僅能手動執行；手動設 `track_upstream=true` 可追蹤上游。每週 `toolchain-watch.yml` 會檢查主要與重大工具鏈更新，並以去重 GitHub Issue 通知維護者及附上手動啟動命令。工具鏈成功推送新映像後，workflow 會提供完整 `toolchain.lock.json` 摘要及 `toolchain-lock-updated` artifact。
 
-鎖檔中的 `definition_sha256` 目前標為 `stale`，因為尚未以目前的 Dockerfile 定義重建映像；watcher 會在初次檢查時回報這項差異。手動工具鏈建置產生的新鎖檔會記錄實際定義雜湊及最新穩定 Rust、MinGW-w64、cargo-c 標籤。
+鎖檔記錄 2026-12-09 成功建置的不可變映像 digest，`definition_sha256` 也與目前的 Dockerfile 和建置腳本相符。手動工具鏈建置產生的新鎖檔會記錄實際定義雜湊及最新穩定 Rust、MinGW-w64、cargo-c 標籤。
+
+外部 VM、Colab 與 WSL2 可用 `scripts/detect_vm_resources.py` 依 cgroup、可用記憶體與磁碟空間選擇平行度；`scripts/build-ci.sh --full-lto-tier auto` 會按 RAM 選擇保守的 Full LTO 套件層級，並在需要時退回 ThinLTO。若已有工具鏈目錄不完整，可加 `--auto-fetch-toolchain`，並用 `--toolchain-sums-sha256` 固定下載 manifest。
 
 > **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。
 

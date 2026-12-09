@@ -4,15 +4,21 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import importlib.util
+import io
 import os
 from pathlib import Path
 import py_compile
 import re
 import shutil
+import stat
 import struct
+import tarfile
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zipfile
 from unittest import mock
@@ -21,23 +27,63 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def make_minimal_pe64(path: Path, guard_cf: bool = True) -> None:
-    """Create a valid minimal PE32+ (AMD64) binary with optional GUARD_CF flag."""
+def load_script_module(path: Path, module_name: str):
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_minimal_pe64(path: Path, guard_cf: bool = True, valid_cfg_table: bool = True) -> None:
+    """Create a valid minimal PE32+ (AMD64) binary with optional GUARD_CF and CFG table."""
     path.parent.mkdir(parents=True, exist_ok=True)
     e_lfanew = 0x80
-    buf = bytearray(0x220)
+    buf = bytearray(0x400)
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
     buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
     coff_off = e_lfanew + 4
-    # Machine=0x8664 (AMD64), NumberOfSections=0, SizeOfOptionalHeader=0xF0, Characteristics=0x0022
-    struct.pack_into("<HHIIIHH", buf, coff_off, 0x8664, 0, 0, 0, 0, 0xF0, 0x0022)
+    # Machine=0x8664 (AMD64), NumberOfSections=1, SizeOfOptionalHeader=0xF0, Characteristics=0x0022
+    struct.pack_into("<HHIIIHH", buf, coff_off, 0x8664, 1, 0, 0, 0, 0xF0, 0x0022)
     opt_off = coff_off + 20
     struct.pack_into("<H", buf, opt_off, 0x020B)  # PE32+
     dll_chars = 0x0020 | 0x0040 | 0x0100  # HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
     if guard_cf:
         dll_chars |= 0x4000  # IMAGE_DLLCHARACTERISTICS_GUARD_CF
     struct.pack_into("<H", buf, opt_off + 70, dll_chars)
+    struct.pack_into("<I", buf, opt_off + 108, 16)
+    if guard_cf:
+        struct.pack_into("<II", buf, opt_off + 112 + 10 * 8, 0x2000, 0x100)
+    sec_off = opt_off + 0xF0
+    struct.pack_into("<8sIIII", buf, sec_off, b".rdata\x00\x00", 0x200, 0x2000, 0x200, 0x200)
+    if guard_cf:
+        struct.pack_into("<I", buf, 0x200, 0x100)
+        if valid_cfg_table:
+            struct.pack_into("<QQQQI", buf, 0x200 + 0x70, 0x140002100, 0, 0x140002120, 1, 0x00000500)
+        else:
+            struct.pack_into("<QQQQI", buf, 0x200 + 0x70, 0, 0, 0, 0, 0)
+    path.write_bytes(bytes(buf))
+
+
+def add_pe_import(path: Path, dll_name: str, delay: bool = False) -> None:
+    buf = bytearray(path.read_bytes())
+    pe_offset = struct.unpack_from("<I", buf, 0x3C)[0]
+    optional_offset = pe_offset + 24
+    directory_base = optional_offset + 112
+    struct.pack_into("<I", buf, optional_offset + 108, 16)
+    if delay:
+        descriptor_rva, descriptor_offset, name_rva, name_offset = 0x2140, 0x340, 0x2180, 0x380
+        struct.pack_into("<II", buf, directory_base + 13 * 8, descriptor_rva, 64)
+        struct.pack_into("<II", buf, descriptor_offset, 1, name_rva)
+    else:
+        descriptor_rva, descriptor_offset, name_rva, name_offset = 0x2100, 0x300, 0x2130, 0x330
+        struct.pack_into("<II", buf, directory_base + 1 * 8, descriptor_rva, 40)
+        struct.pack_into("<IIIII", buf, descriptor_offset, 0, 0, 0, name_rva, 0)
+    raw_name = dll_name.encode("ascii") + b"\x00"
+    buf[name_offset : name_offset + len(raw_name)] = raw_name
     path.write_bytes(bytes(buf))
 
 
@@ -353,6 +399,216 @@ def create_compliant_mpv_stage(stage_dir: Path, clang_ver: str = "23") -> Path:
 
 
 class OfflineSuiteTests(unittest.TestCase):
+    def test_detect_vm_resources_profiles(self) -> None:
+        vm = load_script_module(REPO_ROOT / "scripts" / "detect_vm_resources.py", "test_detect_vm_resources")
+        cases = [
+            (2, 12.7, 0.0, "TIGHT_FREE", 1, 2, 1, 1, "0"),
+            (4, 15.6, 9.0, "CI_STANDARD_16G", 1, 4, 2, 2, "0"),
+            (8, 24.0, 0.0, "MID_PRO", 2, None, None, None, "1"),
+            (16, 52.0, 0.0, "HIGH_RAM", None, None, None, None, "2"),
+            (32, 128.0, 0.0, "BEAST_TPU", None, None, None, None, "3"),
+        ]
+        for cpus, ram, swap, tier, top, sub, thin, cargo, full_tier in cases:
+            with self.subTest(tier=tier):
+                profile = vm.compute_profile(cpus, ram, ram, swap, 140.0)
+                self.assertEqual(profile["AUTO_VM_TIER"], tier)
+                if top is not None:
+                    self.assertEqual(profile["AUTO_TOP_NINJA_JOBS"], top)
+                if sub is not None:
+                    self.assertEqual(profile["AUTO_SUB_MAKEJOBS"], sub)
+                if thin is not None:
+                    self.assertEqual(profile["AUTO_THINLTO_JOBS"], thin)
+                if cargo is not None:
+                    self.assertEqual(profile["AUTO_CARGO_BUILD_JOBS"], cargo)
+                self.assertEqual(profile["AUTO_FULL_LTO_TIER"], full_tier)
+                self.assertEqual(profile["AUTO_FULL_LTO_PARTITIONS"], 1)
+                self.assertEqual(profile["AUTO_LLD_LTO_ALL_THREADS"], "OFF")
+                self.assertEqual(profile["AUTO_RUST_LTO"], "thin")
+        ci = vm.compute_profile(4, 15.6, 15.6, 9.0, 140.0)
+        self.assertEqual(ci["AUTO_FULL_LTO_PARTITIONS"], 1)
+        mid = vm.compute_profile(8, 24.0, 24.0, 0.0, 140.0)
+        high = vm.compute_profile(16, 52.0, 52.0, 0.0, 140.0)
+        beast = vm.compute_profile(32, 128.0, 128.0, 0.0, 140.0)
+        self.assertIn("rav1e", mid["AUTO_FULL_LTO_RUST_PKGS"])
+        self.assertIn("librsvg", high["AUTO_FULL_LTO_RUST_PKGS"])
+        self.assertIn("ffmpeg", beast["AUTO_FULL_LTO_C_PKGS"])
+        gpl = vm.compute_profile(32, 128.0, 128.0, 0.0, 140.0, license_mode="gpl")
+        self.assertNotIn("fdk-aac", gpl["AUTO_FULL_LTO_C_PKGS"])
+        self.assertNotIn("fdk-xhe-aac", gpl["AUTO_FULL_LTO_C_PKGS"])
+        off = vm.compute_profile(8, 24.0, 24.0, 0.0, 140.0, full_lto_override="off")
+        self.assertEqual(off["AUTO_FULL_LTO_C_PKGS"], ())
+        self.assertEqual(off["AUTO_FULL_LTO_RUST_PKGS"], ())
+        self.assertEqual(off["AUTO_FULL_LTO_PARTITIONS"], 0)
+
+    def test_apply_full_lto_tiers_idempotency_and_gpl_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            packages = repo / "packages"
+            packages.mkdir(parents=True)
+            recipes = {
+                "x264.cmake": "ExternalProject_Add(x264\n    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -S <SOURCE_DIR>\n    BUILD_COMMAND ${EXEC} ninja\n    INSTALL_COMMAND ${EXEC} ninja install\n)\n",
+                "rav1e.cmake": "ExternalProject_Add(rav1e\n    INSTALL_COMMAND python3 helper.py --build-rav1e <SOURCE_DIR> ${MINGW_INSTALL_PREFIX}\n)\n",
+                "librsvg.cmake": "ExternalProject_Add(librsvg\n    BUILD_COMMAND ${EXEC} cargo-cbuild --release\n)\n",
+                "fdk-aac.cmake": "ExternalProject_Add(fdk-aac\n    BUILD_COMMAND ${EXEC} make\n)\n",
+            }
+            for name, text in recipes.items():
+                (packages / name).write_text(text, encoding="utf-8", newline="\n")
+            cmd = [
+                sys.executable, str(REPO_ROOT / "overlays" / "apply_full_lto_tiers.py"),
+                "--repo", str(repo), "--license", "gpl", "--c-pkgs", "x264,fdk-aac",
+                "--rust-pkgs", "rav1e,librsvg",
+            ]
+            first = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            first_bytes = {p.name: p.read_bytes() for p in packages.glob("*.cmake")}
+            second = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(first_bytes, {p.name: p.read_bytes() for p in packages.glob("*.cmake")})
+            self.assertIn(b"FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto", (packages / "x264.cmake").read_bytes())
+            self.assertIn(b"CARGO_PROFILE_RELEASE_LTO=fat", (packages / "rav1e.cmake").read_bytes())
+            self.assertNotIn(b"FULL_LTO_PROMOTE=1", (packages / "fdk-aac.cmake").read_bytes())
+            reset = subprocess.run(cmd + ["--reset-only"], capture_output=True, text=True)
+            self.assertEqual(reset.returncode, 0, reset.stdout + reset.stderr)
+            for p in packages.glob("*.cmake"):
+                self.assertNotIn(b"FULL_LTO_PROMOTE=1", p.read_bytes())
+                self.assertNotIn(b"CARGO_PROFILE_RELEASE_LTO=fat", p.read_bytes())
+
+    def test_verify_toolchain_release_manifest_and_safe_extract(self) -> None:
+        verifier = load_script_module(REPO_ROOT / "scripts" / "verify_toolchain_release.py", "test_verify_toolchain_release")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = b"synthetic-archive"
+            digest = hashlib.sha256(archive).hexdigest()
+            sums = root / "SHA256SUMS-toolchain.txt"
+            sums.write_text(f"{digest}  toolchain-llvm23-host.tar.zst\n", encoding="ascii", newline="\n")
+            metadata = root / "toolchain-metadata.json"
+            meta_obj = {
+                "repository": "TSAI82118/FFMPEG-MPV-CLANG23-BUILD",
+                "clang_version": "23",
+                "recipe_commit": "a" * 40,
+                "archives": {"toolchain-llvm23-host.tar.zst": {"sha256": digest, "size_bytes": len(archive)}},
+            }
+            metadata.write_text(json.dumps(meta_obj), encoding="utf-8")
+            args = SimpleNamespace(
+                sums_file=str(sums), metadata_file=str(metadata), repo="tsai82118/ffmpeg-mpv-clang23-build",
+                expected_sums_sha256=hashlib.sha256(sums.read_bytes()).hexdigest(), expected_clang_ver="23", check_glibc=False,
+            )
+            self.assertIn("toolchain-llvm23-host.tar.zst", verifier.verify_manifest(args)["archives"])
+            args.expected_sums_sha256 = "0" * 64
+            with self.assertRaisesRegex(ValueError, "expected-sums-sha256"):
+                verifier.verify_manifest(args)
+            args.expected_sums_sha256 = ""
+            meta_obj["archives"]["toolchain-llvm23-host.tar.zst"]["sha256"] = "b" * 64
+            metadata.write_text(json.dumps(meta_obj), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                verifier.verify_manifest(args)
+            meta_obj["archives"] = {}
+            metadata.write_text(json.dumps(meta_obj), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exactly match"):
+                verifier.verify_manifest(args)
+
+            fake_archive = root / "valid.tar.zst"
+            fake_archive.write_bytes(archive)
+            destination = root / "extracted"
+            listing = "-rw-r--r-- user/group 4 2026-12-10 12:00 safe.txt\n"
+
+            def fake_tar_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if "-tvf" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, listing, "")
+                target = Path(cmd[cmd.index("-C") + 1]) / "safe.txt"
+                target.write_text("safe", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            extract_args = SimpleNamespace(
+                archive=str(fake_archive), dest=str(destination), expected_sha256=hashlib.sha256(archive).hexdigest(),
+                expected_size=len(archive), max_files=120000,
+            )
+            with mock.patch.object(verifier.subprocess, "run", side_effect=fake_tar_run):
+                result = verifier.safe_extract(extract_args)
+            self.assertEqual(result["members"], 1)
+            self.assertEqual((destination / "safe.txt").read_text(encoding="utf-8"), "safe")
+            with self.assertRaisesRegex(ValueError, "traversal"):
+                verifier.audit_verbose_listing(["-rw-r--r-- user/group 1 2026-12-10 12:00 ../evil"], 120000)
+            with self.assertRaisesRegex(ValueError, "special file"):
+                verifier.audit_verbose_listing(["brw-r--r-- user/group 1 2026-12-10 12:00 device"], 120000)
+
+    def test_verify_build_cfg_load_config_and_stray_dll_and_zip_guards(self) -> None:
+        verify_build = load_script_module(REPO_ROOT / "scripts" / "verify_build.py", "test_verify_build_imports")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_cfg_stage = root / "bad-cfg"
+            for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
+                make_minimal_pe64(bad_cfg_stage / name, guard_cf=True, valid_cfg_table=False)
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(bad_cfg_stage),
+                 "--package", "ffmpeg", "--no-report", "--allow-no-lto", "--allow-no-vmaf"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("valid instrumented CFG", result.stderr)
+
+            stray_stage = root / "stray"
+            for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
+                make_minimal_pe64(stray_stage / name)
+            (stray_stage / "extra.dll").write_bytes(b"stray")
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"), "--stage-dir", str(stray_stage),
+                 "--package", "ffmpeg", "--no-report", "--allow-no-lto", "--allow-no-vmaf"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unexpected PE", result.stderr)
+
+            symlink_zip = root / "symlink.zip"
+            with zipfile.ZipFile(symlink_zip, "w") as zf:
+                zf.writestr("mpv-root/mpv.exe", b"pe")
+                zf.writestr("mpv-root/mpv.com", b"pe")
+                info = zipfile.ZipInfo("mpv-root/link.dll")
+                info.create_system = 3
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, "../target.dll")
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+            import verify_build  # type: ignore
+            with self.assertRaisesRegex(ValueError, "symlink or special-file"):
+                verify_build.resolve_stage_dir(symlink_zip, package="mpv")
+
+            imported = root / "imports.exe"
+            make_minimal_pe64(imported)
+            add_pe_import(imported, "kernel32.dll")
+            add_pe_import(imported, "vapoursynth.dll", delay=True)
+            info = verify_build.parse_pe_info(imported)
+            self.assertEqual(info["Direct"], ["kernel32.dll"])
+            self.assertEqual(info["Delay"], ["vapoursynth.dll"])
+            self.assertEqual(verify_build.classify_import("kernel32.dll"), "windows_inbox")
+            self.assertEqual(verify_build.classify_import("vulkan-1.dll"), "graphics_loader")
+            self.assertEqual(verify_build.classify_import("opencl.dll", allow_opencl=True), "opencl_loader")
+            self.assertEqual(verify_build.classify_import("vapoursynth.dll", is_delay=True), "optional_delay_load")
+            self.assertIsNone(verify_build.classify_import("vapoursynth.dll"))
+
+    def test_build_ci_full_lto_wrapper_and_overlay_contracts(self) -> None:
+        build_ci = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        self.assertIn("FULL_LTO_WRAPPED_TOOLS=(", build_ci)
+        self.assertIn("restore_full_lto_clang_wrappers()", build_ci)
+        self.assertIn("[[ -w \"$CLANG_ROOT/bin\" ]]", build_ci)
+        for tool in ("clang", "clang++", "gcc", "g++", "c++"):
+            self.assertIn(f"x86_64-w64-mingw32-{tool}", build_ci)
+        self.assertIn("detect_vm_resources.py", build_ci)
+        self.assertIn("apply_full_lto_tiers.py", build_ci)
+        wave3 = (REPO_ROOT / "overlays" / "apply_wave3_parity.py").read_text(encoding="utf-8")
+        self.assertIn("CPPFLAGS='-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0'", wave3)
+        self.assertNotIn("BUILD_COMMAND ${MAKE} CFLAGS=", wave3)
+        self.assertIn("--exclude-all-symbols", wave3)
+        self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_ci)
+        vmaf = (REPO_ROOT / "overlays" / "apply_vmaf_overlay.py").read_text(encoding="utf-8")
+        self.assertIn("COMMAND python3 @WAVE3_HELPER@ fix vmaf", vmaf)
+        self.assertNotIn("COMMAND bash -c", vmaf)
+        wave3_helper = (REPO_ROOT / "overlays" / "wave3_helper.py").read_text(encoding="utf-8")
+        self.assertIn("def _safe_https_fetch(", wave3_helper)
+        self.assertIn("def safe_extract_tar_files(", wave3_helper)
+        self.assertNotIn("curl -fsSL https://github.com/lu-zero/cargo-c/releases/latest/download", wave3_helper)
+        extra_codecs = (REPO_ROOT / "overlays" / "apply_extra_codecs.py").read_text(encoding="utf-8")
+        self.assertIn('env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")', extra_codecs)
+
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [
             REPO_ROOT / "scripts" / "Sync-MpvShaders.ps1",
@@ -739,6 +995,9 @@ class OfflineSuiteTests(unittest.TestCase):
             db_on = db_data.get("on", db_data.get(True))
             watch_on = watch_data.get("on", watch_data.get(True))
             self.assertEqual(set(tc_on), {"workflow_dispatch"})
+            full_lto_input = db_on["workflow_dispatch"]["inputs"]["full_lto_tier"]
+            self.assertEqual(full_lto_input["default"], "auto")
+            self.assertEqual(full_lto_input["options"], ["auto", "off", "0", "1", "2", "3"])
             self.assertEqual(tc_data["permissions"], {"contents": "read"})
             self.assertEqual(
                 tc_data["jobs"]["build-toolchain"]["permissions"],
@@ -776,6 +1035,16 @@ class OfflineSuiteTests(unittest.TestCase):
             check_updates_pos = eval_run.index("python3 scripts/check_updates.py")
             self.assertEqual(overlay_positions, sorted(overlay_positions))
             self.assertLess(max(overlay_positions), check_updates_pos)
+
+            build_step = next(
+                step for step in db_data["jobs"]["build"]["steps"]
+                if step.get("name", "").startswith("Build dual GPLv3 archives")
+            )
+            self.assertEqual(
+                build_step["env"]["INPUT_FULL_LTO_TIER"],
+                "${{ inputs.full_lto_tier || 'auto' }}",
+            )
+            self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_step["run"])
 
             release_steps = db_data["jobs"]["release"]["steps"]
             publish_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Publish dated release as Latest")
@@ -937,7 +1206,7 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertRegex(lock_data["clang_full_version"], r"^[0-9]{1,3}\.[0-9]+\.[0-9]+$")
         self.assertRegex(lock_data["llvm_commit"], r"^[0-9a-f]{40}$")
         self.assertRegex(lock_data["recipe_commit"], r"^[0-9a-f]{40}$")
-        self.assertRegex(lock_data["rust_toolchain"], r"^(?:stable|beta|nightly)-\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(lock_data["rust_toolchain"], r"^(?:(?:nightly|beta)-\d{4}-\d{2}-\d{2}|\d+\.\d+\.\d+)$")
         self.assertRegex(lock_data["rust_release_version"], r"^\d+\.\d+\.\d+$")
         self.assertRegex(lock_data["mingw_version"], r"^v\d+\.\d+\.\d+$")
         self.assertRegex(lock_data["cargo_c_version"], r"^v\d+\.\d+\.\d+$")
