@@ -14,10 +14,15 @@
   - License-audited 25 curated mpv GLSL shader pipeline & manifest exporter ([`sync_mpv_shaders.py`](./scripts/sync_mpv_shaders.py), [`Sync-MpvShaders.ps1`](./scripts/Sync-MpvShaders.ps1), [`bundle_licenses.py`](./scripts/bundle_licenses.py))
   - Anti-license-leak & PE32+/`GUARD_CF` verification tooling and offline test suite ([`verify_build.py`](./scripts/verify_build.py), [`Verify-WindowsBuild.ps1`](./scripts/Verify-WindowsBuild.ps1), [`test_offline.py`](./tests/test_offline.py))
 
-> **Attribution Note:** Since Antigravity does not yet have a dedicated GitHub `[bot]` App account, commits co-authored during AI-assisted sessions include the following trailers for both transparent attribution and GitHub UI recognition:
+- **Codex (OpenAI)**
+  - Manual-only toolchain build policy, high-signal upstream update watcher, deduplicated maintainer issues, complete toolchain lockfile generation, and offline regression coverage ([`toolchain-watch.yml`](./.github/workflows/toolchain-watch.yml), [`check_toolchain_updates.py`](./scripts/check_toolchain_updates.py), [`update_toolchain_lock.py`](./scripts/update_toolchain_lock.py), [`sync_toolchain_watch_issue.py`](./scripts/sync_toolchain_watch_issue.py))
+
+> **Attribution Note:** AI-assisted commits may include the following trailers for transparent attribution and GitHub UI recognition:
 > - `Co-authored-by: Antigravity (Google DeepMind) <noreply@google.com>`
 > - `Co-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>`
 > - `Co-authored-by: gemini-cli[bot] <218312386+gemini-cli[bot]@users.noreply.github.com>`
+> - `Co-authored-by: chatgpt-codex-connector[bot] <199175422+chatgpt-codex-connector[bot]@users.noreply.github.com>`
+> - `Co-authored-by: codex <codex@openai.com>`
 
 ## Upstream Foundations / 上游專案致謝
 
