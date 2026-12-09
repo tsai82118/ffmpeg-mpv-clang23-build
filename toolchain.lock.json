@@ -5,5 +5,9 @@
   "clang_full_version": "23.1.8",
   "llvm_commit": "07d1eed783f3672af9c2d126a13339cad0fe0273",
   "rust_toolchain": "nightly-2026-12-09",
-  "recipe_commit": "75033c1e5b207aee88d0c44a5839331ba64dfb5d"
+  "recipe_commit": "75033c1e5b207aee88d0c44a5839331ba64dfb5d",
+  "rust_release_version": "1.100.1",
+  "mingw_version": "v14.0.0",
+  "cargo_c_version": "v0.10.28",
+  "definition_sha256": "stale"
 }

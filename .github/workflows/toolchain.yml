@@ -12,11 +12,9 @@ on:
         type: boolean
         default: false
       track_upstream:
-        description: "Update LLVM/toolchain sources; the weekly schedule always tracks upstream"
+        description: "Update LLVM/toolchain sources from upstream instead of the lockfile"
         type: boolean
         default: false
-  schedule:
-    - cron: "0 0 * * 0"
 
 permissions:
   contents: read
@@ -85,14 +83,13 @@ jobs:
         if: ${{ inputs.repackage_only != true }}
         env:
           TRACK_UPSTREAM: ${{ inputs.track_upstream }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
           BUILD_ARGS=(
             --out-dir /tmp/toolchain-out \
             --work-dir /tmp/toolchain-work
           )
-          if [[ "$EVENT_NAME" == "schedule" || "$TRACK_UPSTREAM" == "true" ]]; then
+          if [[ "$TRACK_UPSTREAM" == "true" ]]; then
             BUILD_ARGS+=(--track-upstream)
           else
             BUILD_ARGS+=(--use-lock "$GITHUB_WORKSPACE/toolchain.lock.json")
@@ -256,7 +253,7 @@ jobs:
             ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}
             ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}-${{ steps.meta.outputs.date_tag }}
 
-      - name: Print updated toolchain.lock.json snippet
+      - name: Generate complete updated toolchain.lock.json
         if: ${{ inputs.repackage_only != true }}
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_name }}
@@ -267,35 +264,26 @@ jobs:
           RUST_TOOLCHAIN: ${{ steps.meta.outputs.rust_toolchain }}
           RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
         run: |
-          python3 - <<'PY_LOCK_SUMMARY' >> "$GITHUB_STEP_SUMMARY"
-          import json, os, re, sys
-          digest = os.environ["IMAGE_DIGEST"]
-          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-              raise SystemExit(f"Invalid pushed image digest: {digest!r}")
-          for name in ("LLVM_COMMIT", "RECIPE_COMMIT"):
-              if not re.fullmatch(r"[0-9a-f]{40}", os.environ[name]):
-                  raise SystemExit(f"{name} must be a full 40-character commit SHA")
-          if not re.fullmatch(r"[0-9]{1,3}", os.environ["CLANG_VER"]):
-              raise SystemExit("Invalid Clang version")
-          if not re.fullmatch(rf"{os.environ['CLANG_VER']}\.[0-9]+\.[0-9]+", os.environ["CLANG_FULL_VERSION"]):
-              raise SystemExit("Invalid full Clang version")
-          if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", os.environ["RUST_TOOLCHAIN"]):
-              raise SystemExit("Invalid Rust toolchain name")
-          snippet = {
-              "image_repo": os.environ["IMAGE_REPO"],
-              "image_digest": digest,
-              "clang_version": os.environ["CLANG_VER"],
-              "clang_full_version": os.environ["CLANG_FULL_VERSION"],
-              "llvm_commit": os.environ["LLVM_COMMIT"],
-              "rust_toolchain": os.environ["RUST_TOOLCHAIN"],
-              "recipe_commit": os.environ["RECIPE_COMMIT"],
-          }
-          print("## Update toolchain.lock.json")
-          print("Copy this reviewed JSON snippet into `toolchain.lock.json`:")
-          print("```json")
-          print(json.dumps(snippet, indent=2))
-          print("```")
-          PY_LOCK_SUMMARY
+          python3 scripts/update_toolchain_lock.py \
+            --lock toolchain.lock.json \
+            --out /tmp/toolchain-lock-updated.json \
+            --repo-root . \
+            --image-repo "$IMAGE_REPO" \
+            --image-digest "$IMAGE_DIGEST" \
+            --clang-version "$CLANG_VER" \
+            --clang-full-version "$CLANG_FULL_VERSION" \
+            --llvm-commit "$LLVM_COMMIT" \
+            --rust-toolchain "$RUST_TOOLCHAIN" \
+            --recipe-commit "$RECIPE_COMMIT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload updated toolchain lockfile
+        if: ${{ inputs.repackage_only != true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-lock-updated
+          path: /tmp/toolchain-lock-updated.json
+          if-no-files-found: error
 
       - name: Package redistributable toolchain .tar.zst archives
         env:

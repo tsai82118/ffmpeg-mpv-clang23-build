@@ -1,0 +1,45 @@
+name: Watch High-Signal Toolchain Updates
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolchain-update-watch
+  cancel-in-progress: false
+
+jobs:
+  watch-toolchain:
+    name: Check Upstream Toolchain Signals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check stable toolchain tags and definitions
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/check_toolchain_updates.py \
+            --lock toolchain.lock.json \
+            --repo-root . \
+            --repo-slug "$GH_REPOSITORY" \
+            --json-out /tmp/toolchain-watch.json
+
+      - name: Synchronize deduplicated toolchain update issue
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REPO_OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOLCHAIN_NOTIFY_WEBHOOK_URL: ${{ secrets.TOOLCHAIN_NOTIFY_WEBHOOK_URL }}
+        run: |
+          python3 scripts/sync_toolchain_watch_issue.py \
+            --report /tmp/toolchain-watch.json

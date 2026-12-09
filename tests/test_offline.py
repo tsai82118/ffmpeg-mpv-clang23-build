@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import py_compile
+import re
 import shutil
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import unittest
 import zipfile
 from unittest import mock
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -446,10 +448,279 @@ class OfflineSuiteTests(unittest.TestCase):
             if p.suffix == ".py":
                 py_compile.compile(str(p), doraise=True)
 
+    def test_toolchain_update_watcher_helpers(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_toolchain_updates as checker  # type: ignore
+        import sync_toolchain_watch_issue as issue_sync  # type: ignore
+        import update_toolchain_lock as lock_updater  # type: ignore
+
+        llvm_tags = "\n".join((
+            "a" * 40 + "\trefs/tags/llvmorg-23.1.8",
+            "b" * 40 + "\trefs/tags/llvmorg-23.1.9",
+            "c" * 40 + "\trefs/tags/llvmorg-24.0.0-rc1",
+            "d" * 40 + "\trefs/tags/llvmorg-24.0.0-init",
+            "e" * 40 + "\trefs/tags/llvmorg-24.1.0",
+        ))
+        stable_llvm = checker.parse_versions(llvm_tags, checker.LLVM_TAG_RE)
+        self.assertEqual(stable_llvm[-1], (24, 1, 0), "pre-release LLVM tags must not be selected")
+        rust_tags = "\n".join((
+            "a" * 40 + "\trefs/tags/1.100.1",
+            "b" * 40 + "\trefs/tags/1.101.0-rc1",
+            "c" * 40 + "\trefs/tags/nightly-2026-12-09",
+        ))
+        self.assertEqual(checker.parse_versions(rust_tags, checker.RUST_TAG_RE), [(1, 100, 1)])
+
+        lock = {
+            "clang_version": "23",
+            "clang_full_version": "23.1.8",
+            "recipe_commit": "f" * 40,
+            "rust_release_version": "1.100.1",
+            "mingw_version": "v14.0.0",
+            "cargo_c_version": "v0.10.28",
+        }
+        with mock.patch.object(checker, "git_output", return_value=llvm_tags):
+            llvm_updates = checker.check_llvm(lock)
+        self.assertEqual({item["severity"] for item in llvm_updates}, {"CRITICAL/RELEASE", "MAJOR"})
+        self.assertEqual({item["latest"] for item in llvm_updates}, {"23.1.9", "24.1.0"})
+        with mock.patch.object(checker, "git_output", return_value=rust_tags):
+            self.assertEqual(checker.check_rust(lock), [])
+        with mock.patch.object(checker, "git_output", return_value="a" * 40 + "\trefs/tags/v14.0.0\n"):
+            self.assertEqual(
+                checker.check_versioned_release(lock, field="mingw_version", component="MinGW-w64", url="unused"),
+                [],
+            )
+        with mock.patch.object(
+            checker,
+            "git_output",
+            return_value="a" * 40 + "\trefs/tags/v0.10.29\n" + "b" * 40 + "\trefs/tags/v0.10.30-rc1\n",
+        ):
+            cargo_updates = checker.check_versioned_release(
+                lock, field="cargo_c_version", component="cargo-c", url="unused"
+            )
+        self.assertEqual(cargo_updates[0]["severity"], "RELEASE")
+        self.assertEqual(cargo_updates[0]["latest"], "v0.10.29")
+
+        with mock.patch.object(
+            checker.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["git"], 0, "", ""),
+        ) as git_run:
+            checker.run_git(["ls-remote", "https://example.invalid/repo.git"])
+            self.assertEqual(git_run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        with mock.patch.object(checker.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            with self.assertRaises(checker.VerificationError):
+                checker.run_git(["ls-remote", "https://example.invalid/repo.git"], timeout=1)
+        with mock.patch.object(checker.subprocess, "run", side_effect=OSError("network unavailable")):
+            with self.assertRaises(checker.VerificationError):
+                checker.run_git(["ls-remote", "https://example.invalid/repo.git"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dockerfile = root / "docker" / "Dockerfile.toolchain"
+            build_script = root / "scripts" / "build-toolchain.sh"
+            dockerfile.parent.mkdir(parents=True)
+            build_script.parent.mkdir(parents=True)
+            dockerfile.write_bytes(b"FROM scratch\n")
+            build_script.write_bytes(b"echo toolchain\n")
+            expected_hash = __import__("hashlib").sha256(b"FROM scratch\n\necho toolchain\n").hexdigest()
+            self.assertEqual(checker.definition_sha256(root), expected_hash)
+            self.assertEqual(checker.check_definition_drift({"definition_sha256": "stale"}, root)[0]["severity"], "BUILD-DEF-CHANGED")
+            self.assertEqual(checker.check_definition_drift({"definition_sha256": expected_hash}, root), [])
+            with mock.patch.object(
+                checker,
+                "latest_tracking_versions",
+                return_value={
+                    "rust_release_version": "1.100.1",
+                    "mingw_version": "v14.0.0",
+                    "cargo_c_version": "v0.10.28",
+                },
+            ):
+                updated = lock_updater.build_updated_lock(
+                    {"extra_preserved_key": "kept"},
+                    image_repo="ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain",
+                    image_digest="sha256:" + "a" * 64,
+                    clang_version="23",
+                    clang_full_version="23.1.8",
+                    llvm_commit="b" * 40,
+                    rust_toolchain="nightly-2026-12-09",
+                    recipe_commit="c" * 40,
+                    repo_root=root,
+                )
+            self.assertEqual(updated["definition_sha256"], expected_hash)
+            self.assertEqual(updated["extra_preserved_key"], "kept")
+            for key in ("image_repo", "image_digest", "clang_version", "clang_full_version", "llvm_commit", "rust_toolchain", "recipe_commit", "rust_release_version", "mingw_version", "cargo_c_version", "definition_sha256"):
+                self.assertIn(key, updated)
+            base_lock_path = root / "base-lock.json"
+            output_lock_path = root / "toolchain-lock-updated.json"
+            summary_path = root / "step-summary.md"
+            base_lock_path.write_text('{"preserved":"value"}\n', encoding="utf-8")
+            with mock.patch.object(
+                lock_updater.check_toolchain_updates,
+                "latest_tracking_versions",
+                return_value={
+                    "rust_release_version": "1.100.1",
+                    "mingw_version": "v14.0.0",
+                    "cargo_c_version": "v0.10.28",
+                },
+            ):
+                update_rc = lock_updater.main([
+                    "--lock", str(base_lock_path), "--out", str(output_lock_path),
+                    "--repo-root", str(root), "--image-repo", "ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain",
+                    "--image-digest", "sha256:" + "a" * 64, "--clang-version", "23",
+                    "--clang-full-version", "23.1.8", "--llvm-commit", "b" * 40,
+                    "--rust-toolchain", "nightly-2026-12-09", "--recipe-commit", "c" * 40,
+                    "--summary", str(summary_path),
+                ])
+            self.assertEqual(update_rc, 0)
+            generated_lock = json.loads(output_lock_path.read_text(encoding="utf-8"))
+            serialized_lock = json.dumps(generated_lock, indent=2, ensure_ascii=False)
+            self.assertIn(serialized_lock, summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(generated_lock["preserved"], "value")
+
+            incomplete_lock = root / "lock.json"
+            incomplete_lock.write_text("{}\n", encoding="utf-8")
+            report_path = root / "report.json"
+            with mock.patch.object(checker, "check_all", return_value=([], ["LLVM/Clang: timeout"])):
+                rc = checker.main([
+                    "--lock", str(incomplete_lock), "--repo-root", str(root),
+                    "--repo-slug", "tsai82118/ffmpeg-mpv-clang23-build", "--json-out", str(report_path),
+                ])
+            self.assertNotEqual(rc, 0)
+            incomplete_report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(incomplete_report["verification_complete"])
+            self.assertTrue(incomplete_report["errors"])
+
+            recipe = root / "recipe"
+            recipe.mkdir()
+            subprocess.run(["git", "init", str(recipe)], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(recipe), "config", "user.name", "Offline Test"], check=True)
+            subprocess.run(["git", "-C", str(recipe), "config", "user.email", "offline@example.invalid"], check=True)
+            (recipe / "toolchain" / "llvm").mkdir(parents=True)
+            (recipe / "toolchain" / "mingw-w64").mkdir(parents=True)
+            (recipe / "packages").mkdir()
+            (recipe / "toolchain" / "rustup.cmake").write_text("# rust toolchain\n", encoding="utf-8")
+            (recipe / "toolchain" / "llvm" / "llvm.cmake").write_text('set(clang_version "23")\n', encoding="utf-8")
+            (recipe / "toolchain" / "mingw-w64" / "mingw.cmake").write_text("# mingw v1\n", encoding="utf-8")
+            (recipe / "packages" / "demo.cmake").write_text("# package v1\n", encoding="utf-8")
+
+            def commit_recipe(message: str) -> str:
+                subprocess.run(["git", "-C", str(recipe), "add", "--all"], check=True)
+                subprocess.run(["git", "-C", str(recipe), "commit", "-m", message], check=True, capture_output=True, text=True)
+                return subprocess.run(
+                    ["git", "-C", str(recipe), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+            pinned_recipe = commit_recipe("base recipe")
+            local_lock = {**lock, "recipe_commit": pinned_recipe, "clang_version": "23"}
+            (recipe / "packages" / "demo.cmake").write_text("# package v2\n", encoding="utf-8")
+            commit_recipe("packages-only change")
+            self.assertEqual(checker.inspect_recipe_checkout(recipe, local_lock), [], "packages-only commits must be ignored")
+            (recipe / "toolchain" / "llvm" / "llvm.cmake").write_text('set(clang_version "24")\n', encoding="utf-8")
+            (recipe / "toolchain" / "mingw-w64" / "mingw.cmake").write_text("# mingw v2\n", encoding="utf-8")
+            commit_recipe("toolchain definitions change")
+            recipe_updates = checker.inspect_recipe_checkout(recipe, local_lock)
+            self.assertEqual({item["severity"] for item in recipe_updates}, {"MAJOR", "CRITICAL/RECIPE"})
+
+        updates = [
+            {"component": "Rust stable", "severity": "CRITICAL/SECURITY", "current": "1.100.1", "latest": "1.100.2", "details": "patch"},
+            {"component": "LLVM/Clang major", "severity": "MAJOR", "current": "23.1.8", "latest": "24.1.0", "details": "major"},
+        ]
+        report_a = checker.build_report(updates, [])
+        report_b = checker.build_report(reversed(updates), [])
+        self.assertEqual(report_a["fingerprint"], report_b["fingerprint"])
+        self.assertIn("<!-- toolchain-watch-fingerprint: " + report_a["fingerprint"] + " -->", report_a["markdown_body"])
+        self.assertIn("gh workflow run toolchain.yml --repo tsai82118/ffmpeg-mpv-clang23-build --ref main `", report_a["markdown_body"])
+        self.assertIn("gh workflow run toolchain.yml --repo tsai82118/ffmpeg-mpv-clang23-build --ref main \\", report_a["markdown_body"])
+
+        issue_report = checker.build_report(updates[:1], [])
+        issue_marker = f"<!-- toolchain-watch-fingerprint: {issue_report['fingerprint']} -->"
+        issue_calls: list[list[str]] = []
+
+        def fake_gh_same(args: list[str], **_kwargs: Any) -> str:
+            issue_calls.append(args)
+            if args[:2] == ["label", "list"]:
+                return json.dumps([{"name": issue_sync.LABEL}])
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([{"number": 17, "title": "existing", "body": issue_marker}])
+            return ""
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh_same), mock.patch.object(issue_sync, "send_webhook") as webhook:
+            self.assertEqual(
+                issue_sync.sync_report(issue_report, repo="tsai82118/ffmpeg-mpv-clang23-build", owner="tsai82118", webhook_url="https://example.invalid/hook"),
+                "unchanged",
+            )
+        self.assertEqual([call[:2] for call in issue_calls], [["label", "list"], ["issue", "list"]])
+        webhook.assert_not_called()
+
+        empty_report = checker.build_report([], [])
+        closing_calls: list[list[str]] = []
+
+        def fake_gh_close(args: list[str], **_kwargs: Any) -> str:
+            closing_calls.append(args)
+            if args[:2] == ["label", "list"]:
+                return json.dumps([{"name": issue_sync.LABEL}])
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([
+                    {"number": 19, "title": "old one", "body": "old"},
+                    {"number": 20, "title": "old two", "body": "old"},
+                ])
+            return ""
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh_close):
+            self.assertEqual(
+                issue_sync.sync_report(empty_report, repo="tsai82118/ffmpeg-mpv-clang23-build", owner="tsai82118"),
+                "closed",
+            )
+        self.assertEqual(sum(call[:2] == ["issue", "comment"] for call in closing_calls), 2)
+        self.assertEqual(sum(call[:2] == ["issue", "close"] for call in closing_calls), 2)
+
+        changed_issue_calls: list[list[str]] = []
+
+        def fake_gh_changed(args: list[str], **_kwargs: Any) -> str:
+            changed_issue_calls.append(args)
+            if args[:2] == ["label", "list"]:
+                return json.dumps([{"name": issue_sync.LABEL}])
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([{"number": 18, "title": "old", "body": "old fingerprint"}])
+            if args[:2] == ["issue", "edit"]:
+                body_path = Path(args[args.index("--body-file") + 1])
+                self.assertIn(issue_marker, body_path.read_text(encoding="utf-8"))
+            return ""
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh_changed), mock.patch.object(issue_sync, "send_webhook") as webhook:
+            self.assertEqual(
+                issue_sync.sync_report(issue_report, repo="tsai82118/ffmpeg-mpv-clang23-build", owner="tsai82118", webhook_url="https://example.invalid/hook"),
+                "updated",
+            )
+        self.assertTrue(any(call[:2] == ["issue", "edit"] for call in changed_issue_calls))
+        self.assertTrue(any(call[:2] == ["issue", "comment"] for call in changed_issue_calls))
+        webhook.assert_called_once()
+
+        create_issue_calls: list[list[str]] = []
+
+        def fake_gh_create(args: list[str], **_kwargs: Any) -> str:
+            create_issue_calls.append(args)
+            if args[:2] == ["label", "list"]:
+                return json.dumps([{"name": issue_sync.LABEL}])
+            if args[:2] == ["issue", "list"]:
+                return "[]"
+            return ""
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh_create), mock.patch.object(issue_sync, "send_webhook") as webhook:
+            self.assertEqual(
+                issue_sync.sync_report(issue_report, repo="tsai82118/ffmpeg-mpv-clang23-build", owner="tsai82118", webhook_url="https://example.invalid/hook"),
+                "created",
+            )
+        create_call = next(call for call in create_issue_calls if call[:2] == ["issue", "create"])
+        self.assertEqual(create_call[create_call.index("--assignee") + 1], "tsai82118")
+        self.assertIn(issue_sync.LABEL, create_call)
+        webhook.assert_called_once()
+
     def test_workflows_syntax_and_contracts(self) -> None:
         wf_dir = REPO_ROOT / ".github" / "workflows"
         toolchain_yml = (wf_dir / "toolchain.yml").read_text(encoding="utf-8")
         daily_yml = (wf_dir / "daily-build.yml").read_text(encoding="utf-8")
+        watcher_yml = (wf_dir / "toolchain-watch.yml").read_text(encoding="utf-8")
 
         try:
             import yaml  # type: ignore
@@ -459,10 +730,11 @@ class OfflineSuiteTests(unittest.TestCase):
         if yaml is not None:
             tc_data = yaml.safe_load(toolchain_yml)
             db_data = yaml.safe_load(daily_yml)
+            watch_data = yaml.safe_load(watcher_yml)
             tc_on = tc_data.get("on", tc_data.get(True))
             db_on = db_data.get("on", db_data.get(True))
-            self.assertIn("schedule", tc_on)
-            self.assertIn("workflow_dispatch", tc_on)
+            watch_on = watch_data.get("on", watch_data.get(True))
+            self.assertEqual(set(tc_on), {"workflow_dispatch"})
             self.assertEqual(tc_data["permissions"], {"contents": "read"})
             self.assertEqual(
                 tc_data["jobs"]["build-toolchain"]["permissions"],
@@ -470,6 +742,13 @@ class OfflineSuiteTests(unittest.TestCase):
             )
             self.assertIn("schedule", db_on)
             self.assertIn("workflow_dispatch", db_on)
+            self.assertIn("schedule", watch_on)
+            self.assertIn("workflow_dispatch", watch_on)
+            self.assertEqual(watch_data["permissions"], {"contents": "read"})
+            self.assertEqual(
+                watch_data["jobs"]["watch-toolchain"]["permissions"],
+                {"contents": "read", "issues": "write"},
+            )
             self.assertEqual(db_data["permissions"], {"contents": "read"})
             self.assertEqual(db_data["jobs"]["check-updates"]["permissions"], {"contents": "read", "packages": "read"})
             self.assertEqual(db_data["jobs"]["build"]["permissions"], {"contents": "read", "packages": "read"})
@@ -478,6 +757,8 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
         else:
             self.assertIn("workflow_dispatch:", toolchain_yml)
+            self.assertNotIn("  schedule:", toolchain_yml)
+            self.assertIn("schedule:", watcher_yml)
             self.assertIn("check-updates:", daily_yml)
             self.assertIn("verify-windows:", daily_yml)
             self.assertIn("release:", daily_yml)
@@ -491,7 +772,7 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertNotIn("fallocate -l 6G /swapfile\n", toolchain_yml)
         self.assertNotIn("fallocate -l 6G /swapfile\n", daily_yml)
         self.assertNotIn("RELNOTES_EOF", daily_yml)
-        for wf_name, wf_txt in (("toolchain.yml", toolchain_yml), ("daily-build.yml", daily_yml)):
+        for wf_name, wf_txt in (("toolchain.yml", toolchain_yml), ("daily-build.yml", daily_yml), ("toolchain-watch.yml", watcher_yml)):
             in_run_block = False
             run_indent = 0
             for lineno, line in enumerate(wf_txt.splitlines(), 1):
@@ -515,6 +796,18 @@ class OfflineSuiteTests(unittest.TestCase):
                     in_run_block = True
                     run_indent = indent
         self.assertIn("toolchain=/tmp/toolchain-out", toolchain_yml)
+        self.assertNotIn("schedule:", toolchain_yml)
+        self.assertNotIn('EVENT_NAME" == "schedule"', toolchain_yml)
+        self.assertIn("Generate complete updated toolchain.lock.json", toolchain_yml)
+        self.assertIn("actions/upload-artifact@v7", toolchain_yml)
+        self.assertIn("name: toolchain-lock-updated", toolchain_yml)
+        self.assertIn("--summary \"$GITHUB_STEP_SUMMARY\"", toolchain_yml)
+        self.assertIn("scripts/update_toolchain_lock.py", toolchain_yml)
+        self.assertIn("python3 scripts/check_toolchain_updates.py", watcher_yml)
+        self.assertIn('--repo-slug "$GH_REPOSITORY"', watcher_yml)
+        self.assertIn("python3 scripts/sync_toolchain_watch_issue.py", watcher_yml)
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", watcher_yml)
+        self.assertIn("TOOLCHAIN_NOTIFY_WEBHOOK_URL: ${{ secrets.TOOLCHAIN_NOTIFY_WEBHOOK_URL }}", watcher_yml)
         self.assertIn("--user --no-cache-dir", toolchain_yml)
         self.assertIn("python3-jinja2", toolchain_yml)
         self.assertIn("tr '[:upper:]' '[:lower:]'", toolchain_yml)
@@ -572,7 +865,11 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("繁體中文簡明說明 (zh-TW)", daily_yml)
         self.assertIn("繁體中文簡明說明 (zh-TW)", toolchain_yml)
 
-        for wf_name, wf_data in (("daily-build.yml", db_data if yaml is not None else None), ("toolchain.yml", tc_data if yaml is not None else None)):
+        for wf_name, wf_data in (
+            ("daily-build.yml", db_data if yaml is not None else None),
+            ("toolchain.yml", tc_data if yaml is not None else None),
+            ("toolchain-watch.yml", watch_data if yaml is not None else None),
+        ):
             if wf_data is None:
                 continue
             for job_name, job in wf_data.get("jobs", {}).items():
@@ -595,6 +892,10 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertRegex(lock_data["llvm_commit"], r"^[0-9a-f]{40}$")
         self.assertRegex(lock_data["recipe_commit"], r"^[0-9a-f]{40}$")
         self.assertRegex(lock_data["rust_toolchain"], r"^(?:stable|beta|nightly)-\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(lock_data["rust_release_version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(lock_data["mingw_version"], r"^v\d+\.\d+\.\d+$")
+        self.assertRegex(lock_data["cargo_c_version"], r"^v\d+\.\d+\.\d+$")
+        self.assertTrue(lock_data["definition_sha256"] == "stale" or re.fullmatch(r"[0-9a-f]{64}", lock_data["definition_sha256"]))
         self.assertTrue(lock_data["rust_toolchain"])
 
         self.assertNotIn('gh release delete "$TAG"', daily_yml)
@@ -607,6 +908,8 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('printf -- \'- **Toolchain Image Digest:** `%s`\\n\' "$TOOLCHAIN_DIGEST"', daily_yml)
         self.assertIn("toolchain.lock.json", daily_yml)
         self.assertNotIn("toolchain:latest", daily_yml)
+        self.assertIn('"") TOOLCHAIN_DIGEST="$LOCK_DIGEST" ;;', daily_yml)
+        self.assertIn('TOOLCHAIN_DIGEST="$INPUT_TOOLCHAIN_REF"', daily_yml)
         self.assertLess(daily_yml.index("name: Validate workflow inputs"), daily_yml.index("name: Checkout repository"))
         self.assertIn("Invalid ffmpeg_ref input", daily_yml)
         self.assertIn('gh release delete "$old"', daily_yml)
@@ -648,6 +951,7 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn(needle, fetch_txt, f"Missing expected contract in fetch-toolchain.sh: {needle}")
 
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        contributors_txt = (REPO_ROOT / "CONTRIBUTORS.md").read_text(encoding="utf-8")
         for needle in (
             "為什麼值得做",
             "x86-64-v3",
@@ -669,8 +973,18 @@ class OfflineSuiteTests(unittest.TestCase):
             "lcevc_dec",
             "No Warranty",
             "toolchain-llvm23-licenses.tar.zst",
+            "Codex (OpenAI)",
+            "toolchain-watch.yml",
+            "僅能手動執行",
         ):
             self.assertIn(needle, readme_txt, f"Missing expected section/keyword in README.md: {needle}")
+        for needle in (
+            "Codex (OpenAI)",
+            "chatgpt-codex-connector[bot]",
+            "Co-authored-by: codex <codex@openai.com>",
+            "check_toolchain_updates.py",
+        ):
+            self.assertIn(needle, contributors_txt, f"Missing Codex contributor credit in CONTRIBUTORS.md: {needle}")
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
     def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
