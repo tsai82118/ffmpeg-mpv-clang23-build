@@ -91,7 +91,7 @@ def fix_gme_pc(install_prefix: Path) -> None:
                 break
 
     if dst_pc.is_file():
-        use_libcxx = (install_prefix / "lib" / "libc++.a").is_file()
+        use_libcxx = (install_prefix / "lib" / "libc++.a").is_file() or ("clang" in str(install_prefix))
         target_cxx_lib = "-lc++" if use_libcxx else "-lstdc++"
         txt = dst_pc.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         lines = txt.splitlines()
@@ -172,7 +172,7 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
         orig_s = s
 
         s = re.sub(
-            r"https://bitbucket\.org/mpyne/game-music-emu(?:\.git)?",
+            r"https://bitbucket\.org/mpyne/game-music-emu(?:\.git)?/?",
             "https://github.com/libgme/game-music-emu.git",
             s,
         )
@@ -191,7 +191,7 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
         ]
         missing_flags: list[str] = []
         for key, val in gme_flags:
-            flag_re = re.compile(rf"^([ \t]*)-D{re.escape(key)}=[^\r\n]*$", flags=re.M)
+            flag_re = re.compile(rf"^([ \t]*)-D{re.escape(key)}=[^\r\n]*(\r?\n)?", flags=re.M)
             found = False
 
             def _normalize_flag(m: re.Match[str], *, flag_val: str = val) -> str:
@@ -199,7 +199,7 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
                 if found:
                     return ""
                 found = True
-                return f"{m.group(1)}-D{key}={flag_val}"
+                return f"{m.group(1)}-D{key}={flag_val}{m.group(2) or ''}"
 
             s = flag_re.sub(_normalize_flag, s)
             if not found:
@@ -232,13 +232,42 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
                 )
 
         if "--fix-gme-pc" not in s:
-            s, _ = re.subn(
-                r"^([ \t]*INSTALL_COMMAND[^\n]+)$",
-                lambda m: f"{m.group(1)}\n        COMMAND python3 {COMPAT_SCRIPT} --fix-gme-pc ${{MINGW_INSTALL_PREFIX}}",
-                s,
-                count=1,
-                flags=re.M,
-            )
+            fixer_command = f"COMMAND python3 {COMPAT_SCRIPT} --fix-gme-pc ${{MINGW_INSTALL_PREFIX}}"
+            log_download = re.search(r"(?m)^([ \t]*)LOG_DOWNLOAD\b[^\r\n]*(?:\r?\n)?", s)
+            install_command = re.search(r"(?m)^([ \t]*)INSTALL_COMMAND\b", s)
+            if log_download:
+                indent = log_download.group(1) + "    "
+                insert_at = log_download.start()
+            elif install_command:
+                block_close = re.search(r"(?m)^[ \t]*\)\s*$", s[install_command.end() :])
+                if block_close:
+                    block_end = install_command.end() + block_close.start()
+                    property_re = re.compile(
+                        r"(?m)^([ \t]*)(?:"
+                        r"PREFIX|TMP_DIR|STAMP_DIR|LOG_DIR|DOWNLOAD_DIR|SOURCE_DIR|BINARY_DIR|INSTALL_DIR|"
+                        r"DOWNLOAD_COMMAND|URL|URL_HASH|DOWNLOAD_NAME|DOWNLOAD_NO_EXTRACT|"
+                        r"GIT_REPOSITORY|GIT_TAG|GIT_RESET|GIT_SUBMODULES|GIT_SHALLOW|GIT_PROGRESS|GIT_CONFIG|"
+                        r"UPDATE_COMMAND|PATCH_COMMAND|CONFIGURE_COMMAND|BUILD_COMMAND|TEST_COMMAND|"
+                        r"BUILD_IN_SOURCE|BUILD_ALWAYS|BUILD_BYPRODUCTS|TEST_BEFORE_INSTALL|TEST_AFTER_INSTALL|"
+                        r"TEST_EXCLUDE_FROM_MAIN|CMAKE_ARGS|CMAKE_CACHE_ARGS|CMAKE_CACHE_DEFAULT_ARGS|LIST_SEPARATOR|"
+                        r"DEPENDS|LOG_[A-Z_]+|USES_TERMINAL_[A-Z_]+|JOB_SERVER_AWARE)\b",
+                    )
+                    next_property = property_re.search(s[install_command.end() : block_end])
+                    insert_at = (
+                        install_command.end() + next_property.start()
+                        if next_property
+                        else block_end
+                    )
+                    indent = (next_property.group(1) + "    ") if next_property else (install_command.group(1) + "    ")
+                else:
+                    insert_at = install_command.end()
+                    indent = install_command.group(1) + "    "
+            else:
+                insert_at = -1
+                indent = "        "
+
+            if insert_at >= 0:
+                s = s[:insert_at] + f"{indent}{fixer_command}\n" + s[insert_at:]
 
         if s != orig_s:
             gme_cmake.write_text(s, encoding="utf-8", newline="\n")

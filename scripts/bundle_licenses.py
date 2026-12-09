@@ -119,6 +119,15 @@ def main() -> int:
         if args.license == "gpl"
         else "Non-free (personal build only, unredistributable)"
     )
+    build_metadata_lines = []
+    for key, label in (
+        ("ffmpeg_ref", "FFmpeg Ref"),
+        ("recipe_commit", "mpv-winbuild-cmake Recipe Commit"),
+        ("toolchain_digest", "Toolchain Image Digest"),
+    ):
+        value = rev_data.get(key)
+        if value:
+            build_metadata_lines.append(f"- **{label}:** `{value}`")
     lines: list[str] = [
         f"# Third-Party Licenses, Corresponding Source & Patent Notice ({args.package})",
         "",
@@ -126,6 +135,7 @@ def main() -> int:
         f"- **Project Build Scripts License:** `MIT` ([{repo_base}]({repo_base})) (third-party patch `overlays/patches/v9-libvvdec.patch` retains upstream `LGPL-2.1-or-later`)",
         f"- **Full License Text:** See [`LICENSE.txt`](./LICENSE.txt) (GNU General Public License v3.0)",
         f"- **Snapshot Timestamp (UTC):** `{saved_utc}` | **Compiler:** LLVM/Clang `{clang_ver}`",
+        *build_metadata_lines,
         "",
         "> **Actual Binary License & Dependency Audit Note:** The effective license of any compiled executable depends on the exact libraries compiled in, static/dynamic linkage mode, and exact versions recorded in [`revisions.json`](./revisions.json), `build-report.json`, and `ffmpeg -buildconf`. Summary lists do not substitute for full dependency verification.",
         "",

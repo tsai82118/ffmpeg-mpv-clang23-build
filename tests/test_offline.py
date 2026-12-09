@@ -187,7 +187,7 @@ ExternalProject_Add(x265
 
     (repo_dir / "packages" / "game-music-emu.cmake").write_text(
         """ExternalProject_Add(game-music-emu
-    GIT_REPOSITORY https://bitbucket.org/mpyne/game-music-emu.git
+    GIT_REPOSITORY https://bitbucket.org/mpyne/game-music-emu.git/
     SOURCE_DIR ${SOURCE_LOCATION}
     GIT_CLONE_FLAGS "--filter=tree:0"
     UPDATE_COMMAND ""
@@ -197,9 +197,13 @@ ExternalProject_Add(x265
         -DCMAKE_INSTALL_PREFIX=${MINGW_INSTALL_PREFIX}
         -DCMAKE_FIND_ROOT_PATH=${MINGW_INSTALL_PREFIX}
         -DBUILD_SHARED_LIBS=OFF
+        -DGME_BUILD_STATIC=OFF
+        -DGME_BUILD_STATIC=OFF
         -DENABLE_UBSAN=NO
     BUILD_COMMAND ${MAKE} -C <BINARY_DIR>
-    INSTALL_COMMAND ${MAKE} -C <BINARY_DIR> install
+    INSTALL_COMMAND
+        ${MAKE} -C <BINARY_DIR> install
+        COMMAND ${CMAKE_COMMAND} -E echo install-extra
     LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
 )
 """,
@@ -755,6 +759,48 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(db_data["jobs"]["verify-windows"]["permissions"], {"contents": "read"})
             self.assertEqual(db_data["jobs"]["release"]["permissions"], {"contents": "write"})
             self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
+
+            eval_step = next(
+                step for step in db_data["jobs"]["check-updates"]["steps"]
+                if step.get("name") == "Evaluate upstream deltas and matrix"
+            )
+            eval_run = eval_step["run"]
+            overlay_commands = (
+                'python3 overlays/apply_overlay.py --repo /tmp/recipe --license gpl --ffmpeg-ref "$FFMPEG_REF" --x265-12bit',
+                "python3 overlays/apply_wave2_codecs.py /tmp/recipe/packages",
+                "python3 overlays/apply_compat_fixes.py /tmp/recipe/packages --license gpl",
+                "python3 overlays/apply_vmaf_overlay.py --repo /tmp/recipe",
+                "python3 overlays/apply_wave3_parity.py --repo /tmp/recipe --helper-path overlays/wave3_helper.py",
+            )
+            overlay_positions = [eval_run.index(command) for command in overlay_commands]
+            check_updates_pos = eval_run.index("python3 scripts/check_updates.py")
+            self.assertEqual(overlay_positions, sorted(overlay_positions))
+            self.assertLess(max(overlay_positions), check_updates_pos)
+
+            release_steps = db_data["jobs"]["release"]["steps"]
+            publish_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Publish dated release as Latest")
+            prune_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Prune dated releases beyond newest 14")
+            self.assertLess(publish_idx, prune_idx)
+            self.assertIn('gh release edit "$TAG" -R "$GH_REPOSITORY" --draft=false --latest', release_steps[publish_idx]["run"])
+            self.assertIn("rows[14:]", release_steps[prune_idx]["run"])
+            self.assertIn('gh release delete "$old"', release_steps[prune_idx]["run"])
+
+            tc_release_step = next(
+                step for step in tc_data["jobs"]["build-toolchain"]["steps"]
+                if step.get("name") == "Publish prebuilt toolchain release (toolchain-latest)"
+            )
+            tc_release_run = tc_release_step["run"]
+            archive_uploads = [
+                match.start() for match in re.finditer(r'gh release upload toolchain-latest "\$\{ARCHIVES\[@\]\}"', tc_release_run)
+            ]
+            final_uploads = [
+                match.start() for match in re.finditer(r'gh release upload toolchain-latest "\$\{FINAL_ASSETS\[@\]\}"', tc_release_run)
+            ]
+            self.assertEqual(len(archive_uploads), 2)
+            self.assertEqual(len(final_uploads), 2)
+            for archive_pos, final_pos in zip(archive_uploads, final_uploads):
+                self.assertLess(archive_pos, final_pos)
+            self.assertIn('FINAL_ASSETS=("$DIST/toolchain-metadata.json" "$DIST/SHA256SUMS-toolchain.txt")', tc_release_run)
         else:
             self.assertIn("workflow_dispatch:", toolchain_yml)
             self.assertNotIn("  schedule:", toolchain_yml)
@@ -789,8 +835,8 @@ class OfflineSuiteTests(unittest.TestCase):
                     else:
                         self.assertNotRegex(
                             line,
-                            r"\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)",
-                            f"{wf_name}:{lineno}: workflow input is interpolated directly inside run:",
+                            r"\$\{\{\s*(?:inputs\.|github\.event\.inputs\.|needs\.[A-Za-z0-9_-]+\.outputs\.)",
+                            f"{wf_name}:{lineno}: dynamic workflow value is interpolated directly inside run:",
                         )
                 if not in_run_block and line.lstrip().startswith("run: |"):
                     in_run_block = True
@@ -877,8 +923,8 @@ class OfflineSuiteTests(unittest.TestCase):
                     run_text = step.get("run", "")
                     self.assertNotRegex(
                         run_text,
-                        r"\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)",
-                        f"{wf_name}:{job_name} interpolates workflow input directly in run:",
+                        r"\$\{\{\s*(?:inputs\.|github\.event\.inputs\.|needs\.[A-Za-z0-9_-]+\.outputs\.)",
+                        f"{wf_name}:{job_name} interpolates a dynamic value directly in run:",
                     )
                     if step.get("name", "").startswith("Build dual GPLv3 archives"):
                         self.assertRegex(run_text, r"docker run[\s\S]*?\"\$IMAGE\"")
@@ -949,6 +995,30 @@ class OfflineSuiteTests(unittest.TestCase):
             "glibc",
         ):
             self.assertIn(needle, fetch_txt, f"Missing expected contract in fetch-toolchain.sh: {needle}")
+
+        version_sources = {
+            "toolchain.yml": toolchain_yml,
+            "build-ci.sh": (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8"),
+            "build-toolchain.sh": bt_txt,
+            "fetch-toolchain.sh": fetch_txt,
+        }
+        for name, source in version_sources.items():
+            self.assertIn('=~ ^[0-9]{1,3}$', source, f"{name} must validate CLANG_VER before constructing paths")
+            self.assertIn(
+                'm = re.search(r"\\bclang version\\s+(\\d+)", text)',
+                source,
+                f"{name} must parse the reported Clang major version",
+            )
+            expected_arg = "sys.argv[1]" if name == "toolchain.yml" else "expected"
+            self.assertIn(
+                f"m.group(1) != {expected_arg}",
+                source,
+                f"{name} must compare reported Clang major to CLANG_VER",
+            )
+
+        ci_build_txt = version_sources["build-ci.sh"]
+        self.assertIn('for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do', ci_build_txt)
+        self.assertIn('"$compiler" --version 2>&1', ci_build_txt)
 
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         contributors_txt = (REPO_ROOT / "CONTRIBUTORS.md").read_text(encoding="utf-8")
@@ -1032,6 +1102,13 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertNotIn("-DENABLE_UBSAN=NO", gme_txt)
                 self.assertIn("--patch-gme", gme_txt)
                 self.assertIn("--fix-gme-pc", gme_txt)
+                self.assertLess(
+                    gme_txt.index("COMMAND ${CMAKE_COMMAND} -E echo install-extra"),
+                    gme_txt.index("--fix-gme-pc"),
+                    "GME pc fixer must follow the entire multi-line INSTALL_COMMAND",
+                )
+                self.assertLess(gme_txt.index("--fix-gme-pc"), gme_txt.index("LOG_DOWNLOAD 1"))
+                self.assertNotIn("\n\n", gme_txt, "Removing duplicate GME flags must not leave blank lines")
                 for gme_flag in (
                     "-DCMAKE_CXX_STANDARD=14",
                     "-DCMAKE_CXX_STANDARD_REQUIRED=ON",
@@ -1071,6 +1148,19 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertTrue((gme_prefix / "lib" / "libgme.a").is_file())
             self.assertEqual(gme_pc.read_text(encoding="utf-8").count("-lc++"), 1)
             self.assertNotIn("-lstdc++", gme_pc.read_text(encoding="utf-8"))
+
+            clang_prefix = Path(tmp) / "clang-prefix"
+            (clang_prefix / "lib" / "pkgconfig").mkdir(parents=True)
+            clang_pc = clang_prefix / "lib" / "pkgconfig" / "libgme.pc"
+            clang_pc.write_text("Libs.private: -lstdc++ -lz\n", encoding="utf-8")
+            clang_fixed = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_compat_fixes.py"), "--fix-gme-pc", str(clang_prefix)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(clang_fixed.returncode, 0, clang_fixed.stdout + clang_fixed.stderr)
+            self.assertIn("-lc++", clang_pc.read_text(encoding="utf-8"))
+            self.assertNotIn("-lstdc++", clang_pc.read_text(encoding="utf-8"))
 
             nf_repo = Path(tmp) / "repo-nonfree"
             create_mock_upstream_repo(nf_repo)
@@ -1122,6 +1212,37 @@ class OfflineSuiteTests(unittest.TestCase):
                     self.assertNotIn("GIT_TAG release/7.1", ffmpeg_txt)
                 else:
                     self.assertIn("GIT_TAG release/7.1", ffmpeg_txt)
+
+    def test_gme_pc_fixer_fallback_after_multiline_install_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "packages"
+            pkg_dir.mkdir()
+            gme_file = pkg_dir / "game-music-emu.cmake"
+            gme_file.write_text(
+                """ExternalProject_Add(game-music-emu
+    GIT_REPOSITORY https://bitbucket.org/mpyne/game-music-emu.git/
+    CONFIGURE_COMMAND cmake -S <SOURCE_DIR> -B <BINARY_DIR>
+        -DCMAKE_BUILD_TYPE=Release
+    INSTALL_COMMAND
+        ${MAKE} -C <BINARY_DIR> install
+        COMMAND ${CMAKE_COMMAND} -E echo install-extra
+    TEST_COMMAND ${CMAKE_COMMAND} -E echo test
+)
+""",
+                encoding="utf-8",
+            )
+            patched = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_compat_fixes.py"), str(pkg_dir), "--license", "gpl"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "ENABLE_EXTRA_CODECS": "0"},
+            )
+            self.assertEqual(patched.returncode, 0, patched.stdout + patched.stderr)
+            text = gme_file.read_text(encoding="utf-8")
+            self.assertIn("https://github.com/libgme/game-music-emu.git", text)
+            self.assertNotIn("bitbucket.org", text)
+            self.assertLess(text.index("COMMAND ${CMAKE_COMMAND} -E echo install-extra"), text.index("--fix-gme-pc"))
+            self.assertLess(text.index("--fix-gme-pc"), text.index("TEST_COMMAND"))
 
     def test_build_ci_copy_exe_fresh_scope_conflicts_and_strip_errors(self) -> None:
         bash_bin = shutil.which("bash")
@@ -1191,6 +1312,8 @@ class OfflineSuiteTests(unittest.TestCase):
             outside = root / "outside"
             for directory in (build, prefix, outside):
                 directory.mkdir()
+            install_bin = prefix / "bin"
+            install_bin.mkdir()
             candidate = build / "sample.exe"
             stamp = build / ".build-start-stamp"
             strip_ok = root / "strip-ok.sh"
@@ -1222,6 +1345,19 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertNotEqual(out_of_scope.returncode, 0)
             self.assertIn("outside this build/install tree", out_of_scope.stderr)
 
+            installed_candidate = install_bin / "sample.exe"
+            installed_candidate.write_bytes(b"stripped install copy")
+            os.utime(candidate, (500, 500))
+            os.utime(installed_candidate, (500, 500))
+            preferred_install = run_copy(root, build, strip_ok, stamp)
+            self.assertEqual(preferred_install.returncode, 0, preferred_install.stdout + preferred_install.stderr)
+            self.assertEqual(
+                (root / "copied.exe").read_bytes(),
+                b"stripped install copy",
+                "A fresh install binary must win over a conflicting build-tree binary",
+            )
+            installed_candidate.unlink()
+
             strip_fail = root / "strip-fail.sh"
             strip_fail.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
             strip_fail.chmod(0o755)
@@ -1238,6 +1374,9 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do", build_script)
         self.assertIn('if [[ "$exe" == "ffplay.exe" ]]; then', build_script)
         self.assertIn('touch "$BUILD_DIR/.build-start-stamp"', build_script)
+        self.assertIn('for tier in install build; do', build_script)
+        self.assertIn('search_dirs=("$MINGW_PREFIX/bin")', build_script)
+        self.assertIn('"$BUILD_DIR"/mpv-x86_64* "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"', build_script)
 
     def test_build_ci_ffmpeg_ref_shell_validation(self) -> None:
         bash_bin = shutil.which("bash")
@@ -1319,7 +1458,19 @@ class OfflineSuiteTests(unittest.TestCase):
             (mock_src / "vvdec" / "LICENSE.txt").write_text("The Clear BSD License (VVdeC)\n", encoding="utf-8")
 
             rev = stage / "revisions.json"
-            rev.write_text(json.dumps({"clang_version": "23", "revisions": {"ffmpeg": "aaaa"}, "repo_urls": {}}), encoding="utf-8")
+            rev.write_text(
+                json.dumps(
+                    {
+                        "clang_version": "23",
+                        "ffmpeg_ref": "release/7.1",
+                        "recipe_commit": "b" * 40,
+                        "toolchain_digest": "sha256:" + "c" * 64,
+                        "revisions": {"ffmpeg": "aaaa"},
+                        "repo_urls": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
             subprocess.run(
                 [
                     sys.executable,
@@ -1348,6 +1499,9 @@ class OfflineSuiteTests(unittest.TestCase):
                 "Patent Notice",
                 "No Warranty",
                 "https://github.com/tsai82118/ffmpeg-mpv-clang23-build/tree/abc",
+                "**FFmpeg Ref:** `release/7.1`",
+                f"**mpv-winbuild-cmake Recipe Commit:** `{'b' * 40}`",
+                f"**Toolchain Image Digest:** `{'sha256:' + 'c' * 64}`",
                 "/issues",
             ):
                 self.assertIn(needle, lic_md, f"Missing license notice in THIRD_PARTY_LICENSES.md: {needle}")

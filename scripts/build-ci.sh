@@ -393,8 +393,9 @@ copy_exe() {
     local dst="$2"
     shift 2
     local stamp="${BUILD_START_STAMP:-${BUILD_DIR:-}/.build-start-stamp}"
-    local candidate resolved allowed root root_real
+    local candidate resolved allowed root root_real dir tier
     local found=""
+    local search_dirs=()
     local candidates=()
 
     if [[ "$name" == */* || "$name" == *\\* ]]; then
@@ -410,46 +411,61 @@ copy_exe() {
         return 2
     fi
 
-    for dir in "$@"; do
-        candidate="$dir/$name"
-        if [[ ! -f "$candidate" ]]; then
-            continue
+    for tier in install build; do
+        candidates=()
+        if [[ "$tier" == "install" ]]; then
+            search_dirs=("$MINGW_PREFIX/bin")
+        else
+            search_dirs=("$@")
         fi
 
-        resolved="$(realpath -e -- "$candidate" 2>/dev/null)" || {
-            echo "ERROR: Could not resolve executable candidate: $candidate" >&2
-            return 2
-        }
-        allowed=0
-        for root in "$BUILD_DIR" "$MINGW_PREFIX"; do
-            root_real="$(realpath -e -- "$root" 2>/dev/null)" || continue
-            if [[ "$resolved" == "$root_real"/* ]]; then
-                allowed=1
-                break
+        for dir in "${search_dirs[@]}"; do
+            if [[ "$tier" == "build" && "$dir" == "$MINGW_PREFIX/bin" ]]; then
+                continue
             fi
+            candidate="$dir/$name"
+            if [[ ! -f "$candidate" ]]; then
+                continue
+            fi
+
+            resolved="$(realpath -e -- "$candidate" 2>/dev/null)" || {
+                echo "ERROR: Could not resolve executable candidate: $candidate" >&2
+                return 2
+            }
+            allowed=0
+            for root in "$BUILD_DIR" "$MINGW_PREFIX"; do
+                root_real="$(realpath -e -- "$root" 2>/dev/null)" || continue
+                if [[ "$resolved" == "$root_real"/* ]]; then
+                    allowed=1
+                    break
+                fi
+            done
+            if [[ "$allowed" -ne 1 ]]; then
+                echo "ERROR: Executable candidate is outside this build/install tree: $candidate -> $resolved" >&2
+                return 2
+            fi
+            if [[ ! "$resolved" -nt "$stamp" ]]; then
+                continue
+            fi
+            candidates+=("$resolved")
         done
-        if [[ "$allowed" -ne 1 ]]; then
-            echo "ERROR: Executable candidate is outside this build/install tree: $candidate -> $resolved" >&2
-            return 2
+
+        if [[ "${#candidates[@]}" -gt 0 ]]; then
+            found="${candidates[0]}"
+            for candidate in "${candidates[@]:1}"; do
+                if ! cmp -s -- "$found" "$candidate"; then
+                    echo "ERROR: Conflicting fresh $name candidates found in $tier tier: $found and $candidate" >&2
+                    return 2
+                fi
+            done
+            break
         fi
-        if [[ ! "$resolved" -nt "$stamp" ]]; then
-            continue
-        fi
-        candidates+=("$resolved")
     done
 
-    if [[ "${#candidates[@]}" -eq 0 ]]; then
+    if [[ -z "$found" ]]; then
         echo "ERROR: No fresh $name candidate newer than $stamp in the explicit build/install locations." >&2
         return 1
     fi
-
-    found="${candidates[0]}"
-    for candidate in "${candidates[@]:1}"; do
-        if ! cmp -s -- "$found" "$candidate"; then
-            echo "ERROR: Conflicting fresh $name candidates found: $found and $candidate" >&2
-            return 2
-        fi
-    done
 
     if [[ -z "${STRIP_BIN:-}" || ! -x "$STRIP_BIN" ]]; then
         echo "ERROR: Required strip tool is missing or not executable: ${STRIP_BIN:-<unset>}" >&2
@@ -568,27 +584,32 @@ export PATH="$CLANG_ROOT/bin:$PATH"
 
 relocate_clang_symlinks "$CLANG_ROOT/bin"
 
+HOST_CLANG="$CLANG_ROOT/bin/clang"
 CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
-if [[ ! -x "$CROSS_CLANG" ]]; then
-    echo "ERROR: Missing cross Clang compiler: $CROSS_CLANG" >&2
-    exit 1
-fi
-if ! "$CROSS_CLANG" --version 2>&1 | python3 -c '
+for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
+    if [[ ! -x "$compiler" ]]; then
+        echo "ERROR: Missing Clang compiler: $compiler" >&2
+        exit 1
+    fi
+done
+for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
+    if ! "$compiler" --version 2>&1 | python3 -c '
 import re, sys
 expected = sys.argv[1]
 text = sys.stdin.read()
 m = re.search(r"\bclang version\s+(\d+)", text)
 if not m:
-    print("ERROR: Could not parse cross Clang version output", file=sys.stderr)
+    print("ERROR: Could not parse Clang version output", file=sys.stderr)
     raise SystemExit(1)
 if m.group(1) != expected:
-    print(f"ERROR: Cross Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
+    print(f"ERROR: Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
     raise SystemExit(1)
-print(f"Cross Clang major version verified: {m.group(1)}")
+print(f"Clang major version verified: {m.group(1)}")
 ' "$CLANG_VER"; then
-    echo "ERROR: Failed to validate $CROSS_CLANG version." >&2
-    exit 1
-fi
+        echo "ERROR: Failed to validate $compiler version." >&2
+        exit 1
+    fi
+done
 
 # Verify prebuilt toolchain completeness before touching packages
 if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
@@ -738,7 +759,6 @@ fi
 log "Staging FFmpeg archive: $FFMPEG_NAME"
 for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do
     if ! copy_exe "$exe" "$FFMPEG_STAGE/$exe" \
-        "$MINGW_PREFIX/bin" \
         "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build"; then
         if [[ "$exe" == "ffplay.exe" ]]; then
             echo "ERROR: Required FFmpeg binary missing: ffplay.exe" >&2
@@ -762,7 +782,7 @@ python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
 
 log "Staging mpv archive: $MPV_NAME"
 MPV_CAND_DIRS=()
-for d in "$BUILD_DIR"/mpv-x86_64* "$MINGW_PREFIX/bin" "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"; do
+for d in "$BUILD_DIR"/mpv-x86_64* "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"; do
     [[ -d "$d" ]] && MPV_CAND_DIRS+=("$d")
 done
 copy_exe "mpv.exe" "$MPV_STAGE/mpv.exe" "${MPV_CAND_DIRS[@]}" || { echo "ERROR: Missing mpv.exe" >&2; exit 1; }
