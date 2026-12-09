@@ -5,17 +5,113 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import hmac
 import glob
 import io
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.error
 import urllib.request
+from urllib.parse import urlparse
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    _SENSITIVE_HEADERS = {"authorization", "cookie", "proxy-authorization"}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(newurl, code, "Refusing non-HTTPS redirect", headers, fp)
+        safe_headers = {
+            key: value for key, value in req.header_items()
+            if key.lower() not in self._SENSITIVE_HEADERS
+        }
+        return urllib.request.Request(newurl, data=req.data, headers=safe_headers, method=req.get_method())
+
+
+def _safe_https_fetch(url: str, timeout: int = 60, expected_sha256: str = "") -> bytes:
+    if urlparse(url).scheme.lower() != "https":
+        raise ValueError(f"Refusing non-HTTPS URL: {url}")
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    request = urllib.request.Request(url, headers={"User-Agent": "ffmpeg-mpv-build-helper/1"})
+    with opener.open(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        if urlparse(final_url).scheme.lower() != "https":
+            raise ValueError(f"Refusing non-HTTPS final URL: {final_url}")
+        data = response.read()
+    if expected_sha256:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+            raise ValueError("expected_sha256 must be 64 hexadecimal characters")
+        actual = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual.lower(), expected_sha256.lower()):
+            raise ValueError("download SHA-256 does not match expected_sha256")
+    return data
+
+
+def safe_extract_tar_files(
+    tar_bytes: bytes,
+    dest_dir: Path,
+    allowed_basenames: set[str] | None = None,
+    executable: bool = False,
+) -> list[Path]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root = dest_dir.resolve()
+    extracted: list[Path] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as archive:
+        for member in archive.getmembers():
+            path = PurePosixPath(member.name.replace("\\", "/"))
+            if path.is_absolute() or ".." in path.parts or "\x00" in member.name:
+                raise ValueError(f"Unsafe tar member path: {member.name!r}")
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError(f"Unsafe tar member type: {member.name!r}")
+            if member.isdir():
+                target_dir = (dest_dir / Path(*path.parts)).resolve()
+                if target_dir != root and root not in target_dir.parents:
+                    raise ValueError(f"Tar member escapes extraction root: {member.name!r}")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ValueError(f"Unsupported tar member type: {member.name!r}")
+            if allowed_basenames is not None and path.name not in allowed_basenames:
+                continue
+            target = (dest_dir / Path(*path.parts)).resolve()
+            if target != root and root not in target.parents:
+                raise ValueError(f"Tar member escapes extraction root: {member.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"Could not read tar member: {member.name!r}")
+            with source, target.open("wb") as out:
+                shutil.copyfileobj(source, out)
+            target.chmod(0o755 if executable else 0o644)
+            extracted.append(target)
+    return extracted
+
+
+def _install_cargo_c_safely(cargo_bin: Path, env: dict[str, str], required_binary: str) -> bool:
+    url = "https://github.com/lu-zero/cargo-c/releases/latest/download/cargo-c-x86_64-unknown-linux-musl.tar.gz"
+    allowed = {"cargo-cbuild", "cargo-cinstall", "cargo-capi"}
+    try:
+        archive = _safe_https_fetch(url, timeout=120)
+        extracted = safe_extract_tar_files(archive, cargo_bin, allowed_basenames=allowed, executable=True)
+        candidate = cargo_bin / required_binary
+        if candidate.is_file() and candidate.read_bytes()[:4] == b"\x7fELF":
+            log(f"installed verified ELF {required_binary} from cargo-c release archive")
+            return True
+        for path in extracted:
+            path.unlink(missing_ok=True)
+        log(f"cargo-c archive did not contain a valid ELF {required_binary}; using cargo install fallback")
+    except Exception as exc:
+        log(f"safe cargo-c download/extraction failed ({exc}); using cargo install fallback")
+    return False
 
 
 def log(msg: str) -> None:
@@ -307,11 +403,18 @@ def cmd_install_ladspa(args: argparse.Namespace) -> int:
     if content is None:
         url = "https://www.ladspa.org/download/ladspa_sdk_1.17.tgz"
         log(f"host ladspa.h not found; downloading fallback from {url}")
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            raw = resp.read()
+        raw = _safe_https_fetch(url, timeout=60)
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
             for member in tf.getmembers():
-                if member.isfile() and member.name.endswith("ladspa.h"):
+                member_path = PurePosixPath(member.name.replace("\\", "/"))
+                if (
+                    member.isfile()
+                    and not member.issym()
+                    and not member.islnk()
+                    and not member_path.is_absolute()
+                    and ".." not in member_path.parts
+                    and member.name.endswith("ladspa.h")
+                ):
                     f = tf.extractfile(member)
                     if f is not None:
                         txt = f.read().decode("utf-8", errors="replace")
@@ -564,6 +667,18 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
     if (args.rustup / ".cargo").is_dir():
         env["CARGO_HOME"] = str(args.rustup / ".cargo")
     env["PATH"] = f"{cargo_bin}:{install_bin}:{args.prefix / 'bin'}:{env.get('PATH', '')}"
+    raw_cargo_jobs = os.environ.get("CARGO_BUILD_JOBS", "").strip()
+    if raw_cargo_jobs:
+        try:
+            effective_jobs = min(max(1, args.jobs), max(1, int(raw_cargo_jobs)))
+        except ValueError as exc:
+            raise ValueError("CARGO_BUILD_JOBS must be a positive integer") from exc
+    else:
+        effective_jobs = max(1, args.jobs)
+    env["CARGO_BUILD_JOBS"] = str(effective_jobs)
+    env.setdefault("CARGO_PROFILE_RELEASE_OPT_LEVEL", "3")
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
+    env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "4")
 
     if is_clang:
         rust_target = "x86_64-pc-windows-gnullvm"
@@ -587,14 +702,7 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
 
     if not (cargo_bin / "cargo-cbuild").is_file() and not shutil.which("cargo-cbuild", path=env["PATH"]):
         log("Installing cargo-c for librsvg build")
-        dl = subprocess.run(
-            [
-                "bash", "-c",
-                f"curl -fsSL https://github.com/lu-zero/cargo-c/releases/latest/download/cargo-c-x86_64-unknown-linux-musl.tar.gz | tar -xz -C '{cargo_bin}'",
-            ],
-            env=env,
-        )
-        if dl.returncode != 0 or not (cargo_bin / "cargo-cbuild").is_file():
+        if not _install_cargo_c_safely(cargo_bin, env, "cargo-cbuild"):
             subprocess.run(["cargo", "install", "--locked", "cargo-c"], env=env, check=True)
 
     if shutil.which("rustup", path=env["PATH"]):
@@ -621,7 +729,7 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
         env=env,
     )
 
-    jobs = str(max(1, args.jobs))
+    jobs = str(effective_jobs)
     subprocess.run(["meson", "compile", "-C", str(args.build), "-j", jobs], env=env, check=True)
     subprocess.run(["meson", "install", "-C", str(args.build), "--no-rebuild"], env=env, check=True)
 
@@ -636,6 +744,8 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
                 "-lshell32", "-lole32", "-lshlwapi", "-luuid", "-lc++", "-lm",
             ],
         )
+    for pc in find_pc_files(args.prefix, ["gdk-pixbuf-2.0.pc"]):
+        ensure_pc_tokens(pc, "Cflags", ["-DGDK_PIXBUF_STATIC_COMPILATION"])
     log("installed static librsvg + fixed librsvg-2.0.pc")
     return 0
 
@@ -744,7 +854,11 @@ set(CMAKE_EXE_LINKER_FLAGS "" CACHE STRING "" FORCE)
 
     cm_txt = (args.src / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     vm = re.search(r'project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)*)', cm_txt)
-    ver = vm.group(1) if vm else "1.8.0"
+    if vm:
+        ver = vm.group(1)
+    else:
+        version_parts = [os.environ.get(f"WHISPER_VERSION_{part}", "").strip() for part in ("MAJOR", "MINOR", "PATCH")]
+        ver = ".".join(version_parts) if all(re.fullmatch(r"\d+", part) for part in version_parts) else "1.8.0"
 
     for raw_ggml in sorted(lib_dir.glob("ggml*.a")):
         if not raw_ggml.name.startswith("lib"):
@@ -896,11 +1010,19 @@ def cmd_fix(args: argparse.Namespace) -> int:
         strip_shared_artifacts(prefix, ["*OpenColorIO*.dll*", "*Imath*.dll*", "*yaml-cpp*.dll*", "*minizip*.dll*"])
         imath_libs = [f"-l{p.stem[3:]}" for p in sorted(lib_dir.glob("libImath*.a")) if p.stem.startswith("lib")]
         mz_libs = [f"-l{p.stem[3:]}" for p in sorted(lib_dir.glob("libminizip*.a")) if p.stem.startswith("lib")]
-        extra_libs = [*imath_libs, *mz_libs, "-lexpat", "-lyaml-cpp", "-lpystring", "-llcms2", "-lz", "-lc++", "-lm"]
+        extra_libs = [
+            *imath_libs, *mz_libs, "-lexpat", "-lyaml-cpp", "-lpystring", "-llcms2", "-lz",
+            "-lbcrypt", "-lcrypt32", "-ladvapi32", "-lshlwapi", "-lc++", "-lm",
+        ]
         for pc in find_pc_files(prefix, ["OpenColorIO.pc"]):
             ensure_pc_tokens(pc, "Cflags", ["-DOpenColorIO_SKIP_IMPORTS"])
             replace_pc_token(pc, "-lstdc++", "-lc++")
             ensure_pc_tokens(pc, "Libs.private", extra_libs)
+    elif pkg == "vmaf":
+        strip_shared_artifacts(prefix, ["*vmaf*.dll*"])
+        for pc in find_pc_files(prefix, ["libvmaf.pc"]):
+            replace_pc_token(pc, "-lstdc++", "-lc++")
+            ensure_pc_tokens(pc, "Libs.private", ["-lc++", "-lpthread", "-lm"])
     else:
         raise ValueError(f"Unknown fix target: {pkg}")
 

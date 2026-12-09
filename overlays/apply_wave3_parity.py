@@ -1222,12 +1222,12 @@ ExternalProject_Add(libsodium
     SOURCE_DIR ${SOURCE_LOCATION}
     GIT_CLONE_FLAGS "--filter=tree:0"
     UPDATE_COMMAND ""
-    CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/autogen.sh -s -b && CONF=1 <SOURCE_DIR>/configure
+    CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/autogen.sh -s -b && CPPFLAGS='-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' CONF=1 <SOURCE_DIR>/configure
         --host=${TARGET_ARCH}
         --prefix=${MINGW_INSTALL_PREFIX}
         --enable-static
         --disable-shared
-    BUILD_COMMAND ${MAKE} CFLAGS='-D_FORTIFY_SOURCE=0'
+    BUILD_COMMAND ${MAKE}
     INSTALL_COMMAND ${MAKE} install
     BUILD_IN_SOURCE 1
     LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
@@ -1340,8 +1340,9 @@ def patch_ffmpeg_cmake(
         )
 
     # 3. Manage --enable-* flags and Rust multi-def ldflag idempotently before BUILD_COMMAND ${MAKE}
-    rust_multidef_flag = "--extra-ldflags=-Wl,--allow-multiple-definition"
-    managed_flags = set(ALL_WAVE3_FFMPEG_FLAGS) | {rust_multidef_flag}
+    old_rust_multidef_flag = "--extra-ldflags=-Wl,--allow-multiple-definition"
+    rust_multidef_flag = "--extra-ldflags=-Wl,--allow-multiple-definition,--exclude-all-symbols"
+    managed_flags = set(ALL_WAVE3_FFMPEG_FLAGS) | {old_rust_multidef_flag, rust_multidef_flag}
     filtered_lines = [
         ln for ln in text.splitlines(keepends=True)
         if ln.strip() not in managed_flags

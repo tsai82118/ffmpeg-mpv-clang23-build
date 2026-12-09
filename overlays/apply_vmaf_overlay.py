@@ -26,7 +26,7 @@ VMAF_CMAKE = r"""ExternalProject_Add(vmaf
         -Dbuilt_in_models=true
     BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
     INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
-            COMMAND bash -c "pc='${MINGW_INSTALL_PREFIX}/lib/pkgconfig/libvmaf.pc'; if [ -f \"$pc\" ]; then grep -q '^Libs.private:' \"$pc\" || { echo '' >> \"$pc\" && echo 'Libs.private:' >> \"$pc\"; }; grep -qE -- '-(lc[+][+]|lstdc[+][+])' \"$pc\" || sed -i 's|^Libs.private:|Libs.private: -lc++ |' \"$pc\"; grep -qF -- '-lpthread' \"$pc\" || sed -i 's|^Libs.private:|Libs.private: -lpthread |' \"$pc\"; grep -qEw -- '-lm' \"$pc\" || sed -i 's|^Libs.private:|Libs.private: -lm |' \"$pc\"; fi"
+    COMMAND python3 @WAVE3_HELPER@ fix vmaf --prefix ${MINGW_INSTALL_PREFIX}
     LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
 )
 
@@ -125,6 +125,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Add libvmaf (built-in models) and x264 --bit-depth=all to mpv-winbuild-cmake.")
     parser.add_argument("--repo", required=True, type=Path, help="Path to mpv-winbuild-cmake clone")
     parser.add_argument("--no-vmaf", action="store_true", help="Remove libvmaf recipe/flags while keeping x264 --bit-depth=all")
+    parser.add_argument("--helper-path", type=Path, default=Path(__file__).resolve().with_name("wave3_helper.py").as_posix())
     args = parser.parse_args()
 
     packages_dir = args.repo / "packages"
@@ -135,7 +136,8 @@ def main() -> int:
     include_vmaf = not args.no_vmaf
     vmaf_cmake = packages_dir / "vmaf.cmake"
     if include_vmaf:
-        write_text_lf(vmaf_cmake, VMAF_CMAKE)
+        helper_path = Path(args.helper_path).as_posix()
+        write_text_lf(vmaf_cmake, VMAF_CMAKE.replace("@WAVE3_HELPER@", helper_path))
     elif vmaf_cmake.exists():
         vmaf_cmake.unlink()
 
