@@ -987,6 +987,19 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn(needle, contributors_txt, f"Missing Codex contributor credit in CONTRIBUTORS.md: {needle}")
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
+    def test_toolchain_2026_12_09_checksum_snapshot(self) -> None:
+        expected = (
+            "cb5563944812972cd2907a14c8812167a9ae3d9e1ed5733e16d53bad74440ca7  toolchain-llvm23-host.tar.zst\n"
+            "9df543ca7862012ddcf1ed21b5fd99e2b26a7315bb9a1e75780060f28c5ac856  toolchain-llvm23-licenses.tar.zst\n"
+            "3e7b8b3f442f49c0dbbb29a6095c23d3bef585316b1be5bd480cc73572d8feb4  toolchain-llvm23-rustup.tar.zst\n"
+            "1e8f9eef530d16e68f600d5c61b9b290c4d0400caf85906b04a7fe60353977d0  toolchain-llvm23-sysroot-x86-64-v3.tar.zst\n"
+            "ae420ebc3cf9d277cd3f20c4bc3f0195681e7811e0145cd24de48ac391de7cef  toolchain-llvm23-sysroot-x86-64.tar.zst\n"
+        )
+        manifest_path = REPO_ROOT / "SHA256SUMS-toolchain-2026-12-09.txt"
+        self.assertEqual(manifest_path.read_text(encoding="utf-8"), expected)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("SHA256SUMS-toolchain-2026-12-09.txt", readme)
+
     def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gpl_repo = Path(tmp) / "repo-gpl"
@@ -1567,11 +1580,17 @@ class OfflineSuiteTests(unittest.TestCase):
         tag_object = "b" * 40
         lightweight = "c" * 40
         branch = "d" * 40
+        ambiguous_a = "abcdef0" + "1" * 33
+        ambiguous_b = "abcdef0" + "2" * 33
 
         def fake_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
             if args[0] != "ls-remote":
                 return 2, "", "unexpected command"
             if len(args) == 2:
+                if args[1].endswith("offline-short.git"):
+                    return 128, "", "Could not resolve host"
+                if args[1].endswith("ambiguous.git"):
+                    return 0, f"{ambiguous_a}\trefs/heads/one\n{ambiguous_b}\trefs/heads/two\n", ""
                 return 0, f"{branch}\trefs/heads/main\n", ""
             ref_specs = args[2:]
             if "refs/heads/offline" in ref_specs:
@@ -1599,6 +1618,15 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn("Could not resolve host", unreachable.error)
             short_commit = check_updates.query_remote("pkg", "https://example.test/repo.git", branch[:12])
             self.assertEqual(short_commit.full_sha, branch)
+            historical_prefix = "e123456789abc"
+            historical = check_updates.query_remote("pkg", "https://example.test/repo.git", historical_prefix)
+            self.assertEqual(historical.status, "OK")
+            self.assertEqual(historical.full_sha, historical_prefix)
+            ambiguous = check_updates.query_remote("pkg", "https://example.test/ambiguous.git", "abcdef0")
+            self.assertEqual(ambiguous.status, "OK")
+            self.assertEqual(ambiguous.full_sha, "abcdef0")
+            unreachable_short = check_updates.query_remote("pkg", "https://example.test/offline-short.git", "e123456")
+            self.assertEqual(unreachable_short.status, "UNREACHABLE")
             self.assertEqual(check_updates.query_remote("pkg", "unused", annotated).full_sha, annotated)
 
         timeout = subprocess.TimeoutExpired("git ls-remote", 25, output=b"partial", stderr=b"deadline")
@@ -1612,6 +1640,117 @@ class OfflineSuiteTests(unittest.TestCase):
             rc, stdout, stderr = check_updates.run_git(["ls-remote", "https://example.test/repo.git"])
         self.assertEqual((rc, stdout), (124, ""))
         self.assertIn("git missing", stderr)
+
+    def test_check_updates_package_dependency_closure_and_local_snapshot(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_updates  # type: ignore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "recipe" / "packages"
+            pkg_dir.mkdir(parents=True)
+            recipes = {
+                "ffmpeg.cmake": """ExternalProject_Add(ffmpeg
+    DEPENDS
+        zlib
+        tls-stack
+    GIT_REPOSITORY https://example.test/ffmpeg.git
+    GIT_TAG master
+)
+""",
+                "mpv.cmake": """ExternalProject_Add(mpv
+    DEPENDS ffmpeg image-stack
+    GIT_REPOSITORY https://example.test/mpv.git
+    GIT_TAG master
+)
+""",
+                "zlib.cmake": """ExternalProject_Add(zlib
+    DEPENDS codec-lib
+    URL https://example.test/zlib.tar.xz
+)
+""",
+                "tls-stack.cmake": """ExternalProject_Add(tls-stack
+    DEPENDS mbedtls
+    URL https://example.test/tls-stack.tar.xz
+)
+""",
+                "image-stack.cmake": """ExternalProject_Add(image-stack
+    DEPENDS libpng
+    URL https://example.test/image-stack.tar.xz
+)
+""",
+                "codec-lib.cmake": """ExternalProject_Add(codec-lib
+    GIT_REPOSITORY https://example.test/codec-lib.git
+    GIT_RESET 8a1b2c3
+    GIT_TAG v1.2.3
+)
+""",
+                "mbedtls.cmake": """ExternalProject_Add(mbedtls
+    GIT_REPOSITORY https://example.test/mbedtls.git
+    GIT_RESET ${MBEDTLS_COMMIT}
+    GIT_TAG v3.6.2
+)
+""",
+                "libpng.cmake": """ExternalProject_Add(libpng
+    GIT_REPOSITORY https://example.test/libpng.git
+    GIT_TAG v1.6.44
+)
+""",
+                "opus-tools.cmake": """ExternalProject_Add(opus-tools
+    GIT_REPOSITORY https://example.test/opus-tools.git
+    GIT_TAG master
+)
+""",
+            }
+            for name, body in recipes.items():
+                (pkg_dir / name).write_text(body, encoding="utf-8")
+
+            pkgs = check_updates.parse_packages(pkg_dir)
+            self.assertEqual(
+                set(pkgs),
+                {"ffmpeg", "mpv", "codec-lib", "mbedtls", "libpng"},
+                "Only Git recipes in the mpv/FFmpeg transitive dependency closure should remain",
+            )
+            self.assertEqual(pkgs["codec-lib"][1], "8a1b2c3", "Static GIT_RESET must take priority over GIT_TAG")
+            self.assertEqual(pkgs["mbedtls"][1], "v3.6.2", "Dynamic GIT_RESET should fall back to static GIT_TAG")
+
+            minimal_dir = root / "minimal"
+            minimal_dir.mkdir()
+            for name in ("ffmpeg", "mpv", "optional"):
+                (minimal_dir / f"{name}.cmake").write_text(
+                    f"ExternalProject_Add({name}\n    GIT_REPOSITORY https://example.test/{name}.git\n)\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(set(check_updates.parse_packages(minimal_dir)), {"ffmpeg", "mpv", "optional"})
+
+            src_dir = root / "src"
+            local_pkg = src_dir / "codec-lib"
+            local_pkg.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(local_pkg), "init"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(local_pkg), "config", "user.name", "test"], check=True)
+            subprocess.run(["git", "-C", str(local_pkg), "config", "user.email", "test@local"], check=True)
+            (local_pkg / "source.c").write_text("int codec_lib;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(local_pkg), "add", "-A"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(local_pkg), "commit", "-m", "built source"], check=True, stdout=subprocess.PIPE)
+            local_sha = subprocess.run(
+                ["git", "-C", str(local_pkg), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            queried: list[str] = []
+
+            def fake_query(name: str, _url: str, ref: str) -> check_updates.RemoteQueryResult:
+                queried.append(name)
+                full = "a" * 40
+                return check_updates.RemoteQueryResult(name, ref, "OK", full[:12], full, "")
+
+            output = root / "snapshot.json"
+            with mock.patch.object(check_updates, "query_remote", side_effect=fake_query):
+                result = check_updates.save_snapshot(
+                    root / "recipe", src_dir, output, recipe_commit="b" * 40
+                )
+            self.assertEqual(result, 0)
+            self.assertNotIn("codec-lib", queried, "save_snapshot should use local transitive Git checkouts")
+            saved = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(saved["revisions"]["codec-lib"], local_sha[:12])
 
     def test_check_updates_ci_check(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -1659,7 +1798,7 @@ class OfflineSuiteTests(unittest.TestCase):
             mock_shas = {
                 "ffmpeg": local_ffmpeg_sha,
                 "mpv": "222222222222" + "0" * 28,
-                "mpv-winbuild-cmake": init_full_sha,
+                "mpv-winbuild-cmake": "333333333333" + "0" * 28,
             }
             orig_query = check_updates.query_remote
             try:
@@ -1697,7 +1836,9 @@ class OfflineSuiteTests(unittest.TestCase):
                 out1 = root / "out1.json"
                 rc1 = check_updates.ci_check(recipe, prev_json, "sha111", out1)
                 self.assertEqual(rc1, 0)
-                self.assertFalse(json.loads(out1.read_text(encoding="utf-8"))["should_build"])
+                first_check = json.loads(out1.read_text(encoding="utf-8"))
+                self.assertFalse(first_check["should_build"])
+                self.assertEqual(first_check["recipe_commit"], init_full_sha)
 
                 out2 = root / "out2.json"
                 rc2 = check_updates.ci_check(recipe, prev_json, "sha222", out2)

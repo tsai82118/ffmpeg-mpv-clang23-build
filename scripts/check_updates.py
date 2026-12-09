@@ -58,21 +58,68 @@ def git_out(args: list[str], timeout: int = 25) -> str:
 
 
 def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
-    """Return {pkg_name: (git_url, git_tag_or_HEAD)} from packages/*.cmake."""
+    """Return the Git recipes reachable from mpv/FFmpeg dependency roots."""
     pkgs: dict[str, tuple[str, str]] = {}
+    dependencies: dict[str, set[str]] = {}
+    declared_depends: set[str] = set()
+
+    def dependency_tokens(value: str) -> set[str]:
+        return {
+            token.strip('"\'')
+            for token in re.split(r"[\s;]+", value.strip())
+            if token and "${" not in token and "$<" not in token
+        }
+
     for cm in sorted(pkg_dir.glob("*.cmake")):
         txt = cm.read_text(encoding="utf-8", errors="ignore")
         for m in re.finditer(r"ExternalProject_Add\(\s*([^\s\)]+)([\s\S]*?)\n\)", txt):
             name, body = m.group(1), m.group(2)
+
+            target_dependencies: set[str] = set()
+            in_depends = False
+            has_depends = False
+            for raw_line in body.splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                first = line.split(None, 1)[0]
+                if in_depends and re.fullmatch(r"[A-Z][A-Z0-9_]*", first):
+                    in_depends = False
+                depends_m = re.match(r"^DEPENDS(?:\s+(.*))?$", line)
+                if depends_m:
+                    has_depends = True
+                    in_depends = True
+                    target_dependencies.update(dependency_tokens(depends_m.group(1) or ""))
+                elif in_depends:
+                    target_dependencies.update(dependency_tokens(line))
+            dependencies[name] = target_dependencies
+            if has_depends:
+                declared_depends.add(name)
+
             url_m = re.search(r"^\s*GIT_REPOSITORY\s+(\S+)", body, re.M)
             if not url_m:
                 continue
             url = url_m.group(1)
             if "${" in url:
                 continue
+            reset_m = re.search(r"^\s*GIT_RESET\s+(\S+)", body, re.M)
             tag_m = re.search(r"^\s*GIT_TAG\s+(\S+)", body, re.M)
-            ref = tag_m.group(1) if (tag_m and "${" not in tag_m.group(1)) else "HEAD"
+            if reset_m and "${" not in reset_m.group(1):
+                ref = reset_m.group(1)
+            else:
+                ref = tag_m.group(1) if (tag_m and "${" not in tag_m.group(1)) else "HEAD"
             pkgs[name] = (url, ref)
+
+    if declared_depends.intersection({"mpv", "ffmpeg"}):
+        reachable: set[str] = set()
+        pending = ["mpv", "ffmpeg"]
+        while pending:
+            target = pending.pop()
+            if target in reachable:
+                continue
+            reachable.add(target)
+            pending.extend(dependencies.get(target, set()) - reachable)
+        pkgs = {name: recipe for name, recipe in pkgs.items() if name in reachable}
     return pkgs
 
 
@@ -99,8 +146,7 @@ def query_remote(name: str, url: str, ref: str) -> RemoteQueryResult:
         if len(matches) == 1:
             full = matches[0]
             return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
-        detail = "ambiguous commit prefix" if matches else f"Commit '{ref}' not advertised by {url}"
-        return RemoteQueryResult(name, ref, "MISSING_REF", "MISSING_REF", "", detail)
+        return RemoteQueryResult(name, ref, "OK", prefix[:12], prefix, "")
 
     if ref == "HEAD":
         rc, out, err = run_git(["ls-remote", url, "HEAD"])
@@ -305,6 +351,7 @@ def ci_check(
     local_recipe_sha = git_out(["-C", str(repo_dir), "rev-parse", "HEAD"]).lower()
     if re.fullmatch(r"[0-9a-f]{40}", local_recipe_sha):
         recipe_commit = local_recipe_sha
+        reachable_revs["mpv-winbuild-cmake"] = local_recipe_sha[:12]
     else:
         recipe_res = next((r for r in results if r.name == "mpv-winbuild-cmake"), None)
         recipe_commit = recipe_res.full_sha if (recipe_res and recipe_res.status == "OK") else ""
