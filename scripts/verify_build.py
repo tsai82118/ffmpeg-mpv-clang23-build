@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from pathlib import PurePosixPath
 
 SYSTEM_DLLS = {
     "advapi32", "amsi", "avicap32", "avifil32", "avrt", "bcrypt", "bcryptprimitives",
@@ -251,7 +252,24 @@ def assert_protocol(lines: list[str], name: str) -> None:
         raise RuntimeError(f"Missing protocol '{name}' in built ffmpeg.exe.")
 
 
-def resolve_stage_dir(raw_target: Path) -> tuple[Path, str, tempfile.TemporaryDirectory | None]:
+def _validate_zip_member_path(member_name: str) -> None:
+    normalized = member_name.replace("\\", "/")
+    member_path = PurePosixPath(normalized)
+    if (
+        not normalized
+        or normalized.startswith("/")
+        or re.match(r"^[A-Za-z]:", normalized)
+        or member_path.is_absolute()
+        or ".." in member_path.parts
+        or "\x00" in normalized
+    ):
+        raise ValueError(f"Unsafe ZIP member path (Zip Slip rejected): {member_name!r}")
+
+
+def resolve_stage_dir(
+    raw_target: Path,
+    package: str = "combined",
+) -> tuple[Path, str, tempfile.TemporaryDirectory | None]:
     if not raw_target.exists():
         raise FileNotFoundError(f"Verification target does not exist: {raw_target}")
     if raw_target.is_dir():
@@ -259,12 +277,28 @@ def resolve_stage_dir(raw_target: Path) -> tuple[Path, str, tempfile.TemporaryDi
     if raw_target.is_file() and raw_target.suffix.lower() == ".zip":
         tmp = tempfile.TemporaryDirectory(prefix="ffverify_zip_")
         tmp_path = Path(tmp.name)
-        with zipfile.ZipFile(raw_target, "r") as zf:
-            zf.extractall(tmp_path)
+        try:
+            with zipfile.ZipFile(raw_target, "r") as zf:
+                for info in zf.infolist():
+                    _validate_zip_member_path(info.filename)
+                zf.extractall(tmp_path)
+        except Exception:
+            tmp.cleanup()
+            raise
         stage_dir = tmp_path
-        if not (stage_dir / "ffmpeg.exe").is_file():
+
+        def contains_package_binaries(directory: Path) -> bool:
+            if package == "mpv":
+                required = ("mpv.exe", "mpv.com")
+            elif package in ("combined", "ffmpeg"):
+                required = ("ffmpeg.exe",)
+            else:
+                raise ValueError(f"Unknown package scope: {package}")
+            return all((directory / name).is_file() for name in required)
+
+        if not contains_package_binaries(stage_dir):
             subdirs = [d for d in tmp_path.iterdir() if d.is_dir()]
-            if len(subdirs) == 1 and (subdirs[0] / "ffmpeg.exe").is_file():
+            if len(subdirs) == 1 and contains_package_binaries(subdirs[0]):
                 stage_dir = subdirs[0]
         return stage_dir, "zip", tmp
     raise ValueError(f"Verification target must be a directory or .zip file: {raw_target}")
@@ -591,6 +625,7 @@ def main() -> int:
     parser.add_argument("--gcc-arch", default="clang-x86-64-v3", help="Architecture label recorded in report")
     parser.add_argument("--ffmpeg-ref", default="master", help="FFmpeg git ref recorded in report")
     parser.add_argument("--recipe-commit", default="", help="mpv-winbuild-cmake git commit")
+    parser.add_argument("--toolchain-digest", default="", help="Immutable toolchain container digest")
     args = parser.parse_args()
 
     raw_target = args.target or args.stage_dir
@@ -598,10 +633,12 @@ def main() -> int:
         parser.error("Either --stage-dir or --target is required.")
     if args.require_smoke:
         args.smoke = True
+    if args.toolchain_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.toolchain_digest):
+        parser.error("--toolchain-digest must match sha256:<64 lowercase hex characters>")
 
     tmp_ctx = None
     try:
-        stage_dir, source_type, tmp_ctx = resolve_stage_dir(raw_target)
+        stage_dir, source_type, tmp_ctx = resolve_stage_dir(raw_target, package=args.package)
         print(f"==> Verifying build at {stage_dir} (source={source_type})")
 
         required_files: list[str] = []
@@ -773,6 +810,7 @@ def main() -> int:
                 "GccArch": args.gcc_arch,
                 "FFmpegRef": args.ffmpeg_ref,
                 "RecipeCommit": args.recipe_commit,
+                "ToolchainDigest": args.toolchain_digest,
                 "HasLibvmaf": (not args.allow_no_vmaf) if args.package in ("combined", "ffmpeg") else None,
                 "HasWave3Parity": bool(args.expect_wave3) if args.package in ("combined", "ffmpeg") else None,
                 "X264BitDepthMultilib": x264_multilib_ok,

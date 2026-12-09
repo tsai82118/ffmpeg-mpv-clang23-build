@@ -23,7 +23,9 @@ STAMP="${STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
 JOBS="${JOBS:-$(nproc)}"
 REPO_URL="${REPO_URL:-https://github.com/tsai82118/ffmpeg-mpv-clang23-build}"
 REPO_SHA="${REPO_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
+PINNED_RECIPE_COMMIT="${PINNED_RECIPE_COMMIT:-}"
 PREBUILT_SHADERS_DIR="${PREBUILT_SHADERS_DIR:-}"
+TOOLCHAIN_DIGEST="${TOOLCHAIN_DIGEST:-}"
 HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
 
@@ -39,6 +41,7 @@ Options:
   --arch <x86-64|x86-64-v3>   Target CPU ISA                        [x86-64-v3]
   --license <gpl|nonfree>     License variant (default: gpl)        [gpl]
   --ffmpeg-ref <ref>          FFmpeg branch, tag, or commit         [master]
+  --toolchain-digest <digest>  Immutable toolchain image digest      [from environment]
   --prebuilt-shaders-dir <d>  Pre-staged curated shader dir         [none]
   --x265-12bit                Enable x265 8+10+12-bit multilib      [enabled]
   --no-x265-12bit             Disable x265 12-bit (8+10-bit only)
@@ -56,6 +59,7 @@ Options:
   --jobs <N>                  Parallel ninja/make jobs              [nproc]
   --repo-url <url>            Corresponding-source repository URL
   --repo-sha <sha>            Repository commit SHA
+  --recipe-commit <sha40>     Pin shinchiro/mpv-winbuild-cmake commit [HEAD]
   --heartbeat <sec>           VM/sub-build monitor interval seconds [90]
   --skip-smoke                Skip Wine smoke tests during verify_build.py
   -h, --help                  Show this help and exit
@@ -100,6 +104,8 @@ parse_args() {
             --jobs) JOBS="$2"; shift 2 ;;
             --repo-url) REPO_URL="$2"; shift 2 ;;
             --repo-sha) REPO_SHA="$2"; shift 2 ;;
+            --recipe-commit) PINNED_RECIPE_COMMIT="$2"; shift 2 ;;
+            --toolchain-digest) TOOLCHAIN_DIGEST="$2"; shift 2 ;;
             --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
             --skip-smoke) SKIP_SMOKE=1; shift ;;
             -h|--help) show_help; exit 0 ;;
@@ -118,6 +124,16 @@ parse_args() {
     esac
 
     validate_ffmpeg_ref "$FFMPEG_REF"
+
+    if [[ -n "$PINNED_RECIPE_COMMIT" ]] && [[ ! "$PINNED_RECIPE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: Invalid --recipe-commit '${PINNED_RECIPE_COMMIT}' (expected 40 lowercase hex chars)" >&2
+        return 2
+    fi
+
+    if [[ -n "$TOOLCHAIN_DIGEST" ]] && [[ ! "$TOOLCHAIN_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo "ERROR: Invalid --toolchain-digest (expected sha256:<64 lowercase hex characters>)" >&2
+        return 2
+    fi
 }
 
 if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
@@ -376,21 +392,76 @@ copy_exe() {
     local name="$1"
     local dst="$2"
     shift 2
+    local stamp="${BUILD_START_STAMP:-${BUILD_DIR:-}/.build-start-stamp}"
+    local candidate resolved allowed root root_real
     local found=""
-    for dir in "$@"; do
-        if [[ -n "$dir" && -f "$dir/$name" ]]; then
-            found="$dir/$name"
-            break
-        fi
-    done
-    if [[ -z "$found" ]]; then
-        found="$(find "$BUILD_DIR" "$MINGW_PREFIX" -type f -name "$name" 2>/dev/null | head -n1 || true)"
+    local candidates=()
+
+    if [[ "$name" == */* || "$name" == *\\* ]]; then
+        echo "ERROR: Refusing executable name with path components: $name" >&2
+        return 2
     fi
-    if [[ -z "$found" || ! -f "$found" ]]; then
+    if [[ -z "${BUILD_DIR:-}" || -z "${MINGW_PREFIX:-}" ]]; then
+        echo "ERROR: copy_exe requires BUILD_DIR and MINGW_PREFIX to define the allowed search roots." >&2
+        return 2
+    fi
+    if [[ ! -f "$stamp" ]]; then
+        echo "ERROR: Build-start marker is missing: $stamp" >&2
+        return 2
+    fi
+
+    for dir in "$@"; do
+        candidate="$dir/$name"
+        if [[ ! -f "$candidate" ]]; then
+            continue
+        fi
+
+        resolved="$(realpath -e -- "$candidate" 2>/dev/null)" || {
+            echo "ERROR: Could not resolve executable candidate: $candidate" >&2
+            return 2
+        }
+        allowed=0
+        for root in "$BUILD_DIR" "$MINGW_PREFIX"; do
+            root_real="$(realpath -e -- "$root" 2>/dev/null)" || continue
+            if [[ "$resolved" == "$root_real"/* ]]; then
+                allowed=1
+                break
+            fi
+        done
+        if [[ "$allowed" -ne 1 ]]; then
+            echo "ERROR: Executable candidate is outside this build/install tree: $candidate -> $resolved" >&2
+            return 2
+        fi
+        if [[ ! "$resolved" -nt "$stamp" ]]; then
+            continue
+        fi
+        candidates+=("$resolved")
+    done
+
+    if [[ "${#candidates[@]}" -eq 0 ]]; then
+        echo "ERROR: No fresh $name candidate newer than $stamp in the explicit build/install locations." >&2
         return 1
     fi
+
+    found="${candidates[0]}"
+    for candidate in "${candidates[@]:1}"; do
+        if ! cmp -s -- "$found" "$candidate"; then
+            echo "ERROR: Conflicting fresh $name candidates found: $found and $candidate" >&2
+            return 2
+        fi
+    done
+
+    if [[ -z "${STRIP_BIN:-}" || ! -x "$STRIP_BIN" ]]; then
+        echo "ERROR: Required strip tool is missing or not executable: ${STRIP_BIN:-<unset>}" >&2
+        return 2
+    fi
+
     cp -f "$found" "$dst"
-    "$STRIP_BIN" --strip-unneeded "$dst" 2>/dev/null || true
+    if ! "$STRIP_BIN" --strip-unneeded "$dst"; then
+        echo "ERROR: Strip tool failed for $dst: $STRIP_BIN --strip-unneeded" >&2
+        rm -f "$dst"
+        return 2
+    fi
     return 0
 }
 
@@ -414,7 +485,21 @@ if [[ "$ENABLE_VMAF" -eq 1 ]] && ! command -v xxd >/dev/null 2>&1; then
     exit 1
 fi
 
-if [[ ! -d "$REPO_DIR/.git" ]]; then
+if [[ -n "$PINNED_RECIPE_COMMIT" ]]; then
+    log "Pinning shinchiro/mpv-winbuild-cmake to exact commit $PINNED_RECIPE_COMMIT"
+    if [[ ! -d "$REPO_DIR/.git" ]]; then
+        mkdir -p "$REPO_DIR"
+        git -C "$REPO_DIR" init
+        git -C "$REPO_DIR" remote add origin https://github.com/shinchiro/mpv-winbuild-cmake.git
+    else
+        git -C "$REPO_DIR" reset --hard HEAD
+        git -C "$REPO_DIR" clean -fd
+    fi
+    if ! git -C "$REPO_DIR" cat-file -e "${PINNED_RECIPE_COMMIT}^{commit}" 2>/dev/null; then
+        git -C "$REPO_DIR" fetch --depth 1 origin "$PINNED_RECIPE_COMMIT" || git -C "$REPO_DIR" fetch origin
+    fi
+    git -C "$REPO_DIR" checkout --detach "$PINNED_RECIPE_COMMIT"
+elif [[ ! -d "$REPO_DIR/.git" ]]; then
     log "Cloning shinchiro/mpv-winbuild-cmake into $REPO_DIR"
     git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git "$REPO_DIR"
 else
@@ -423,6 +508,10 @@ else
     git -C "$REPO_DIR" clean -fd
 fi
 RECIPE_COMMIT="$(git -C "$REPO_DIR" rev-parse HEAD)"
+if [[ -n "$PINNED_RECIPE_COMMIT" && "$RECIPE_COMMIT" != "$PINNED_RECIPE_COMMIT" ]]; then
+    echo "ERROR: Pinned recipe commit mismatch (expected $PINNED_RECIPE_COMMIT, got $RECIPE_COMMIT)" >&2
+    exit 1
+fi
 
 CLANG_VER=""
 if [[ -f "$TOOLCHAIN_DIR/clang-version.txt" ]]; then
@@ -432,6 +521,10 @@ if [[ -z "$CLANG_VER" && -f "$REPO_DIR/toolchain/llvm/llvm.cmake" ]]; then
     CLANG_VER="$(sed -n 's/^set(clang_version "\([^"]*\)").*/\1/p' "$REPO_DIR/toolchain/llvm/llvm.cmake" | head -n1)"
 fi
 CLANG_VER="${CLANG_VER:-23}"
+if [[ ! "$CLANG_VER" =~ ^[0-9]{1,3}$ ]]; then
+    echo "ERROR: Invalid Clang major version '${CLANG_VER}' (expected 1-3 decimal digits)." >&2
+    exit 1
+fi
 
 # Wire prebuilt Clang + sysroot + Rust toolchain from image
 SRC_CLANG_ROOT="$TOOLCHAIN_DIR/clang_root_${CLANG_VER}"
@@ -474,6 +567,28 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export PATH="$CLANG_ROOT/bin:$PATH"
 
 relocate_clang_symlinks "$CLANG_ROOT/bin"
+
+CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+if [[ ! -x "$CROSS_CLANG" ]]; then
+    echo "ERROR: Missing cross Clang compiler: $CROSS_CLANG" >&2
+    exit 1
+fi
+if ! "$CROSS_CLANG" --version 2>&1 | python3 -c '
+import re, sys
+expected = sys.argv[1]
+text = sys.stdin.read()
+m = re.search(r"\bclang version\s+(\d+)", text)
+if not m:
+    print("ERROR: Could not parse cross Clang version output", file=sys.stderr)
+    raise SystemExit(1)
+if m.group(1) != expected:
+    print(f"ERROR: Cross Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"Cross Clang major version verified: {m.group(1)}")
+' "$CLANG_VER"; then
+    echo "ERROR: Failed to validate $CROSS_CLANG version." >&2
+    exit 1
+fi
 
 # Verify prebuilt toolchain completeness before touching packages
 if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
@@ -584,6 +699,8 @@ NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"
 rm -f "$NINJA_LOG"
 log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
+touch "$BUILD_DIR/.build-start-stamp"
+BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
 if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
     CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
@@ -598,7 +715,10 @@ REVISIONS_JSON="$WORK_DIR/revisions.json"
 python3 "$REPO_ROOT/scripts/check_updates.py" \
     --save "$REPO_DIR" "$SRC_DIR" "$REVISIONS_JSON" \
     --repo-sha "$REPO_SHA" \
-    --repo-url "$REPO_URL"
+    --repo-url "$REPO_URL" \
+    --ffmpeg-ref "$FFMPEG_REF" \
+    --recipe-commit "$RECIPE_COMMIT" \
+    --toolchain-digest "$TOOLCHAIN_DIGEST"
 
 # Stage TWO independent archives: ffmpeg and mpv
 STAGE_ROOT="$WORK_DIR/stage"
@@ -621,7 +741,8 @@ for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do
         "$MINGW_PREFIX/bin" \
         "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build"; then
         if [[ "$exe" == "ffplay.exe" ]]; then
-            echo "WARNING: ffplay.exe not found (continuing)" >&2
+            echo "ERROR: Required FFmpeg binary missing: ffplay.exe" >&2
+            exit 1
         else
             echo "ERROR: Required FFmpeg binary missing: $exe" >&2
             exit 1
@@ -749,6 +870,7 @@ VERIFY_COMMON_FFMPEG=(
     --mingw-prefix "$MINGW_PREFIX"
     --gcc-arch "$GCC_ARCH"
     --ffmpeg-ref "$FFMPEG_REF"
+    --toolchain-digest "$TOOLCHAIN_DIGEST"
     --recipe-commit "$RECIPE_COMMIT"
     --allow-opencl
 )
@@ -784,6 +906,7 @@ VERIFY_COMMON_MPV=(
     --expect-curated-shaders
     --gcc-arch "$GCC_ARCH"
     --ffmpeg-ref "$FFMPEG_REF"
+    --toolchain-digest "$TOOLCHAIN_DIGEST"
     --recipe-commit "$RECIPE_COMMIT"
 )
 if [[ "$SKIP_SMOKE" -eq 0 ]]; then
