@@ -6,16 +6,55 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
+
+
+class RemoteQueryResult(NamedTuple):
+    name: str
+    ref: str
+    status: str  # "OK", "MISSING_REF", "UNREACHABLE"
+    sha: str
+    full_sha: str
+    error: str = ""
+
+
+def run_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    def _as_text(value: str | bytes | None) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value
+
+    try:
+        r = subprocess.run(
+            ["git", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as exc:
+        return 124, _as_text(exc.stdout), _as_text(exc.stderr) or f"git command timed out after {timeout}s"
+    except OSError as exc:
+        return 124, "", str(exc)
 
 
 def git_out(args: list[str], timeout: int = 25) -> str:
-    r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
-    return r.stdout.strip() if r.returncode == 0 else ""
+    rc, out, _err = run_git(args, timeout=timeout)
+    return out.strip() if rc == 0 else ""
 
 
 def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
@@ -37,32 +76,65 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
     return pkgs
 
 
-def query_remote(name: str, url: str, ref: str) -> tuple[str, str, str]:
-    if re.fullmatch(r"[0-9a-fA-F]{7,40}", ref):
-        return name, ref[:12], ref[:12].lower()
+def _parse_ls_remote(out: str) -> dict[str, str]:
+    ref_map: dict[str, str] = {}
+    for ln in out.splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+            ref_map[parts[1]] = parts[0].lower()
+    return ref_map
+
+
+def query_remote(name: str, url: str, ref: str) -> RemoteQueryResult:
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        full = ref.lower()
+        return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
+
+    if re.fullmatch(r"[0-9a-fA-F]{7,39}", ref):
+        rc, out, err = run_git(["ls-remote", url])
+        if rc != 0:
+            return RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", err.strip() or f"git exit {rc}")
+        prefix = ref.lower()
+        matches = sorted({sha for sha in _parse_ls_remote(out).values() if sha.startswith(prefix)})
+        if len(matches) == 1:
+            full = matches[0]
+            return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
+        detail = "ambiguous commit prefix" if matches else f"Commit '{ref}' not advertised by {url}"
+        return RemoteQueryResult(name, ref, "MISSING_REF", "MISSING_REF", "", detail)
 
     if ref == "HEAD":
-        out = git_out(["ls-remote", url, "HEAD"])
-    else:
-        out = git_out([
-            "ls-remote", url,
-            f"refs/heads/{ref}",
-            f"refs/tags/{ref}^{{}}",
-            f"refs/tags/{ref}",
-        ])
-        if not out:
-            out = git_out(["ls-remote", url, ref])
-        if not out:
-            out = git_out(["ls-remote", url, "HEAD"])
+        rc, out, err = run_git(["ls-remote", url, "HEAD"])
+        if rc != 0:
+            return RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", err.strip() or f"git exit {rc}")
+        ref_map = _parse_ls_remote(out)
+        full = ref_map.get("HEAD", "")
+        if not full:
+            return RemoteQueryResult(name, ref, "MISSING_REF", "MISSING_REF", "", "HEAD missing in ls-remote output")
+        return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
 
-    if not out:
-        return name, ref, "UNREACHABLE"
+    if ref.startswith("refs/"):
+        rc, out, err = run_git(["ls-remote", url, f"{ref}^{{}}", ref])
+        if rc != 0:
+            return RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", err.strip() or f"git exit {rc}")
+        ref_map = _parse_ls_remote(out)
+        full = ref_map.get(f"{ref}^{{}}") or ref_map.get(ref, "")
+        if not full:
+            return RemoteQueryResult(name, ref, "MISSING_REF", "MISSING_REF", "", f"Explicit ref '{ref}' not found on {url}")
+        return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
 
-    lines = [ln for ln in out.splitlines() if "\t" in ln]
-    deref = [ln for ln in lines if ln.endswith("^{}")]
-    chosen = deref[0] if deref else lines[0]
-    sha = chosen.split()[0][:12]
-    return name, ref, sha
+    rc, out, err = run_git([
+        "ls-remote", url,
+        f"refs/heads/{ref}",
+        f"refs/tags/{ref}^{{}}",
+        f"refs/tags/{ref}",
+    ])
+    if rc != 0:
+        return RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", err.strip() or f"git exit {rc}")
+    ref_map = _parse_ls_remote(out)
+    full = ref_map.get(f"refs/tags/{ref}^{{}}") or ref_map.get(f"refs/tags/{ref}") or ref_map.get(f"refs/heads/{ref}", "")
+    if not full:
+        return RemoteQueryResult(name, ref, "MISSING_REF", "MISSING_REF", "", f"Ref '{ref}' not found on {url}")
+    return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
 
 
 def detect_clang_version(repo_dir: Path) -> str:
@@ -74,8 +146,20 @@ def detect_clang_version(repo_dir: Path) -> str:
     return "unknown"
 
 
-def query_all_upstream(repo_dir: Path) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
+def _extract_ffmpeg_ref(repo_dir: Path) -> str:
+    ff_cm = repo_dir / "packages" / "ffmpeg.cmake"
+    if ff_cm.is_file():
+        txt = ff_cm.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"^\s*GIT_TAG\s+(\S+)", txt, re.M)
+        if m and "${" not in m.group(1):
+            return m.group(1)
+    return "master"
+
+
+def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[RemoteQueryResult], dict[str, str]]:
     pkgs = parse_packages(repo_dir / "packages")
+    if ffmpeg_ref and "ffmpeg" in pkgs:
+        pkgs["ffmpeg"] = (pkgs["ffmpeg"][0], ffmpeg_ref)
     repo_urls: dict[str, str] = {
         "mpv-winbuild-cmake": "https://github.com/shinchiro/mpv-winbuild-cmake.git"
     }
@@ -84,12 +168,16 @@ def query_all_upstream(repo_dir: Path) -> tuple[list[tuple[str, str, str]], dict
         repo_urls[k] = v[0]
         items.append((k, v[0], v[1]))
 
-    results: list[tuple[str, str, str]] = []
+    results: list[RemoteQueryResult] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        futs = [ex.submit(query_remote, n, u, r) for n, u, r in items]
+        futs = {ex.submit(query_remote, n, u, r): (n, r) for n, u, r in items}
         for f in concurrent.futures.as_completed(futs):
-            results.append(f.result())
-    results.sort(key=lambda x: x[0])
+            name, ref = futs[f]
+            try:
+                results.append(f.result())
+            except Exception as exc:
+                results.append(RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", str(exc)))
+    results.sort(key=lambda x: x.name)
     return results, repo_urls
 
 
@@ -99,22 +187,92 @@ def save_snapshot(
     out_json: Path,
     repo_sha: str = "",
     repo_url: str = "",
-) -> None:
-    results, repo_urls = query_all_upstream(repo_dir)
+    ffmpeg_ref: str = "",
+    recipe_commit: str = "",
+    toolchain_digest: str = "",
+    prev_revisions: Path | None = None,
+) -> int:
+    pkgs = parse_packages(repo_dir / "packages")
+    effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
+    if "ffmpeg" in pkgs:
+        pkgs["ffmpeg"] = (pkgs["ffmpeg"][0], effective_ffmpeg_ref)
+
+    repo_urls: dict[str, str] = {
+        "mpv-winbuild-cmake": "https://github.com/shinchiro/mpv-winbuild-cmake.git"
+    }
     revs: dict[str, str] = {}
-    for name, _ref, sha in results:
-        if sha != "UNREACHABLE":
-            revs[name] = sha
-    local_recipe = git_out(["-C", str(repo_dir), "rev-parse", "--short=12", "HEAD"])
-    if local_recipe:
-        revs["mpv-winbuild-cmake"] = local_recipe
+    full_shas: dict[str, str] = {}
+    remote_items: list[tuple[str, str, str]] = []
+
+    for name, (url, ref) in sorted(pkgs.items()):
+        repo_urls[name] = url
+        local_checkout = src_dir / name
+        if local_checkout.is_dir():
+            rc, out, _ = run_git(["-C", str(local_checkout), "rev-parse", "HEAD"])
+            local_full = out.strip().lower() if rc == 0 else ""
+            if re.fullmatch(r"[0-9a-f]{40}", local_full):
+                revs[name] = local_full[:12]
+                full_shas[name] = local_full
+                continue
+        remote_items.append((name, url, ref))
+
+    effective_recipe = recipe_commit.strip().lower()
+    if effective_recipe and not re.fullmatch(r"[0-9a-f]{40}", effective_recipe):
+        raise ValueError("recipe_commit must be a full 40-character lowercase SHA")
+    if not effective_recipe:
+        rc_r, out_r, _ = run_git(["-C", str(repo_dir), "rev-parse", "HEAD"])
+        if rc_r == 0 and re.fullmatch(r"[0-9a-f]{40}", out_r.strip().lower()):
+            effective_recipe = out_r.strip().lower()
+
+    if not effective_recipe:
+        remote_items.append(("mpv-winbuild-cmake", repo_urls["mpv-winbuild-cmake"], "master"))
+
+    if toolchain_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", toolchain_digest):
+        raise ValueError("toolchain_digest must match sha256:<64 lowercase hex characters>")
+
+    prev_revs_map: dict[str, str] = {}
+    if prev_revisions is not None and prev_revisions.is_file():
+        try:
+            pdata = json.loads(prev_revisions.read_text(encoding="utf-8"))
+            if isinstance(pdata.get("revisions"), dict):
+                prev_revs_map = {str(k): str(v) for k, v in pdata["revisions"].items()}
+        except Exception:
+            prev_revs_map = {}
+
+    unreachable_packages: list[str] = []
+    missing_ref_packages: list[str] = []
+    if remote_items:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            futs = [ex.submit(query_remote, n, u, r) for n, u, r in remote_items]
+            for f in concurrent.futures.as_completed(futs):
+                res = f.result()
+                if res.status == "OK":
+                    revs[res.name] = res.sha
+                    full_shas[res.name] = res.full_sha
+                    if res.name == "mpv-winbuild-cmake" and not effective_recipe:
+                        effective_recipe = res.full_sha
+                else:
+                    (unreachable_packages if res.status == "UNREACHABLE" else missing_ref_packages).append(res.name)
+                    if res.name in prev_revs_map:
+                        revs[res.name] = prev_revs_map[res.name]
+
+    if effective_recipe:
+        revs["mpv-winbuild-cmake"] = effective_recipe[:12]
+        full_shas["mpv-winbuild-cmake"] = effective_recipe
 
     clang_ver = detect_clang_version(repo_dir)
     payload: dict[str, object] = {
         "saved_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "clang_version": clang_ver,
-        "revisions": revs,
+        "ffmpeg_ref": effective_ffmpeg_ref,
+        "ffmpeg_commit": full_shas.get("ffmpeg", ""),
+        "recipe_commit": full_shas.get("mpv-winbuild-cmake", ""),
+        "toolchain_digest": toolchain_digest,
+        "revisions": dict(sorted(revs.items())),
         "repo_urls": {k: repo_urls[k] for k in sorted(revs) if k in repo_urls},
+        "verification_complete": not unreachable_packages and not missing_ref_packages,
+        "unreachable_packages": sorted(unreachable_packages),
+        "missing_ref_packages": sorted(missing_ref_packages),
     }
     if repo_sha:
         payload["repo_sha"] = repo_sha
@@ -124,14 +282,67 @@ def save_snapshot(
             payload["repo_commit_url"] = f"{repo_url.rstrip('/')}/tree/{repo_sha}"
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    print(f"[snapshot] Saved {len(revs)} upstream git revisions (clang {clang_ver}) to {out_json}")
+    print(f"[snapshot] Saved {len(revs)} git revisions (clang {clang_ver}, ffmpeg_ref={effective_ffmpeg_ref}) to {out_json}")
+    return 1 if unreachable_packages or missing_ref_packages else 0
 
 
-def ci_check(repo_dir: Path, prev_json: Path, repo_sha: str, json_out: Path) -> None:
+def ci_check(
+    repo_dir: Path,
+    prev_json: Path,
+    repo_sha: str,
+    json_out: Path,
+    ffmpeg_ref: str = "",
+    toolchain_digest: str = "",
+) -> int:
     cur_clang = detect_clang_version(repo_dir)
-    results, _repo_urls = query_all_upstream(repo_dir)
-    reachable_revs = {name: sha for name, _ref, sha in results if sha != "UNREACHABLE"}
-    unreachable = sorted(name for name, _ref, sha in results if sha == "UNREACHABLE")
+    effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
+    results, _repo_urls = query_all_upstream(repo_dir, ffmpeg_ref=effective_ffmpeg_ref)
+
+    reachable_revs = {r.name: r.sha for r in results if r.status == "OK"}
+    unreachable = sorted(r.name for r in results if r.status == "UNREACHABLE")
+    missing_ref = sorted(r.name for r in results if r.status == "MISSING_REF")
+
+    local_recipe_sha = git_out(["-C", str(repo_dir), "rev-parse", "HEAD"]).lower()
+    if re.fullmatch(r"[0-9a-f]{40}", local_recipe_sha):
+        recipe_commit = local_recipe_sha
+    else:
+        recipe_res = next((r for r in results if r.name == "mpv-winbuild-cmake"), None)
+        recipe_commit = recipe_res.full_sha if (recipe_res and recipe_res.status == "OK") else ""
+
+    ffmpeg_res = next((r for r in results if r.name == "ffmpeg"), None)
+    ffmpeg_commit = ffmpeg_res.full_sha if (ffmpeg_res and ffmpeg_res.status == "OK") else ""
+
+    verification_complete = (not unreachable) and (not missing_ref)
+
+    if not verification_complete:
+        err_parts: list[str] = []
+        if unreachable:
+            err_parts.append(f"unreachable upstream(s): {', '.join(unreachable)}")
+        if missing_ref:
+            err_parts.append(f"missing ref(s): {', '.join(missing_ref)}")
+        reason = "; ".join(err_parts)
+        out_payload = {
+            "verification_complete": False,
+            "should_build": False,
+            "reason": reason,
+            "changed_count": 0,
+            "changed_packages": [],
+            "added_packages": [],
+            "unreachable_packages": unreachable,
+            "missing_ref_packages": missing_ref,
+            "clang_version": cur_clang,
+            "ffmpeg_ref": effective_ffmpeg_ref,
+            "ffmpeg_commit": ffmpeg_commit,
+            "recipe_commit": recipe_commit,
+            "repo_sha": repo_sha,
+            "prev_repo_sha": "",
+            "toolchain_digest": toolchain_digest,
+            "checked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"ERROR: [ci-check] Verification incomplete: {reason}", file=sys.stderr)
+        return 1
 
     prev_data: dict = {}
     prev_ok = False
@@ -145,6 +356,9 @@ def ci_check(repo_dir: Path, prev_json: Path, repo_sha: str, json_out: Path) -> 
     prev_revs: dict[str, str] = prev_data.get("revisions", {}) if prev_ok else {}
     prev_repo_sha = str(prev_data.get("repo_sha") or "") if prev_ok else ""
     prev_clang = str(prev_data.get("clang_version") or "") if prev_ok else ""
+    prev_ffmpeg_ref = str(prev_data.get("ffmpeg_ref") or "master") if prev_ok else ""
+    prev_ffmpeg_commit = str(prev_data.get("ffmpeg_commit") or "") if prev_ok else ""
+    prev_toolchain_digest = str(prev_data.get("toolchain_digest") or "") if prev_ok else ""
 
     changed_packages: list[str] = []
     added_packages: list[str] = []
@@ -163,6 +377,14 @@ def ci_check(repo_dir: Path, prev_json: Path, repo_sha: str, json_out: Path) -> 
             reasons.append(f"builder repo SHA changed ({prev_repo_sha[:12] or 'none'} -> {repo_sha[:12]})")
         if prev_clang and prev_clang != cur_clang:
             reasons.append(f"LLVM/Clang version changed ({prev_clang} -> {cur_clang})")
+        if prev_ffmpeg_ref != effective_ffmpeg_ref:
+            reasons.append(f"ffmpeg_ref changed ({prev_ffmpeg_ref} -> {effective_ffmpeg_ref})")
+        if ffmpeg_commit and prev_ffmpeg_commit and prev_ffmpeg_commit != ffmpeg_commit:
+            if "ffmpeg" not in changed_packages:
+                changed_packages.append("ffmpeg")
+                changed_packages.sort()
+        if toolchain_digest and prev_toolchain_digest != toolchain_digest:
+            reasons.append("toolchain digest changed")
         if changed_packages:
             reasons.append(f"{len(changed_packages)} updated package(s)")
         if added_packages:
@@ -171,20 +393,27 @@ def ci_check(repo_dir: Path, prev_json: Path, repo_sha: str, json_out: Path) -> 
     should_build = len(reasons) > 0
     reason = "; ".join(reasons) if reasons else "no upstream or builder changes"
     out_payload = {
+        "verification_complete": True,
         "should_build": should_build,
         "reason": reason,
         "changed_count": len(changed_packages) + len(added_packages),
         "changed_packages": changed_packages,
         "added_packages": added_packages,
-        "unreachable_packages": unreachable,
+        "unreachable_packages": [],
+        "missing_ref_packages": [],
         "clang_version": cur_clang,
+        "ffmpeg_ref": effective_ffmpeg_ref,
+        "ffmpeg_commit": ffmpeg_commit,
+        "recipe_commit": recipe_commit,
         "repo_sha": repo_sha,
         "prev_repo_sha": prev_repo_sha,
+        "toolchain_digest": toolchain_digest,
         "checked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     json_out.parent.mkdir(parents=True, exist_ok=True)
     json_out.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"[ci-check] should_build={should_build} ({reason})")
+    return 0
 
 
 def check_updates(repo_dir: Path, snapshot_json: Path) -> None:
@@ -221,15 +450,15 @@ def check_updates(repo_dir: Path, snapshot_json: Path) -> None:
     print(f"\n=== 並行查詢 {len(results)} 個上游 Git 儲存庫完成 ===")
 
     updated, unchanged, new_pkgs, failed = [], [], [], []
-    for name, ref, sha in results:
-        if sha == "UNREACHABLE":
-            failed.append((name, ref))
-        elif name not in prev:
-            new_pkgs.append((name, ref, sha))
-        elif prev[name] != sha:
-            updated.append((name, ref, prev[name], sha))
+    for res in results:
+        if res.status != "OK":
+            failed.append((res.name, f"{res.ref} ({res.status})"))
+        elif res.name not in prev:
+            new_pkgs.append((res.name, res.ref, res.sha))
+        elif prev[res.name] != res.sha:
+            updated.append((res.name, res.ref, prev[res.name], res.sha))
         else:
-            unchanged.append(name)
+            unchanged.append(res.name)
 
     print(f"\n=== 檢查結果總覽 ===")
     print(f"  有更新: {len(updated)} | 無變動: {len(unchanged)} | 未曾記錄/新增: {len(new_pkgs)} | 無法連線: {len(failed)}")
@@ -259,29 +488,46 @@ def main() -> int:
     mode = sys.argv[1]
     if mode == "--check":
         check_updates(Path(sys.argv[2]), Path(sys.argv[3]))
+        return 0
     elif mode == "--save":
         parser = argparse.ArgumentParser()
         parser.add_argument("--save", nargs=3, metavar=("REPO_DIR", "SRC_DIR", "OUT_JSON"), required=True)
         parser.add_argument("--repo-sha", default="")
         parser.add_argument("--repo-url", default="")
+        parser.add_argument("--ffmpeg-ref", default="")
+        parser.add_argument("--recipe-commit", default="")
+        parser.add_argument("--toolchain-digest", default="")
+        parser.add_argument("--prev-revisions", type=Path, default=None)
         ns = parser.parse_args()
-        save_snapshot(
+        return save_snapshot(
             Path(ns.save[0]),
             Path(ns.save[1]),
             Path(ns.save[2]),
             repo_sha=ns.repo_sha,
             repo_url=ns.repo_url,
+            ffmpeg_ref=ns.ffmpeg_ref,
+            recipe_commit=ns.recipe_commit,
+            toolchain_digest=ns.toolchain_digest,
+            prev_revisions=ns.prev_revisions,
         )
     elif mode == "--ci-check":
         parser = argparse.ArgumentParser()
         parser.add_argument("--ci-check", nargs=2, metavar=("REPO_DIR", "PREV_JSON"), required=True)
         parser.add_argument("--repo-sha", default="")
+        parser.add_argument("--ffmpeg-ref", default="")
+        parser.add_argument("--toolchain-digest", default="")
         parser.add_argument("--json-out", required=True, type=Path)
         ns = parser.parse_args()
-        ci_check(Path(ns.ci_check[0]), Path(ns.ci_check[1]), ns.repo_sha, ns.json_out)
+        return ci_check(
+            Path(ns.ci_check[0]),
+            Path(ns.ci_check[1]),
+            ns.repo_sha,
+            ns.json_out,
+            ffmpeg_ref=ns.ffmpeg_ref,
+            toolchain_digest=ns.toolchain_digest,
+        )
     else:
         raise ValueError(f"Unknown mode: {mode}")
-    return 0
 
 
 if __name__ == "__main__":
