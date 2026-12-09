@@ -8,6 +8,27 @@ from pathlib import Path
 import re
 import sys
 
+FFMPEG_REF_RE = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
+
+
+def validate_ffmpeg_ref(ref: str) -> str:
+    """Strictly validate an FFmpeg git ref/commit against unsafe characters or leading option flags."""
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or "\n" in ref
+        or "\r" in ref
+        or not FFMPEG_REF_RE.fullmatch(ref)
+        or ref.startswith(("-", "/", "."))
+        or ref.endswith(("/", "."))
+        or ".." in ref
+        or "//" in ref
+        or "@{" in ref
+        or ".lock" in ref
+    ):
+        raise ValueError(f"Invalid ffmpeg_ref: {ref!r}")
+    return ref
+
 FDK_AAC_CMAKE = """\
 ExternalProject_Add(fdk-aac
     GIT_REPOSITORY https://github.com/mstorsjo/fdk-aac.git
@@ -175,6 +196,7 @@ def patch_ffmpeg_cmake(
     include_vvc: bool,
     include_mpeghdec: bool,
 ) -> None:
+    validate_ffmpeg_ref(ffmpeg_ref)
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
 
     if "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n" not in text:
@@ -288,6 +310,11 @@ def main() -> int:
     parser.add_argument("--no-vvc", action="store_true", help="Omit vvenc/vvdec (H.266/VVC)")
     parser.add_argument("--no-mpeghdec", action="store_true", help="Omit Fraunhofer mpeghdec")
     args = parser.parse_args()
+    try:
+        validate_ffmpeg_ref(args.ffmpeg_ref)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     packages_dir = args.repo / "packages"
     if not packages_dir.is_dir():

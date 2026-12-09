@@ -23,8 +23,7 @@ on:
         default: "both"
 
 permissions:
-  contents: write
-  packages: read
+  contents: read
 
 concurrency:
   group: daily-build-${{ github.ref }}
@@ -35,6 +34,9 @@ jobs:
     name: Check Upstream Updates
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
     outputs:
       should_build: ${{ steps.eval.outputs.should_build }}
       stamp: ${{ steps.eval.outputs.stamp }}
@@ -42,6 +44,40 @@ jobs:
       summary: ${{ steps.eval.outputs.summary }}
       ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
     steps:
+      - name: Validate workflow inputs
+        env:
+          INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
+          INPUT_ARCHS: ${{ inputs.archs }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY_VAL'
+          import os, re, sys
+
+          raw_ref = os.environ.get("INPUT_FFMPEG_REF", "")
+          ref = raw_ref or "master"
+          if (
+              "\n" in ref
+              or "\r" in ref
+              or not re.fullmatch(r"\A[A-Za-z0-9._/-]{1,128}\Z", ref)
+              or ref.startswith(("-", "/", "."))
+              or ref.endswith(("/", "."))
+              or ".." in ref
+              or "//" in ref
+              or "@{" in ref
+              or ".lock" in ref
+          ):
+              print(f"ERROR: Invalid ffmpeg_ref input: {raw_ref!r}", file=sys.stderr)
+              sys.exit(2)
+
+          archs = os.environ.get("INPUT_ARCHS", "")
+          if archs not in ("", "both", "x86-64-v3", "x86-64"):
+              print(f"ERROR: Invalid archs input: {archs!r}", file=sys.stderr)
+              sys.exit(2)
+
+          print(f"Validated inputs: ffmpeg_ref={ref}, archs={archs or 'both'}, event={os.environ.get('EVENT_NAME', '')}")
+          PY_VAL
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -52,26 +88,30 @@ jobs:
       - name: Fetch previous revisions.json from latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
           mkdir -p /tmp/prev
-          gh release download -R "${{ github.repository }}" -p "revisions.json" -D /tmp/prev || true
+          gh release download -R "$GH_REPOSITORY" -p "revisions.json" -D /tmp/prev || true
 
       - name: Evaluate upstream deltas and matrix
         id: eval
+        env:
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
+          INPUT_ARCHS: ${{ inputs.archs }}
+          GH_SHA: ${{ github.sha }}
         run: |
-          FORCE_RAW="${{ inputs.force_build }}"
           FORCE="false"
-          if [[ "$FORCE_RAW" == "true" || "${{ github.event_name }}" == "workflow_dispatch" && "$FORCE_RAW" != "false" ]]; then
+          if [[ "$INPUT_FORCE_BUILD" == "true" ]] || { [[ "$EVENT_NAME" == "workflow_dispatch" ]] && [[ "$INPUT_FORCE_BUILD" != "false" ]]; }; then
             FORCE="true"
           fi
 
-          FFMPEG_REF="${{ inputs.ffmpeg_ref }}"
-          FFMPEG_REF="${FFMPEG_REF:-master}"
-          ARCH_CHOICE="${{ inputs.archs }}"
-          if [[ -z "$ARCH_CHOICE" || "$ARCH_CHOICE" == "both" ]]; then
+          FFMPEG_REF="${INPUT_FFMPEG_REF:-master}"
+          if [[ -z "$INPUT_ARCHS" || "$INPUT_ARCHS" == "both" ]]; then
             MATRIX_JSON='["x86-64-v3","x86-64"]'
           else
-            MATRIX_JSON="[\"${ARCH_CHOICE}\"]"
+            MATRIX_JSON="[\"${INPUT_ARCHS}\"]"
           fi
 
           STAMP="$(date -u +%Y%m%d-%H%M)"
@@ -81,7 +121,7 @@ jobs:
           if [[ -f /tmp/prev/revisions.json ]]; then
             python3 scripts/check_updates.py \
               --ci-check /tmp/recipe /tmp/prev/revisions.json \
-              --repo-sha "${{ github.sha }}" \
+              --repo-sha "$GH_SHA" \
               --json-out /tmp/check.json
             DELTA_BUILD="$(python3 -c 'import json; print("true" if json.load(open("/tmp/check.json"))["should_build"] else "false")')"
             SUMMARY="$(python3 -c 'import json; print(json.load(open("/tmp/check.json")).get("reason", "unknown").replace("\n", "; "))')"
@@ -93,15 +133,36 @@ jobs:
             fi
           fi
 
-          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
-          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
-          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
-          echo "ffmpeg_ref=${FFMPEG_REF}" >> "$GITHUB_OUTPUT"
-          {
-            echo "summary<<SUMMARY_EOF"
-            echo "$SUMMARY"
-            echo "SUMMARY_EOF"
-          } >> "$GITHUB_OUTPUT"
+          EXPORT_SHOULD_BUILD="$SHOULD_BUILD" \
+          EXPORT_STAMP="$STAMP" \
+          EXPORT_MATRIX="$MATRIX_JSON" \
+          EXPORT_FFMPEG_REF="$FFMPEG_REF" \
+          EXPORT_SUMMARY="$SUMMARY" \
+          python3 - <<'PY_OUT'
+          import os, secrets, sys
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          single_fields = {
+              "should_build": os.environ["EXPORT_SHOULD_BUILD"],
+              "stamp": os.environ["EXPORT_STAMP"],
+              "matrix": os.environ["EXPORT_MATRIX"],
+              "ffmpeg_ref": os.environ["EXPORT_FFMPEG_REF"],
+          }
+          for k, v in single_fields.items():
+              if "\n" in v or "\r" in v:
+                  print(f"ERROR: Multiline value rejected for output {k}", file=sys.stderr)
+                  sys.exit(2)
+
+          summary = os.environ["EXPORT_SUMMARY"].replace("\r", " ")
+          delim = f"EOF_{secrets.token_hex(16)}"
+          while delim in summary:
+              delim = f"EOF_{secrets.token_hex(16)}"
+
+          with open(out_path, "a", encoding="utf-8") as fh:
+              for k, v in single_fields.items():
+                  fh.write(f"{k}={v}\n")
+              fh.write(f"summary<<{delim}\n{summary}\n{delim}\n")
+          PY_OUT
           echo "Evaluation: should_build=${SHOULD_BUILD}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
 
   build:
@@ -110,6 +171,9 @@ jobs:
     if: needs.check-updates.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -148,6 +212,19 @@ jobs:
           restore-keys: |
             ccache-clang23-${{ matrix.arch }}-
 
+      - name: Pre-stage curated 25 mpv GLSL shaders (isolated from build container)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf /tmp/prebuilt-shaders
+          mkdir -p /tmp/prebuilt-shaders
+          python3 scripts/sync_mpv_shaders.py \
+            --mpv-dir /tmp/prebuilt-shaders \
+            --mode Official \
+            --skip-input-plus \
+            --export-licenses-dir /tmp/prebuilt-shaders/LICENSES/shaders
+          ls -la /tmp/prebuilt-shaders /tmp/prebuilt-shaders/portable_config
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -156,27 +233,36 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build dual GPLv3 archives in Clang 23 toolchain container
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_SERVER_URL: ${{ github.server_url }}
+          GH_SHA: ${{ github.sha }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
+          BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
+          GH_WORKSPACE: ${{ github.workspace }}
         run: |
-          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
           docker pull "$IMAGE"
           mkdir -p /tmp/work /tmp/ccache /tmp/out
           chmod 777 /tmp/work /tmp/ccache /tmp/out
           docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
-            -e GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" \
-            -v "${{ github.workspace }}:/repo:ro" \
+            -v "${GH_WORKSPACE}:/repo:ro" \
+            -v "/tmp/prebuilt-shaders:/prebuilt-shaders:ro" \
             -v "/tmp/work:/work" \
             -v "/tmp/ccache:/ccache" \
             -v "/tmp/out:/out" \
             "$IMAGE" \
             bash /repo/scripts/build-ci.sh \
-              --arch "${{ matrix.arch }}" \
+              --arch "$MATRIX_ARCH" \
               --license gpl \
-              --ffmpeg-ref "${{ needs.check-updates.outputs.ffmpeg_ref }}" \
-              --stamp "${{ needs.check-updates.outputs.stamp }}" \
-              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
-              --repo-sha "${{ github.sha }}"
+              --ffmpeg-ref "$FFMPEG_REF" \
+              --prebuilt-shaders-dir /prebuilt-shaders \
+              --stamp "$BUILD_STAMP" \
+              --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \
+              --repo-sha "$GH_SHA"
           ls -lh /tmp/out
 
       - name: Check ccache contents (${{ matrix.arch }})
@@ -210,6 +296,8 @@ jobs:
     if: needs.check-updates.outputs.should_build == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -226,11 +314,13 @@ jobs:
 
       - name: Verify both FFmpeg and mpv archives natively on Windows
         shell: pwsh
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $dir = "artifacts/${{ matrix.arch }}"
-          $ffmpegZip = Get-ChildItem -Path $dir -Filter "ffmpeg-gpl-win64-clang-${{ matrix.arch }}-cfg-*.zip" | Select-Object -First 1
-          $mpvZip    = Get-ChildItem -Path $dir -Filter "mpv-gpl-win64-clang-${{ matrix.arch }}-cfg-*.zip"    | Select-Object -First 1
+          $dir = "artifacts/$($env:MATRIX_ARCH)"
+          $ffmpegZip = Get-ChildItem -Path $dir -Filter "ffmpeg-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip" | Select-Object -First 1
+          $mpvZip    = Get-ChildItem -Path $dir -Filter "mpv-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip"    | Select-Object -First 1
           if (-not $ffmpegZip) { throw "Missing FFmpeg GPL archive in $dir" }
           if (-not $mpvZip)    { throw "Missing mpv GPL archive in $dir" }
 
@@ -260,6 +350,13 @@ jobs:
           path: /tmp/dist
 
       - name: Collect assets, generate checksums & release notes
+        env:
+          BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
+          FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
+          BUILD_SUMMARY: ${{ needs.check-updates.outputs.summary }}
+          GH_SERVER_URL: ${{ github.server_url }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
         run: |
           ASSETS="/tmp/release-assets"
           rm -rf "$ASSETS"
@@ -283,11 +380,11 @@ jobs:
             printf '\n'
             printf '%s\n' '---'
             printf '\n'
-            printf -- '- **Build Stamp (UTC):** `%s`\n' "${{ needs.check-updates.outputs.stamp }}"
-            printf -- '- **FFmpeg Ref:** `%s`\n' "${{ needs.check-updates.outputs.ffmpeg_ref }}"
-            printf -- '- **Trigger Reason:** %s\n' "${{ needs.check-updates.outputs.summary }}"
+            printf -- '- **Build Stamp (UTC):** `%s`\n' "$BUILD_STAMP"
+            printf -- '- **FFmpeg Ref:** `%s`\n' "$FFMPEG_REF"
+            printf -- '- **Trigger Reason:** %s\n' "$BUILD_SUMMARY"
             printf '%s\n' '- **License Variant:** Intended effective binary license is `GNU GPL-3.0-or-later` (`--enable-gpl --enable-version3`, subject to all compiled/linked libraries; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`, `libnpp`, `decklink`, `libndi-newtek`). Project build scripts are `MIT` (third-party `overlays/patches/v9-libvvdec.patch` retains upstream `LGPL-2.1-or-later`); binary archives ship full GNU GPLv3 text (`licenses/GPL-3.0.txt`) as `LICENSE.txt`. The 25 bundled mpv GLSL shaders are runtime-loaded GPLv3 §5 aggregate resources retaining upstream `MIT` / `BSD-2-Clause` / `LGPL-3.0-or-later` licenses.'
-            printf -- '- **Corresponding Source (GPLv3 §6(d)):** Builder commit %s/tree/%s + bundled `revisions.json` & `THIRD_PARTY_LICENSES.md` (if any upstream link becomes unreachable while hosted, open an issue in this repo for a source snapshot).\n' "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
+            printf -- '- **Corresponding Source (GPLv3 §6(d)):** Builder commit %s/tree/%s + bundled `revisions.json` & `THIRD_PARTY_LICENSES.md` (if any upstream link becomes unreachable while hosted, open an issue in this repo for a source snapshot).\n' "${GH_SERVER_URL}/${GH_REPOSITORY}" "$GH_SHA"
             printf '%s\n' '- **Patent & Warranty Notice:** Provided AS IS under upstream copyright licenses with no patent license granted or implied (including H.264/AVC, H.265/HEVC, H.266/VVC, and MPEG-5 LCEVC). See `THIRD_PARTY_LICENSES.md` and `LICENSES/third-party/` for V-Nova `lcevc_dec` and Fraunhofer `libvvenc`/`libvvdec` `BSD-3-Clause-Clear` terms.'
             printf '%s\n' '- **Compiler Hardening:** LLVM/Clang 23 + ThinLTO + `-mguard=cf` / `--guard-cf` + `mimalloc`'
             printf '\n'
@@ -309,24 +406,26 @@ jobs:
       - name: Publish dated release as Latest
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
-          STAMP="${{ needs.check-updates.outputs.stamp }}"
-          TAG="build-${STAMP}"
-          gh release delete "$TAG" -R "${{ github.repository }}" --cleanup-tag -y || true
+          TAG="build-${BUILD_STAMP}"
+          gh release delete "$TAG" -R "$GH_REPOSITORY" --cleanup-tag -y || true
           gh release create "$TAG" /tmp/release-assets/* \
-            -R "${{ github.repository }}" \
+            -R "$GH_REPOSITORY" \
             --target "main" \
             --latest \
-            --title "Clang 23 GPLv3 Build (${STAMP})" \
+            --title "Clang 23 GPLv3 Build (${BUILD_STAMP})" \
             --notes-file /tmp/release-notes.md
 
       - name: Prune dated releases beyond newest 14
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
-          OLD_TAGS="$(gh release list -R "${{ github.repository }}" --limit 100 --json tagName,createdAt \
+          OLD_TAGS="$(gh release list -R "$GH_REPOSITORY" --limit 100 --json tagName,createdAt \
             | python3 -c 'import json,sys; rows=[r for r in json.load(sys.stdin) if r["tagName"].startswith("build-")]; rows.sort(key=lambda r: r["createdAt"], reverse=True); print("\n".join(r["tagName"] for r in rows[14:]))')"
           for old in $OLD_TAGS; do
             echo "Pruning old release: $old"
-            gh release delete "$old" -R "${{ github.repository }}" --cleanup-tag -y || true
+            gh release delete "$old" -R "$GH_REPOSITORY" --cleanup-tag -y || true
           done

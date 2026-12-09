@@ -15,8 +15,7 @@ on:
     - cron: "0 0 * * 0"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: toolchain-build
@@ -96,8 +95,10 @@ jobs:
 
       - name: Extract existing GHCR :latest toolchain (repackage_only)
         if: ${{ inputs.repackage_only == true }}
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
-          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
           echo "Pulling existing toolchain image: $IMAGE"
           docker pull "$IMAGE"
@@ -139,19 +140,40 @@ jobs:
 
       - name: Compute image metadata
         id: meta
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
           CLANG_VER="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-version.txt)"
-          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           DATE_TAG="$(date -u +%Y%m%d)"
           BUILT_UTC=""
           RECIPE_COMMIT=""
           [[ -f /tmp/toolchain-out/built-utc.txt ]] && BUILT_UTC="$(tr -d '[:space:]' < /tmp/toolchain-out/built-utc.txt)"
           [[ -f /tmp/toolchain-out/recipe-commit.txt ]] && RECIPE_COMMIT="$(tr -d '[:space:]' < /tmp/toolchain-out/recipe-commit.txt)"
-          echo "clang_ver=${CLANG_VER}" >> "$GITHUB_OUTPUT"
-          echo "image_name=ghcr.io/${REPO_LOWER}/toolchain" >> "$GITHUB_OUTPUT"
-          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "built_utc=${BUILT_UTC}" >> "$GITHUB_OUTPUT"
-          echo "recipe_commit=${RECIPE_COMMIT}" >> "$GITHUB_OUTPUT"
+          EXPORT_CLANG_VER="$CLANG_VER" \
+          EXPORT_IMAGE_NAME="ghcr.io/${REPO_LOWER}/toolchain" \
+          EXPORT_DATE_TAG="$DATE_TAG" \
+          EXPORT_BUILT_UTC="$BUILT_UTC" \
+          EXPORT_RECIPE_COMMIT="$RECIPE_COMMIT" \
+          python3 - <<'PY_META_OUT'
+          import os, sys
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          pairs = {
+              "clang_ver": os.environ["EXPORT_CLANG_VER"],
+              "image_name": os.environ["EXPORT_IMAGE_NAME"],
+              "date_tag": os.environ["EXPORT_DATE_TAG"],
+              "built_utc": os.environ["EXPORT_BUILT_UTC"],
+              "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
+          }
+          for k, v in pairs.items():
+              if "\n" in v or "\r" in v:
+                  print(f"ERROR: Multiline value rejected for output {k}", file=sys.stderr)
+                  sys.exit(2)
+          with open(out_path, "a", encoding="utf-8") as fh:
+              for k, v in pairs.items():
+                  fh.write(f"{k}={v}\n")
+          PY_META_OUT
 
       - name: Set up Docker Buildx
         if: ${{ inputs.repackage_only != true }}
@@ -173,12 +195,18 @@ jobs:
             ${{ steps.meta.outputs.image_name }}:llvm${{ steps.meta.outputs.clang_ver }}-${{ steps.meta.outputs.date_tag }}
 
       - name: Package redistributable toolchain .tar.zst archives
+        env:
+          CLANG_VER: ${{ steps.meta.outputs.clang_ver }}
+          DATE_TAG: ${{ steps.meta.outputs.date_tag }}
+          BUILT_UTC: ${{ steps.meta.outputs.built_utc }}
+          RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
           if ! command -v zstd >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends zstd
           fi
-          CLANG_VER="${{ steps.meta.outputs.clang_ver }}"
           OUT="/tmp/toolchain-out"
           DIST="/tmp/toolchain-dist"
           rm -rf "$DIST"
@@ -240,15 +268,20 @@ jobs:
           with open(os.path.join(dist, "toolchain-metadata.json"), "w", encoding="utf-8") as fh:
               json.dump(meta, fh, indent=2)
               fh.write("\n")
-          ' "$DIST" "$CLANG_VER" "${{ steps.meta.outputs.date_tag }}" "${{ steps.meta.outputs.built_utc }}" "${{ steps.meta.outputs.recipe_commit }}" "${{ steps.meta.outputs.image_name }}" "${{ github.repository }}"
+          ' "$DIST" "$CLANG_VER" "$DATE_TAG" "$BUILT_UTC" "$RECIPE_COMMIT" "$IMAGE_NAME" "$GH_REPOSITORY"
           ls -lh "$DIST"
 
       - name: Publish prebuilt toolchain release (toolchain-latest)
         env:
           GH_TOKEN: ${{ github.token }}
+          CLANG_VER: ${{ steps.meta.outputs.clang_ver }}
+          DATE_TAG: ${{ steps.meta.outputs.date_tag }}
+          BUILT_UTC: ${{ steps.meta.outputs.built_utc }}
+          RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPOSITORY: ${{ github.repository }}
         run: |
-          CLANG_VER="${{ steps.meta.outputs.clang_ver }}"
-          DATE_TAG="${{ steps.meta.outputs.date_tag }}"
           DIST="/tmp/toolchain-dist"
           {
             printf '%s\n' "## Prebuilt LLVM/Clang ${CLANG_VER} + Dual MinGW-w64 Sysroots + Rust Toolchain"
@@ -261,11 +294,11 @@ jobs:
             printf '%s\n' '---'
             printf '\n'
             printf -- '- **Clang Version:** `LLVM/Clang %s`\n' "$CLANG_VER"
-            printf -- '- **Built UTC:** `%s`\n' "${{ steps.meta.outputs.built_utc }}"
-            printf -- '- **Builder Commit:** `%s`\n' "${{ github.sha }}"
-            printf -- '- **Upstream Recipe Commit:** `%s`\n' "${{ steps.meta.outputs.recipe_commit }}"
+            printf -- '- **Built UTC:** `%s`\n' "$BUILT_UTC"
+            printf -- '- **Builder Commit:** `%s`\n' "$GH_SHA"
+            printf -- '- **Upstream Recipe Commit:** `%s`\n' "$RECIPE_COMMIT"
             printf -- '- **Host Requirement:** Ubuntu 24.04 LTS x86_64 or compatible (`glibc >= 2.39`, e.g. Google Colab Free, GitHub Actions `ubuntu-24.04`, WSL2 Ubuntu 24.04)\n'
-            printf -- '- **GHCR Image:** `%s:llvm%s-%s`\n' "${{ steps.meta.outputs.image_name }}" "$CLANG_VER" "$DATE_TAG"
+            printf -- '- **GHCR Image:** `%s:llvm%s-%s`\n' "$IMAGE_NAME" "$CLANG_VER" "$DATE_TAG"
             printf '\n'
             printf '%s\n' '### Included Archives (`.tar.zst`)'
             printf '%s\n' "- \`toolchain-llvm${CLANG_VER}-host.tar.zst\`: Host LLVM/Clang ${CLANG_VER} compiler, \`lld\`, \`llvm-ar\`, and MinGW wrappers (\`clang_root_${CLANG_VER}/\`)"
@@ -291,9 +324,9 @@ jobs:
             printf '%s\n' '```'
           } > /tmp/toolchain-release-notes.md
 
-          gh release delete toolchain-latest -R "${{ github.repository }}" --cleanup-tag -y || true
+          gh release delete toolchain-latest -R "$GH_REPOSITORY" --cleanup-tag -y || true
           gh release create toolchain-latest "$DIST"/* \
-            -R "${{ github.repository }}" \
+            -R "$GH_REPOSITORY" \
             --target "main" \
             --latest=false \
             --title "Prebuilt LLVM/Clang ${CLANG_VER} Dual-Sysroot Toolchain (${DATE_TAG})" \

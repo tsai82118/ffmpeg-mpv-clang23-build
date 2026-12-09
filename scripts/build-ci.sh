@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-GCC_ARCH="x86-64-v3"
-LICENSE="gpl"
-FFMPEG_REF="master"
-X265_12BIT=1
-ENABLE_VMAF=1
-ENABLE_WAVE3=1
-ENABLE_WHISPER=1
-ENABLE_LIBRSVG=1
-ENABLE_OCIO=1
-WHISPER_CPU_ONLY=0
+GCC_ARCH="${GCC_ARCH:-x86-64-v3}"
+LICENSE="${LICENSE:-gpl}"
+FFMPEG_REF="${FFMPEG_REF:-master}"
+X265_12BIT="${X265_12BIT:-1}"
+ENABLE_VMAF="${ENABLE_VMAF:-1}"
+ENABLE_WAVE3="${ENABLE_WAVE3:-1}"
+ENABLE_WHISPER="${ENABLE_WHISPER:-1}"
+ENABLE_LIBRSVG="${ENABLE_LIBRSVG:-1}"
+ENABLE_OCIO="${ENABLE_OCIO:-1}"
+WHISPER_CPU_ONLY="${WHISPER_CPU_ONLY:-0}"
 TOOLCHAIN_DIR="${CLANG_TOOLCHAIN_DIR:-/opt/toolchain}"
-WORK_DIR="/work"
-CCACHE_DIR="/ccache"
-OUT_DIR="/out"
-STAMP="$(date -u +%Y%m%d-%H%M%S)"
-JOBS="$(nproc)"
-REPO_URL="https://github.com/tsai82118/ffmpeg-mpv-clang23-build"
-REPO_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+WORK_DIR="${WORK_DIR:-/work}"
+CCACHE_DIR="${CCACHE_DIR:-/ccache}"
+OUT_DIR="${OUT_DIR:-/out}"
+STAMP="${STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
+JOBS="${JOBS:-$(nproc)}"
+REPO_URL="${REPO_URL:-https://github.com/tsai82118/ffmpeg-mpv-clang23-build}"
+REPO_SHA="${REPO_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
+PREBUILT_SHADERS_DIR="${PREBUILT_SHADERS_DIR:-}"
 HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
-SKIP_SMOKE=0
+SKIP_SMOKE="${SKIP_SMOKE:-0}"
 
 show_help() {
 cat <<'EOF'
@@ -39,6 +39,7 @@ Options:
   --arch <x86-64|x86-64-v3>   Target CPU ISA                        [x86-64-v3]
   --license <gpl|nonfree>     License variant (default: gpl)        [gpl]
   --ffmpeg-ref <ref>          FFmpeg branch, tag, or commit         [master]
+  --prebuilt-shaders-dir <d>  Pre-staged curated shader dir         [none]
   --x265-12bit                Enable x265 8+10+12-bit multilib      [enabled]
   --no-x265-12bit             Disable x265 12-bit (8+10-bit only)
   --no-vmaf                   Disable Netflix libvmaf filter
@@ -61,43 +62,63 @@ Options:
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --arch) GCC_ARCH="$2"; shift 2 ;;
-        --license) LICENSE="$2"; shift 2 ;;
-        --ffmpeg-ref) FFMPEG_REF="$2"; shift 2 ;;
-        --x265-12bit) X265_12BIT=1; shift ;;
-        --no-x265-12bit) X265_12BIT=0; shift ;;
-        --no-vmaf) ENABLE_VMAF=0; shift ;;
-        --no-wave3) ENABLE_WAVE3=0; shift ;;
-        --no-whisper) ENABLE_WHISPER=0; shift ;;
-        --no-librsvg) ENABLE_LIBRSVG=0; shift ;;
-        --no-opencolorio) ENABLE_OCIO=0; shift ;;
-        --whisper-cpu-only) WHISPER_CPU_ONLY=1; shift ;;
-        --toolchain-dir) TOOLCHAIN_DIR="$2"; shift 2 ;;
-        --work-dir) WORK_DIR="$2"; shift 2 ;;
-        --ccache-dir) CCACHE_DIR="$2"; shift 2 ;;
-        --out-dir) OUT_DIR="$2"; shift 2 ;;
-        --stamp) STAMP="$2"; shift 2 ;;
-        --jobs) JOBS="$2"; shift 2 ;;
-        --repo-url) REPO_URL="$2"; shift 2 ;;
-        --repo-sha) REPO_SHA="$2"; shift 2 ;;
-        --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
-        --skip-smoke) SKIP_SMOKE=1; shift ;;
-        -h|--help) show_help; exit 0 ;;
-        *) echo "Unknown arg: $1" >&2; exit 2 ;;
+validate_ffmpeg_ref() {
+    local ref="${1:-}"
+    if [[ -z "$ref" ]] || [[ ${#ref} -gt 128 ]] \
+        || [[ "$ref" == *$'\n'* ]] || [[ "$ref" == *$'\r'* ]] \
+        || [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] \
+        || [[ "$ref" == -* ]] || [[ "$ref" == /* ]] || [[ "$ref" == .* ]] \
+        || [[ "$ref" == */ ]] || [[ "$ref" == *. ]] \
+        || [[ "$ref" == *..* ]] || [[ "$ref" == *//* ]] \
+        || [[ "$ref" == *@\{* ]] || [[ "$ref" == *.lock* ]]; then
+        echo "ERROR: Invalid --ffmpeg-ref '${ref}'" >&2
+        return 2
+    fi
+    return 0
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --arch) GCC_ARCH="$2"; shift 2 ;;
+            --license) LICENSE="$2"; shift 2 ;;
+            --ffmpeg-ref) FFMPEG_REF="$2"; shift 2 ;;
+            --prebuilt-shaders-dir) PREBUILT_SHADERS_DIR="$2"; shift 2 ;;
+            --x265-12bit) X265_12BIT=1; shift ;;
+            --no-x265-12bit) X265_12BIT=0; shift ;;
+            --no-vmaf) ENABLE_VMAF=0; shift ;;
+            --no-wave3) ENABLE_WAVE3=0; shift ;;
+            --no-whisper) ENABLE_WHISPER=0; shift ;;
+            --no-librsvg) ENABLE_LIBRSVG=0; shift ;;
+            --no-opencolorio) ENABLE_OCIO=0; shift ;;
+            --whisper-cpu-only) WHISPER_CPU_ONLY=1; shift ;;
+            --toolchain-dir) TOOLCHAIN_DIR="$2"; shift 2 ;;
+            --work-dir) WORK_DIR="$2"; shift 2 ;;
+            --ccache-dir) CCACHE_DIR="$2"; shift 2 ;;
+            --out-dir) OUT_DIR="$2"; shift 2 ;;
+            --stamp) STAMP="$2"; shift 2 ;;
+            --jobs) JOBS="$2"; shift 2 ;;
+            --repo-url) REPO_URL="$2"; shift 2 ;;
+            --repo-sha) REPO_SHA="$2"; shift 2 ;;
+            --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
+            --skip-smoke) SKIP_SMOKE=1; shift ;;
+            -h|--help) show_help; exit 0 ;;
+            *) echo "Unknown arg: $1" >&2; exit 2 ;;
+        esac
+    done
+
+    case "$GCC_ARCH" in
+        x86-64|x86-64-v3) ;;
+        *) echo "ERROR: Invalid --arch '$GCC_ARCH' (expected x86-64 or x86-64-v3)" >&2; exit 2 ;;
     esac
-done
 
-case "$GCC_ARCH" in
-    x86-64|x86-64-v3) ;;
-    *) echo "ERROR: Invalid --arch '$GCC_ARCH' (expected x86-64 or x86-64-v3)" >&2; exit 2 ;;
-esac
+    case "$LICENSE" in
+        gpl|nonfree) ;;
+        *) echo "ERROR: Invalid --license '$LICENSE' (expected gpl or nonfree)" >&2; exit 2 ;;
+    esac
 
-case "$LICENSE" in
-    gpl|nonfree) ;;
-    *) echo "ERROR: Invalid --license '$LICENSE' (expected gpl or nonfree)" >&2; exit 2 ;;
-esac
+    validate_ffmpeg_ref "$FFMPEG_REF"
+}
 
 if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
     source "$SCRIPT_DIR/ci_heartbeat.sh"
@@ -110,7 +131,6 @@ on_exit() {
     stop_ci_heartbeat
     chmod -R a+rwX "$OUT_DIR" "$CCACHE_DIR" 2>/dev/null || true
 }
-trap on_exit EXIT
 
 log() { printf '\n==> [ci:%s:%s] %s\n' "$LICENSE" "$GCC_ARCH" "$*"; }
 
@@ -352,6 +372,33 @@ CHKDEPS
     fi
 }
 
+copy_exe() {
+    local name="$1"
+    local dst="$2"
+    shift 2
+    local found=""
+    for dir in "$@"; do
+        if [[ -n "$dir" && -f "$dir/$name" ]]; then
+            found="$dir/$name"
+            break
+        fi
+    done
+    if [[ -z "$found" ]]; then
+        found="$(find "$BUILD_DIR" "$MINGW_PREFIX" -type f -name "$name" 2>/dev/null | head -n1 || true)"
+    fi
+    if [[ -z "$found" || ! -f "$found" ]]; then
+        return 1
+    fi
+    cp -f "$found" "$dst"
+    "$STRIP_BIN" --strip-unneeded "$dst" 2>/dev/null || true
+    return 0
+}
+
+main() {
+set -euo pipefail
+parse_args "$@"
+trap on_exit EXIT
+
 REPO_DIR="$WORK_DIR/mpv-winbuild-cmake"
 SRC_DIR="$WORK_DIR/src"
 BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"
@@ -568,28 +615,6 @@ if [[ ! -x "$STRIP_BIN" ]]; then
     STRIP_BIN="$CLANG_ROOT/bin/llvm-strip"
 fi
 
-copy_exe() {
-    local name="$1"
-    local dst="$2"
-    shift 2
-    local found=""
-    for dir in "$@"; do
-        if [[ -n "$dir" && -f "$dir/$name" ]]; then
-            found="$dir/$name"
-            break
-        fi
-    done
-    if [[ -z "$found" ]]; then
-        found="$(find "$BUILD_DIR" "$MINGW_PREFIX" -type f -name "$name" 2>/dev/null | head -n1 || true)"
-    fi
-    if [[ -z "$found" || ! -f "$found" ]]; then
-        return 1
-    fi
-    cp -f "$found" "$dst"
-    "$STRIP_BIN" --strip-unneeded "$dst" 2>/dev/null || true
-    return 0
-}
-
 log "Staging FFmpeg archive: $FFMPEG_NAME"
 for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do
     if ! copy_exe "$exe" "$FFMPEG_STAGE/$exe" \
@@ -632,17 +657,39 @@ gpu-api=auto
 hwdec=auto-safe
 MPVCONF_EOF
 
-SHADER_ARGS=(
-    --mpv-dir "$MPV_STAGE"
-    --mode Official
-    --skip-input-plus
-    --export-licenses-dir "$MPV_STAGE/LICENSES/shaders"
-)
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    SHADER_ARGS+=(--github-token "$GITHUB_TOKEN")
+if [[ -n "$PREBUILT_SHADERS_DIR" ]]; then
+    log "Using pre-staged curated shaders from $PREBUILT_SHADERS_DIR (isolated from build container)"
+    if [[ ! -d "$PREBUILT_SHADERS_DIR/portable_config/shaders" ]] \
+        || [[ ! -f "$PREBUILT_SHADERS_DIR/LICENSES/shaders/SHADER_LICENSES_MANIFEST.md" ]]; then
+        echo "ERROR: Incomplete --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
+        exit 1
+    fi
+    if [[ -e "$PREBUILT_SHADERS_DIR/portable_config/shaders/PlayKit" ]] \
+        || [[ -e "$PREBUILT_SHADERS_DIR/portable_config/scripts/input_plus.lua" ]]; then
+        echo "ERROR: Forbidden PlayKit/input_plus artifact found in --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
+        exit 1
+    fi
+    for req_cfg in SHADERS_CATALOG.md mpv-shaders-presets.conf input-shaders.conf shaders-lock.json; do
+        if [[ ! -f "$PREBUILT_SHADERS_DIR/portable_config/$req_cfg" ]]; then
+            echo "ERROR: Missing $req_cfg in --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
+            exit 1
+        fi
+        cp -f "$PREBUILT_SHADERS_DIR/portable_config/$req_cfg" "$MPV_STAGE/portable_config/$req_cfg"
+    done
+    rm -rf "$MPV_STAGE/portable_config/shaders" "$MPV_STAGE/LICENSES/shaders"
+    mkdir -p "$MPV_STAGE/portable_config" "$MPV_STAGE/LICENSES"
+    cp -a "$PREBUILT_SHADERS_DIR/portable_config/shaders" "$MPV_STAGE/portable_config/shaders"
+    cp -a "$PREBUILT_SHADERS_DIR/LICENSES/shaders" "$MPV_STAGE/LICENSES/shaders"
+else
+    SHADER_ARGS=(
+        --mpv-dir "$MPV_STAGE"
+        --mode Official
+        --skip-input-plus
+        --export-licenses-dir "$MPV_STAGE/LICENSES/shaders"
+    )
+    log "Pre-bundling 25 license-audited curated shaders and verbatim license files"
+    python3 "$REPO_ROOT/scripts/sync_mpv_shaders.py" "${SHADER_ARGS[@]}"
 fi
-log "Pre-bundling 25 license-audited curated shaders and verbatim license files"
-python3 "$REPO_ROOT/scripts/sync_mpv_shaders.py" "${SHADER_ARGS[@]}"
 
 python3 - "$MPV_STAGE/README-MPV-SHADERS.txt" <<'README_EOF'
 import sys
@@ -759,3 +806,8 @@ cp -f "$MPV_STAGE/build-report.json" "$OUT_DIR/build-report-mpv-${GCC_ARCH}.json
 
 log "Completed! Outputs in $OUT_DIR:"
 ls -lh "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip" "$OUT_DIR/SHA256SUMS-${GCC_ARCH}.txt"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

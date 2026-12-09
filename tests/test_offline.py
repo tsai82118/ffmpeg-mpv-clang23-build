@@ -460,10 +460,18 @@ class OfflineSuiteTests(unittest.TestCase):
             db_on = db_data.get("on", db_data.get(True))
             self.assertIn("schedule", tc_on)
             self.assertIn("workflow_dispatch", tc_on)
-            self.assertEqual(tc_data["permissions"]["packages"], "write")
+            self.assertEqual(tc_data["permissions"], {"contents": "read"})
+            self.assertEqual(
+                tc_data["jobs"]["build-toolchain"]["permissions"],
+                {"contents": "write", "packages": "write"},
+            )
             self.assertIn("schedule", db_on)
             self.assertIn("workflow_dispatch", db_on)
-            self.assertEqual(db_data["permissions"]["contents"], "write")
+            self.assertEqual(db_data["permissions"], {"contents": "read"})
+            self.assertEqual(db_data["jobs"]["check-updates"]["permissions"], {"contents": "read", "packages": "read"})
+            self.assertEqual(db_data["jobs"]["build"]["permissions"], {"contents": "read", "packages": "read"})
+            self.assertEqual(db_data["jobs"]["verify-windows"]["permissions"], {"contents": "read"})
+            self.assertEqual(db_data["jobs"]["release"]["permissions"], {"contents": "write"})
             self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
         else:
             self.assertIn("workflow_dispatch:", toolchain_yml)
@@ -546,8 +554,8 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('--target "main"', toolchain_yml)
         self.assertNotIn('--target "${{ github.sha }}"', daily_yml)
         self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
-        self.assertIn("    permissions:\n      contents: write", daily_yml)
-        self.assertIn("    permissions:\n      contents: write\n      packages: write", toolchain_yml)
+        self.assertIn("    permissions:\n      contents: write\n", daily_yml)
+        self.assertIn("    permissions:\n      contents: write\n      packages: write\n", toolchain_yml)
         self.assertIn("gh release download -R", daily_yml)
         self.assertNotIn("gh release download latest", daily_yml)
         self.assertNotIn("gh release create latest", daily_yml)
