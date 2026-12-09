@@ -25,6 +25,18 @@ on:
           - x86-64-v3
           - x86-64
         default: "both"
+      full_lto_tier:
+        description: "Selective Full LTO tier (auto, off, 0, 1, 2, 3)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - off
+          - "0"
+          - "1"
+          - "2"
+          - "3"
 
 permissions:
   contents: read
@@ -320,7 +332,13 @@ jobs:
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
           GH_WORKSPACE: ${{ github.workspace }}
+          INPUT_FULL_LTO_TIER: ${{ inputs.full_lto_tier || 'auto' }}
         run: |
+          FULL_LTO_TIER="$INPUT_FULL_LTO_TIER"
+          if [[ ! "$FULL_LTO_TIER" =~ ^(auto|off|0|1|2|3)$ ]]; then
+            echo "ERROR: Invalid full_lto_tier input: $FULL_LTO_TIER" >&2
+            exit 2
+          fi
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
           docker pull "$IMAGE"
@@ -341,6 +359,7 @@ jobs:
               --recipe-commit "$RECIPE_COMMIT" \
               --toolchain-digest "$TOOLCHAIN_DIGEST" \
               --prebuilt-shaders-dir /prebuilt-shaders \
+              --full-lto-tier "$FULL_LTO_TIER" \
               --stamp "$BUILD_STAMP" \
               --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \
               --repo-sha "$GH_SHA"

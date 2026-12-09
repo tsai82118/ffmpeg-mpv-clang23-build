@@ -7,10 +7,12 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -35,6 +37,16 @@ SYSTEM_DLLS = {
     "wintrust", "winusb", "wlanapi", "wldap32", "ws2_32", "wsock32", "wtsapi32",
     "xaudio2_9", "xinput1_4", "xinput9_1_0",
 }
+GRAPHICS_LOADER_DLLS = {
+    "vulkan-1", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12",
+    "dxgi", "dxva2", "opengl32",
+}
+OPENCL_LOADER_DLLS = {"opencl"}
+OPTIONAL_DELAY_LOAD_DLLS = {"vapoursynth", "vsscript"}
+WINDOWS_INBOX_DLLS = SYSTEM_DLLS - GRAPHICS_LOADER_DLLS
+MAX_ZIP_FILES = 5000
+MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 SEC_FLAGS = [
     (0x0020, "HIGH_ENTROPY_VA"),
@@ -44,89 +56,140 @@ SEC_FLAGS = [
 ]
 
 
-def is_windows_system_dll(name: str, allow_opencl: bool = False) -> bool:
+def is_windows_system_dll(name: str, allow_opencl: bool = False, is_delay: bool = False) -> bool:
+    return classify_import(name, allow_opencl=allow_opencl, is_delay=is_delay) is not None
+
+
+def classify_import(name: str, allow_opencl: bool = False, is_delay: bool = False) -> str | None:
     lower = name.lower()
     if re.match(r"^(api|ext)-ms-win-[a-z0-9-]+\.dll$", lower):
-        return True
+        return "windows_inbox"
     if lower == "winspool.drv":
-        return True
-    if allow_opencl and lower == "opencl.dll":
-        return True
+        return "windows_inbox"
+    stem = Path(lower).stem
+    if lower.endswith(".dll") and stem in GRAPHICS_LOADER_DLLS:
+        return "graphics_loader"
+    if allow_opencl and stem in OPENCL_LOADER_DLLS:
+        return "opencl_loader"
     if not re.match(r"^[a-z0-9_.-]+\.dll$", lower):
-        return False
-    return Path(lower).stem in SYSTEM_DLLS
+        return None
+    if is_delay and stem in OPTIONAL_DELAY_LOAD_DLLS:
+        return "optional_delay_load"
+    return "windows_inbox" if stem in WINDOWS_INBOX_DLLS else None
 
 
 def parse_pe_info(file_path: Path) -> dict:
-    data = file_path.read_bytes()
-    if len(data) < 0x40 or data[:2] != b"MZ":
-        raise ValueError(f"Missing MZ signature: {file_path}")
-    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-    if pe_offset <= 0 or pe_offset + 24 >= len(data):
-        raise ValueError(f"Invalid PE header offset in {file_path}")
-    if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
-        raise ValueError(f"Invalid PE signature: {file_path}")
+    file_size = file_path.stat().st_size
+    if file_size <= 0:
+        raise ValueError(f"Empty PE file: {file_path}")
+    with file_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if file_size < 0x40 or data[:2] != b"MZ":
+            raise ValueError(f"Missing MZ signature: {file_path}")
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_offset <= 0 or pe_offset + 24 > file_size:
+            raise ValueError(f"Invalid PE header offset in {file_path}")
+        if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+            raise ValueError(f"Invalid PE signature: {file_path}")
 
-    machine, num_sections, _, _, _, optional_size, _ = struct.unpack_from("<HHIIIHH", data, pe_offset + 4)
-    optional_offset = pe_offset + 24
-    magic = struct.unpack_from("<H", data, optional_offset)[0]
-    if magic == 0x20B:  # PE32+
-        image_base = struct.unpack_from("<Q", data, optional_offset + 24)[0]
-        dir_offset = optional_offset + 112
-    elif magic == 0x10B:  # PE32
-        image_base = struct.unpack_from("<I", data, optional_offset + 28)[0]
-        dir_offset = optional_offset + 96
-    else:
-        raise ValueError(f"Unsupported PE header magic 0x{magic:x} in {file_path}")
+        machine, num_sections, _, _, _, optional_size, _ = struct.unpack_from("<HHIIIHH", data, pe_offset + 4)
+        optional_offset = pe_offset + 24
+        if optional_offset + optional_size > file_size or optional_size < 96:
+            raise ValueError(f"Invalid optional header bounds in {file_path}")
+        magic = struct.unpack_from("<H", data, optional_offset)[0]
+        if magic == 0x20B:  # PE32+
+            image_base = struct.unpack_from("<Q", data, optional_offset + 24)[0]
+            dir_offset = optional_offset + 112
+            count_offset = optional_offset + 108
+        elif magic == 0x10B:  # PE32
+            image_base = struct.unpack_from("<I", data, optional_offset + 28)[0]
+            dir_offset = optional_offset + 96
+            count_offset = optional_offset + 92
+        else:
+            raise ValueError(f"Unsupported PE header magic 0x{magic:x} in {file_path}")
+        if count_offset + 4 > optional_offset + optional_size:
+            raise ValueError(f"Optional header has no data-directory count in {file_path}")
 
-    dll_characteristics = struct.unpack_from("<H", data, optional_offset + 70)[0]
-    security_flags = [name for bit, name in SEC_FLAGS if dll_characteristics & bit]
+        dll_characteristics = struct.unpack_from("<H", data, optional_offset + 70)[0]
+        security_flags = [name for bit, name in SEC_FLAGS if dll_characteristics & bit]
+        rva_count = struct.unpack_from("<I", data, count_offset)[0]
+        sections_offset = optional_offset + optional_size
+        if sections_offset + num_sections * 40 > file_size:
+            raise ValueError(f"Invalid section table bounds in {file_path}")
+        sections = []
+        for i in range(num_sections):
+            sec_off = sections_offset + i * 40
+            _, vsize, va, raw_size, raw_ptr = struct.unpack_from("<8sIIII", data, sec_off)
+            if raw_ptr + raw_size > file_size:
+                raise ValueError(f"Section raw data exceeds file bounds in {file_path}")
+            sections.append((va, max(vsize, raw_size), raw_ptr, raw_size))
 
-    rva_count = struct.unpack_from("<I", data, dir_offset - 4)[0]
-    sections_offset = optional_offset + optional_size
-    sections = []
-    for i in range(num_sections):
-        sec_off = sections_offset + i * 40
-        _, vsize, va, raw_size, raw_ptr = struct.unpack_from("<8sIIII", data, sec_off)
-        sections.append((va, max(vsize, raw_size), raw_ptr))
+        def rva_to_offset(rva: int, length: int = 1) -> int:
+            for va, span, raw_ptr, raw_size in sections:
+                if va <= rva < va + span:
+                    offset = raw_ptr + (rva - va)
+                    if offset < raw_ptr or offset + length > raw_ptr + raw_size or offset + length > file_size:
+                        raise ValueError(f"RVA 0x{rva:x} exceeds section raw data in {file_path}")
+                    return offset
+            raise ValueError(f"Invalid RVA 0x{rva:x} in {file_path}")
 
-    def rva_to_offset(rva: int) -> int:
-        for va, span, raw_ptr in sections:
-            if va <= rva < va + span:
-                return raw_ptr + (rva - va)
-        raise ValueError(f"Invalid RVA 0x{rva:x} in {file_path}")
+        def read_cstr(offset: int) -> str:
+            if offset < 0 or offset >= file_size:
+                raise ValueError(f"Invalid import DLL name offset 0x{offset:x} in {file_path}")
+            end = data.find(b"\x00", offset, min(file_size, offset + 260))
+            if end == -1:
+                raise ValueError(f"Unterminated import DLL name at 0x{offset:x} in {file_path}")
+            return data[offset:end].decode("ascii", errors="replace")
 
-    def read_cstr(offset: int) -> str:
-        end = data.find(b"\x00", offset, min(len(data), offset + 260))
-        if end == -1:
-            raise ValueError(f"Unterminated import DLL name at 0x{offset:x} in {file_path}")
-        return data[offset:end].decode("ascii", errors="replace")
+        tables: dict[int, list[str]] = {1: [], 13: []}
+        for index in (1, 13):
+            if rva_count <= index or dir_offset + (index + 1) * 8 > optional_offset + optional_size:
+                continue
+            rva, size = struct.unpack_from("<II", data, dir_offset + 8 * index)
+            if rva == 0 or size == 0:
+                continue
+            stride = 20 if index == 1 else 32
+            table_off = rva_to_offset(rva, min(size, stride))
+            names: set[str] = set()
+            for pos in range(0, size - stride + 1, stride):
+                entry_off = table_off + pos
+                if entry_off + stride > file_size:
+                    raise ValueError(f"Import table exceeds file bounds in {file_path}")
+                if index == 1:
+                    ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, entry_off)
+                    if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+                        break
+                else:
+                    attrs, name_rva = struct.unpack_from("<II", data, entry_off)
+                    if name_rva == 0:
+                        break
+                    if not (attrs & 1):
+                        name_rva -= image_base
+                if name_rva:
+                    names.add(read_cstr(rva_to_offset(name_rva)))
+            tables[index] = sorted(names, key=str.lower)
 
-    tables: dict[int, list[str]] = {1: [], 13: []}
-    for index in (1, 13):
-        if rva_count <= index:
-            continue
-        rva, size = struct.unpack_from("<II", data, dir_offset + 8 * index)
-        if rva == 0 or size == 0:
-            continue
-        table_off = rva_to_offset(rva)
-        stride = 20 if index == 1 else 32
-        names: set[str] = set()
-        for pos in range(0, size - stride + 1, stride):
-            entry_off = table_off + pos
-            if index == 1:
-                ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, entry_off)
-                if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
-                    break
-            else:
-                attrs, name_rva = struct.unpack_from("<II", data, entry_off)
-                if name_rva == 0:
-                    break
-                if not (attrs & 1):
-                    name_rva -= image_base
-            if name_rva:
-                names.add(read_cstr(rva_to_offset(name_rva)))
-        tables[index] = sorted(names, key=str.lower)
+        cfg: dict[str, object] = {
+            "Present": False, "GuardFlags": "0x00000000", "Instrumented": False,
+            "FunctionTablePresent": False, "GuardCFFunctionTable": "0x0",
+            "GuardCFFunctionCount": 0, "GuardCFCheckFunctionPointer": "0x0",
+        }
+        if magic == 0x20B and rva_count > 10 and dir_offset + 11 * 8 <= optional_offset + optional_size:
+            lc_rva, lc_size = struct.unpack_from("<II", data, dir_offset + 10 * 8)
+            if lc_rva and lc_size:
+                lc_off = rva_to_offset(lc_rva, min(lc_size, 4))
+                if lc_off + 4 <= file_size:
+                    struct_size = struct.unpack_from("<I", data, lc_off)[0]
+                    if struct_size >= 0x94 and lc_off + 0x94 <= file_size:
+                        cf_check_ptr, _, cf_fn_tbl, cf_fn_cnt, guard_flags = struct.unpack_from("<QQQQI", data, lc_off + 0x70)
+                        cfg = {
+                            "Present": True,
+                            "GuardFlags": f"0x{guard_flags:08X}",
+                            "Instrumented": bool(guard_flags & 0x00000100),
+                            "FunctionTablePresent": bool(guard_flags & 0x00000400),
+                            "GuardCFFunctionTable": f"0x{cf_fn_tbl:X}",
+                            "GuardCFFunctionCount": int(cf_fn_cnt),
+                            "GuardCFCheckFunctionPointer": f"0x{cf_check_ptr:X}",
+                        }
 
     return {
         "Machine": machine,
@@ -135,6 +198,7 @@ def parse_pe_info(file_path: Path) -> dict:
         "SecurityFlags": security_flags,
         "Direct": tables[1],
         "Delay": tables[13],
+        "CfgMetadata": cfg,
     }
 
 
@@ -279,8 +343,30 @@ def resolve_stage_dir(
         tmp_path = Path(tmp.name)
         try:
             with zipfile.ZipFile(raw_target, "r") as zf:
-                for info in zf.infolist():
+                infos = zf.infolist()
+                if len(infos) > MAX_ZIP_FILES:
+                    raise ValueError(f"ZIP contains {len(infos)} members (limit {MAX_ZIP_FILES})")
+                total_size = 0
+                seen_files: set[str] = set()
+                for info in infos:
                     _validate_zip_member_path(info.filename)
+                    if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                        raise ValueError(f"ZIP member exceeds {MAX_ZIP_MEMBER_BYTES} bytes: {info.filename}")
+                    total_size += info.file_size
+                    if total_size > MAX_ZIP_TOTAL_BYTES:
+                        raise ValueError(f"ZIP uncompressed size exceeds {MAX_ZIP_TOTAL_BYTES} bytes")
+                    mode = (info.external_attr >> 16) & 0xFFFF
+                    if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+                        raise ValueError(f"ZIP contains a symlink or special-file entry: {info.filename}")
+                    normalized = PurePosixPath(info.filename.replace("\\", "/")).as_posix().rstrip("/")
+                    if not info.is_dir():
+                        normalized_key = normalized.casefold()
+                        if normalized_key in seen_files:
+                            raise ValueError(f"ZIP contains duplicate normalized member path: {info.filename}")
+                        seen_files.add(normalized_key)
+                bad_crc = zf.testzip()
+                if bad_crc is not None:
+                    raise ValueError(f"ZIP CRC validation failed for member: {bad_crc}")
                 zf.extractall(tmp_path)
         except Exception:
             tmp.cleanup()
@@ -556,7 +642,7 @@ def run_wine_smoke(stage_dir: Path, args: argparse.Namespace) -> dict:
                     ("wave3_drawvg",         ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:d=0.1", "-vf", "drawvg='moveto 10 10 lineto 100 100 stroke'", "-f", "null", "-"]),
                     ("wave3_qrencode_quirc", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "qrencodesrc=text=test", "-t", "0.1", "-vf", "quirc", "-f", "null", "-"]),
                     ("wave3_vidstab",        ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:d=0.2", "-vf", "vidstabdetect=result=vidstab.trf", "-f", "null", "-"]),
-                    ("wave3_chromaprint",    ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=1.0", "-f", "chromaprint", "-"]),
+                    ("wave3_chromaprint",    ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=3.0", "-f", "chromaprint", "-"]),
                 ])
             for test_name, test_args in matrix:
                 rt = run_exe("ffmpeg.exe", test_args, timeout=180)
@@ -609,7 +695,7 @@ def main() -> int:
     parser.add_argument("--package", choices=["combined", "ffmpeg", "mpv"], default="combined", help="Archive scope (default: combined)")
     parser.add_argument("--expect-curated-shaders", action="store_true", help="Verify 25 curated license-audited shaders, clean mpv.conf, and LICENSES/shaders/")
     parser.add_argument("--no-mpv", action="store_true", help="Do not require mpv.exe / mpv.com")
-    parser.add_argument("--allow-no-cfg", action="store_true", help="Do not require GUARD_CF (0x4000) in DllCharacteristics")
+    parser.add_argument("--allow-no-cfg", action="store_true", help="Do not require GUARD_CF and validated Load Config metadata")
     parser.add_argument("--allow-no-lto", action="store_true", help="Do not require ThinLTO flags")
     parser.add_argument("--allow-no-vmaf", action="store_true", help="Do not require libvmaf")
     parser.add_argument("--expect-wave3", action="store_true", help="Require Wave 3 BtbN+Gyan parity libraries")
@@ -626,6 +712,10 @@ def main() -> int:
     parser.add_argument("--ffmpeg-ref", default="master", help="FFmpeg git ref recorded in report")
     parser.add_argument("--recipe-commit", default="", help="mpv-winbuild-cmake git commit")
     parser.add_argument("--toolchain-digest", default="", help="Immutable toolchain container digest")
+    parser.add_argument("--full-lto-tier", default="off", choices=["off", "0", "1", "2", "3"])
+    parser.add_argument("--full-lto-c-pkgs", default="")
+    parser.add_argument("--full-lto-rust-pkgs", default="")
+    parser.add_argument("--opt-profile", default="")
     args = parser.parse_args()
 
     raw_target = args.target or args.stage_dir
@@ -649,6 +739,16 @@ def main() -> int:
         if not required_files:
             raise ValueError("No executables selected to verify (--package mpv with --no-mpv).")
 
+        required_set = set(required_files)
+        stray_pe = sorted(
+            str(path.relative_to(stage_dir)).replace("\\", "/")
+            for path in stage_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in {".exe", ".dll", ".drv", ".ocx", ".com"}
+            and str(path.relative_to(stage_dir)).replace("\\", "/") not in required_set
+        )
+        if stray_pe:
+            raise RuntimeError(f"Unexpected PE executable/library file(s) in stage: {', '.join(stray_pe)}")
+
         pe_report: dict[str, dict] = {}
         hashes: dict[str, str] = {}
         for name in required_files:
@@ -658,15 +758,36 @@ def main() -> int:
             pe = parse_pe_info(target)
             if pe["Machine"] != 0x8664 or pe["Magic"] != 0x20B:
                 raise RuntimeError(f"{name} is not Windows x64 PE32+ (machine=0x{pe['Machine']:x}, magic=0x{pe['Magic']:x})")
-            if not args.allow_no_cfg and "GUARD_CF" not in pe["SecurityFlags"]:
-                raise RuntimeError(f"{name} is missing GUARD_CF in DllCharacteristics ({pe['DllCharacteristics']}).")
-            bad = [dll for dll in pe["Direct"] if not is_windows_system_dll(dll, args.allow_opencl)]
-            if bad:
-                raise RuntimeError(f"{name} directly imports non-Windows DLL(s): {', '.join(bad)}")
+            always_required = {"HIGH_ENTROPY_VA", "DYNAMIC_BASE", "NX_COMPAT"}
+            missing_mitigations = sorted(always_required - set(pe["SecurityFlags"]))
+            if missing_mitigations:
+                raise RuntimeError(f"{name} is missing required PE mitigations: {', '.join(missing_mitigations)}")
+            if not args.allow_no_cfg:
+                if "GUARD_CF" not in pe["SecurityFlags"]:
+                    raise RuntimeError(f"{name} is missing GUARD_CF in DllCharacteristics ({pe['DllCharacteristics']}).")
+                cfg = pe["CfgMetadata"]
+                if not (
+                    cfg["Present"] and cfg["Instrumented"] and cfg["FunctionTablePresent"]
+                    and int(cfg["GuardCFFunctionCount"]) > 0
+                ):
+                    raise RuntimeError(f"{name} has GUARD_CF set but no valid instrumented CFG function table: {cfg}")
+            import_categories: dict[str, dict[str, list[str]]] = {"Direct": {}, "Delay": {}}
+            for table, is_delay in (("Direct", False), ("Delay", True)):
+                bad: list[str] = []
+                for dll in pe[table]:
+                    category = classify_import(dll, allow_opencl=args.allow_opencl, is_delay=is_delay)
+                    if category is None:
+                        bad.append(dll)
+                    else:
+                        import_categories[table].setdefault(category, []).append(dll)
+                if bad:
+                    kind = "delay-load" if is_delay else "direct"
+                    raise RuntimeError(f"{name} {kind} imports non-allowed DLL(s): {', '.join(bad)}")
+            pe["ImportCategories"] = import_categories
             digest = sha256_file(target)
             hashes[name] = digest
             pe_report[name] = pe
-            print(f"  [PE OK]   {name:11s} Flags=[{', '.join(pe['SecurityFlags'])}] Imports={len(pe['Direct']):2d} SHA256={digest[:12]}")
+            print(f"  [PE OK]   {name:11s} Flags=[{', '.join(pe['SecurityFlags'])}] Imports={len(pe['Direct']) + len(pe['Delay']):2d} SHA256={digest[:12]}")
 
         sums_path = stage_dir / "SHA256SUMS.txt"
         if (args.verify_existing_sums or source_type == "zip") and sums_path.is_file():
@@ -811,6 +932,10 @@ def main() -> int:
                 "FFmpegRef": args.ffmpeg_ref,
                 "RecipeCommit": args.recipe_commit,
                 "ToolchainDigest": args.toolchain_digest,
+                "FullLtoTier": args.full_lto_tier,
+                "FullLtoCPackages": [item for item in args.full_lto_c_pkgs.split(",") if item],
+                "FullLtoRustPackages": [item for item in args.full_lto_rust_pkgs.split(",") if item],
+                "OptimizationProfile": args.opt_profile,
                 "HasLibvmaf": (not args.allow_no_vmaf) if args.package in ("combined", "ffmpeg") else None,
                 "HasWave3Parity": bool(args.expect_wave3) if args.package in ("combined", "ffmpeg") else None,
                 "X264BitDepthMultilib": x264_multilib_ok,

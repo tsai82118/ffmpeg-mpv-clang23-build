@@ -20,7 +20,16 @@ WORK_DIR="${WORK_DIR:-/work}"
 CCACHE_DIR="${CCACHE_DIR:-/ccache}"
 OUT_DIR="${OUT_DIR:-/out}"
 STAMP="${STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
+USER_JOBS_OVERRIDE="${JOBS:-}"
 JOBS="${JOBS:-$(nproc)}"
+USER_CARGO_JOBS_ENV="${CARGO_BUILD_JOBS:-}"
+USER_TOP_JOBS_OVERRIDE=""
+USER_LTO_JOBS_OVERRIDE=""
+USER_CARGO_JOBS_OVERRIDE=""
+USER_FULL_LTO_TIER="${FULL_LTO_TIER:-auto}"
+ENABLE_FAST_OPT=1
+AUTO_FETCH_TOOLCHAIN=0
+TOOLCHAIN_SUMS_SHA256="${TOOLCHAIN_SUMS_SHA256:-}"
 REPO_URL="${REPO_URL:-https://github.com/tsai82118/ffmpeg-mpv-clang23-build}"
 REPO_SHA="${REPO_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 PINNED_RECIPE_COMMIT="${PINNED_RECIPE_COMMIT:-}"
@@ -57,6 +66,13 @@ Options:
   --out-dir <dir>             Output artifact directory             [/out]
   --stamp <UTCSTAMP>          Release timestamp tag                 [YYYYMMDD-HHMMSS]
   --jobs <N>                  Parallel ninja/make jobs              [nproc]
+  --top-jobs <N>              Parallel top-level Ninja jobs          [auto]
+  --lto-jobs <N>              ThinLTO backend jobs                   [auto]
+  --cargo-jobs <N>             Cargo build jobs                      [auto]
+  --full-lto-tier <auto|off|0|1|2|3>  Selective Full LTO tier          [auto]
+  --no-fast-opt                Disable extra section/LLD/Rust optimizations
+  --auto-fetch-toolchain       Fetch toolchain when the configured directory is incomplete
+  --toolchain-sums-sha256 <64-hex>  Pin the fetched SHA256SUMS manifest
   --repo-url <url>            Corresponding-source repository URL
   --repo-sha <sha>            Repository commit SHA
   --recipe-commit <sha40>     Pin shinchiro/mpv-winbuild-cmake commit [HEAD]
@@ -101,7 +117,14 @@ parse_args() {
             --ccache-dir) CCACHE_DIR="$2"; shift 2 ;;
             --out-dir) OUT_DIR="$2"; shift 2 ;;
             --stamp) STAMP="$2"; shift 2 ;;
-            --jobs) JOBS="$2"; shift 2 ;;
+            --jobs) JOBS="$2"; USER_JOBS_OVERRIDE="$2"; shift 2 ;;
+            --top-jobs) USER_TOP_JOBS_OVERRIDE="$2"; shift 2 ;;
+            --lto-jobs) USER_LTO_JOBS_OVERRIDE="$2"; shift 2 ;;
+            --cargo-jobs) USER_CARGO_JOBS_OVERRIDE="$2"; shift 2 ;;
+            --full-lto-tier) USER_FULL_LTO_TIER="$2"; shift 2 ;;
+            --no-fast-opt) ENABLE_FAST_OPT=0; shift ;;
+            --auto-fetch-toolchain) AUTO_FETCH_TOOLCHAIN=1; shift ;;
+            --toolchain-sums-sha256) TOOLCHAIN_SUMS_SHA256="$2"; shift 2 ;;
             --repo-url) REPO_URL="$2"; shift 2 ;;
             --repo-sha) REPO_SHA="$2"; shift 2 ;;
             --recipe-commit) PINNED_RECIPE_COMMIT="$2"; shift 2 ;;
@@ -125,6 +148,21 @@ parse_args() {
 
     validate_ffmpeg_ref "$FFMPEG_REF"
 
+    for jobs_value in "$JOBS" "$USER_TOP_JOBS_OVERRIDE" "$USER_LTO_JOBS_OVERRIDE" "$USER_CARGO_JOBS_OVERRIDE" "$USER_CARGO_JOBS_ENV"; do
+        if [[ -n "$jobs_value" && ! "$jobs_value" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: Job counts must be positive decimal integers (got '$jobs_value')." >&2
+            return 2
+        fi
+    done
+    case "$USER_FULL_LTO_TIER" in
+        auto|off|0|1|2|3) ;;
+        *) echo "ERROR: Invalid --full-lto-tier '$USER_FULL_LTO_TIER'" >&2; return 2 ;;
+    esac
+    if [[ -n "$TOOLCHAIN_SUMS_SHA256" && ! "$TOOLCHAIN_SUMS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "ERROR: --toolchain-sums-sha256 must be 64 hexadecimal characters." >&2
+        return 2
+    fi
+
     if [[ -n "$PINNED_RECIPE_COMMIT" ]] && [[ ! "$PINNED_RECIPE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
         echo "ERROR: Invalid --recipe-commit '${PINNED_RECIPE_COMMIT}' (expected 40 lowercase hex chars)" >&2
         return 2
@@ -145,6 +183,7 @@ fi
 
 on_exit() {
     stop_ci_heartbeat
+    restore_full_lto_clang_wrappers
     chmod -R a+rwX "$OUT_DIR" "$CCACHE_DIR" 2>/dev/null || true
 }
 
@@ -481,6 +520,108 @@ copy_exe() {
     return 0
 }
 
+FULL_LTO_WRAPPED_TOOLS=(
+    x86_64-w64-mingw32-clang
+    x86_64-w64-mingw32-clang++
+    x86_64-w64-mingw32-gcc
+    x86_64-w64-mingw32-g++
+    x86_64-w64-mingw32-c++
+)
+FULL_LTO_WRAPPERS_ACTIVE=0
+
+restore_full_lto_clang_wrappers() {
+    local tool orig wrapper
+    [[ -n "${CLANG_ROOT:-}" ]] || return 0
+    for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
+        orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
+        wrapper="$CLANG_ROOT/bin/$tool"
+        if [[ -e "$orig" || -L "$orig" ]]; then
+            rm -f "$wrapper"
+            mv -f "$orig" "$wrapper"
+        fi
+    done
+    FULL_LTO_WRAPPERS_ACTIVE=0
+}
+
+install_full_lto_clang_wrappers() {
+    local tool path orig
+    [[ -w "$CLANG_ROOT/bin" ]] || return 1
+    restore_full_lto_clang_wrappers
+    for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
+        path="$CLANG_ROOT/bin/$tool"
+        orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
+        if [[ ! -e "$path" && ! -L "$path" ]]; then
+            echo "ERROR: Cannot install Full LTO wrapper; original compiler is missing: $path" >&2
+            restore_full_lto_clang_wrappers
+            return 1
+        fi
+        if ! mv -f "$path" "$orig"; then
+            restore_full_lto_clang_wrappers
+            return 1
+        fi
+        cat > "$path" <<WRAPPER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+tool_dir="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+orig="\$tool_dir/.ci-orig-${tool}"
+args=("\$@")
+promote=1
+if [[ "\${FULL_LTO_PROMOTE:-0}" != "1" || "\${LTO:-1}" == "0" || "\${CONF:-0}" == "1" ]]; then promote=0; fi
+for arg in "\${args[@]}"; do
+    case "\$arg" in
+        -fno-lto|-E|-M|-MM|-S|--version|-version|*.s|*.S|*.asm) promote=0 ;;
+    esac
+done
+if [[ "\$promote" -eq 1 ]]; then
+    for i in "\${!args[@]}"; do
+        [[ "\${args[i]}" == "-flto=thin" ]] && args[i]="-flto=full"
+    done
+    exec "\$orig" "\${args[@]}"
+fi
+exec "\$orig" "\$@"
+WRAPPER_EOF
+        chmod +x "$path"
+    done
+    FULL_LTO_WRAPPERS_ACTIVE=1
+}
+
+preflight_hybrid_full_lto() {
+    local test_dir="$BUILD_DIR/.full-lto-preflight"
+    mkdir -p "$test_dir"
+    cat > "$test_dir/a1.c" <<'FULL_LTO_A1'
+#include <stdio.h>
+int (*volatile full_lto_vsprintf_ref)(char *, const char *, ...) = vsprintf;
+int full_lto_a1(char *out) { return full_lto_vsprintf_ref(out, "%s", "full"); }
+FULL_LTO_A1
+    cat > "$test_dir/a2.c" <<'FULL_LTO_A2'
+#include <stdio.h>
+int full_lto_a2(char *out) { return vsnprintf(out, 8, "%s", "lto"); }
+FULL_LTO_A2
+    cat > "$test_dir/b.c" <<'FULL_LTO_B'
+extern int full_lto_a1(char *);
+extern int full_lto_a2(char *);
+int main(void) { char out[16] = {0}; return full_lto_a1(out) < 0 || full_lto_a2(out) < 0; }
+FULL_LTO_B
+    if ! "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a1.c" -o "$test_dir/a1.o" \
+        || ! "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a2.c" -o "$test_dir/a2.o" \
+        || ! "$CROSS_CLANG" -O3 -mguard=cf -flto=thin -ffunction-sections -fdata-sections -c "$test_dir/b.c" -o "$test_dir/b.o"; then
+        return 1
+    fi
+    "$CROSS_CLANG" -O3 -mguard=cf -flto=full \
+        -Wl,--guard-cf -Wl,--gc-sections -Wl,--icf=safe \
+        -Wl,-Xlink=-opt:lldlto=3 -Wl,-Xlink=-opt:lldltocgo=3 \
+        "$test_dir/a1.o" "$test_dir/a2.o" "$test_dir/b.o" -o "$test_dir/full-lto-preflight.exe"
+}
+
+full_lto_wrappers_installed() {
+    local tool path
+    for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
+        path="$CLANG_ROOT/bin/$tool"
+        [[ -x "$path" ]] && grep -q 'FULL_LTO_PROMOTE' "$path" || return 1
+    done
+    return 0
+}
+
 main() {
 set -euo pipefail
 parse_args "$@"
@@ -495,6 +636,55 @@ RUSTUP_DIR="$WORK_DIR/rustup"
 mkdir -p "$WORK_DIR" "$SRC_DIR" "$BUILD_DIR" "$MINGW_PREFIX" "$CCACHE_DIR" "$OUT_DIR"
 
 ensure_host_deps
+
+if [[ "$AUTO_FETCH_TOOLCHAIN" -eq 1 ]] && {
+    [[ ! -f "$TOOLCHAIN_DIR/clang-version.txt" ]] || ! compgen -G "$TOOLCHAIN_DIR/clang_root_*" >/dev/null;
+}; then
+    log "Configured toolchain is incomplete; auto-fetching prebuilt toolchain into $TOOLCHAIN_DIR"
+    FETCH_ARGS=(--arch "$GCC_ARCH" --out-dir "$TOOLCHAIN_DIR")
+    if [[ -n "$TOOLCHAIN_SUMS_SHA256" ]]; then
+        FETCH_ARGS+=(--expected-sums-sha256 "$TOOLCHAIN_SUMS_SHA256")
+    fi
+    bash "$SCRIPT_DIR/fetch-toolchain.sh" "${FETCH_ARGS[@]}"
+fi
+
+PROFILE_ARGS=(
+    --work-dir "$WORK_DIR"
+    --license "$LICENSE"
+    --full-lto-tier "$USER_FULL_LTO_TIER"
+    --report "$WORK_DIR/vm-resource-report.json"
+)
+PROFILE_SHELL="$(python3 "$REPO_ROOT/scripts/detect_vm_resources.py" "${PROFILE_ARGS[@]}" --shell)" || {
+    echo "ERROR: VM resource profile detection failed." >&2
+    exit 1
+}
+eval "$PROFILE_SHELL"
+TOP_NINJA_JOBS="${USER_TOP_JOBS_OVERRIDE:-$AUTO_TOP_NINJA_JOBS}"
+SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-$AUTO_SUB_MAKEJOBS}"
+THINLTO_JOBS="${USER_LTO_JOBS_OVERRIDE:-$AUTO_THINLTO_JOBS}"
+CARGO_BUILD_JOBS="${USER_CARGO_JOBS_OVERRIDE:-${USER_CARGO_JOBS_ENV:-$AUTO_CARGO_BUILD_JOBS}}"
+FULL_LTO_TIER="$AUTO_FULL_LTO_TIER"
+FULL_LTO_PARTITIONS="$AUTO_FULL_LTO_PARTITIONS"
+ACTIVE_FULL_LTO_C_PKGS="$AUTO_FULL_LTO_C_PKGS"
+ACTIVE_FULL_LTO_RUST_PKGS="$AUTO_FULL_LTO_RUST_PKGS"
+OPT_PROFILE_DESC="${AUTO_VM_TIER}; ram=${AUTO_EFF_RAM_GB}GiB; cpus=${AUTO_EFF_CPUS}; fast_opt=${ENABLE_FAST_OPT}"
+RUST_TARGET_CPU="x86-64"
+[[ "$GCC_ARCH" == "x86-64-v3" ]] && RUST_TARGET_CPU="x86-64-v3"
+
+export CARGO_BUILD_JOBS
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+export CARGO_PROFILE_RELEASE_LTO="${AUTO_RUST_LTO:-thin}"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${USER_CARGO_CODEGEN_UNITS:-$AUTO_CARGO_CODEGEN_UNITS}"
+export MIMALLOC_PURGE_DELAY="$AUTO_MIMALLOC_PURGE_DELAY"
+export CCACHE_MAXSIZE="$AUTO_CCACHE_MAXSIZE"
+if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
+    if [[ -n "${RUSTFLAGS:-}" ]]; then
+        export RUSTFLAGS="$RUSTFLAGS -C target-cpu=$RUST_TARGET_CPU -C opt-level=3"
+    else
+        export RUSTFLAGS="-C target-cpu=$RUST_TARGET_CPU -C opt-level=3"
+    fi
+fi
+log "VM profile=$AUTO_VM_TIER cpus=$AUTO_EFF_CPUS ram=${AUTO_EFF_RAM_GB}GiB jobs(top/sub/lto/cargo)=$TOP_NINJA_JOBS/$SUB_MAKEJOBS/$THINLTO_JOBS/$CARGO_BUILD_JOBS FullLTO=$FULL_LTO_TIER"
 
 if [[ "$ENABLE_VMAF" -eq 1 ]] && ! command -v xxd >/dev/null 2>&1; then
     echo "ERROR: Missing 'xxd' (required by libvmaf -Dbuilt_in_models=true)." >&2
@@ -636,6 +826,22 @@ if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" || ! -x "$RUSTUP_DIR/.cargo/bin/rustc"
     exit 1
 fi
 
+if [[ "$FULL_LTO_TIER" != "off" ]]; then
+    if [[ -w "$CLANG_ROOT/bin" ]]; then
+        log "Running hybrid Full LTO preflight (tier=$FULL_LTO_TIER, partitions=$FULL_LTO_PARTITIONS)"
+        if preflight_hybrid_full_lto && install_full_lto_clang_wrappers; then
+            log "Hybrid Full LTO preflight passed; compiler wrappers are active"
+        else
+            echo "WARNING: Hybrid Full LTO preflight or wrapper installation failed; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
+            restore_full_lto_clang_wrappers
+            ACTIVE_FULL_LTO_C_PKGS=""
+        fi
+    else
+        echo "WARNING: CLANG_ROOT/bin is read-only; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
+        ACTIVE_FULL_LTO_C_PKGS=""
+    fi
+fi
+
 if [[ -f "$REPO_DIR/toolchain/rustup.cmake" ]]; then
     cat > "$REPO_DIR/toolchain/rustup.cmake" <<'RUSTUP_NOOP_EOF'
 ExternalProject_Add(rustup
@@ -688,33 +894,67 @@ if [[ "$WHISPER_CPU_ONLY" -eq 1 ]]; then
 fi
 python3 "$REPO_ROOT/overlays/apply_wave3_parity.py" "${WAVE3_ARGS[@]}"
 
-# Configure CMake
-CMAKE_EXTRA=(-DCLANG_PACKAGES_LTO=ON)
-if [[ -f "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2" ]]; then
-    CMAKE_EXTRA+=(-DMALLOC=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 -DLLD_LTO_ALL_THREADS=ON)
-elif [[ -f "/usr/lib/libmimalloc.so" ]]; then
-    CMAKE_EXTRA+=(-DMALLOC=/usr/lib/libmimalloc.so -DLLD_LTO_ALL_THREADS=ON)
-fi
-if ! grep -rnq 'mguard=cf' "$REPO_DIR/CMakeLists.txt" "$REPO_DIR/toolchain"; then
-    CMAKE_EXTRA+=(-DCLANG_FLAGS=-mguard=cf -DLLD_FLAGS=--guard-cf)
-fi
+log "Applying selective Full LTO recipe tiers (tier=$FULL_LTO_TIER, C='$ACTIVE_FULL_LTO_C_PKGS', Rust='$ACTIVE_FULL_LTO_RUST_PKGS')"
+python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" \
+    --repo "$REPO_DIR" \
+    --license "$LICENSE" \
+    --c-pkgs "$ACTIVE_FULL_LTO_C_PKGS" \
+    --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
 
-log "Configuring CMake (arch=$GCC_ARCH, ccache=$CCACHE_DIR, jobs=$JOBS)"
+# Configure CMake
+CMAKE_EXTRA=(-DCLANG_PACKAGES_LTO=ON "-DLLD_LTO_ALL_THREADS=$AUTO_LLD_LTO_ALL_THREADS")
+CLANG_FLAGS="-mguard=cf"
+LLD_FLAGS="--guard-cf"
+THINLTO_CACHE_DIR="$BUILD_DIR/thinlto-cache"
+mkdir -p "$THINLTO_CACHE_DIR"
+if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
+    CLANG_FLAGS="-mguard=cf -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math -ffp-contract=on -Wno-unused-command-line-argument"
+    LLD_FLAGS="--guard-cf --gc-sections --icf=safe -Xlink=-opt:lldlto=3 -Xlink=-opt:lldltocgo=3"
+    if ! grep -rnq 'thinlto-jobs' "$REPO_DIR/CMakeLists.txt" "$REPO_DIR/toolchain"; then
+        LLD_FLAGS+=" --thinlto-jobs=$THINLTO_JOBS --thinlto-cache-dir=$THINLTO_CACHE_DIR"
+    fi
+fi
+if [[ "$AUTO_USE_MIMALLOC" -eq 1 ]]; then
+    if [[ -f "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2" ]]; then
+        CMAKE_EXTRA+=("-DMALLOC=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2")
+    elif [[ -f "/usr/lib/libmimalloc.so" ]]; then
+        CMAKE_EXTRA+=("-DMALLOC=/usr/lib/libmimalloc.so")
+    else
+        log "VM profile requested mimalloc, but its shared library is absent; using the default allocator"
+    fi
+fi
+CMAKE_EXTRA+=("-DCLANG_FLAGS=$CLANG_FLAGS" "-DLLD_FLAGS=$LLD_FLAGS")
+
+log "Configuring CMake (arch=$GCC_ARCH, ccache=$CCACHE_DIR, jobs=$SUB_MAKEJOBS, top_jobs=$TOP_NINJA_JOBS)"
 cmake -G Ninja \
     -B "$BUILD_DIR" \
     -S "$REPO_DIR" \
     -DTARGET_ARCH=x86_64-w64-mingw32 \
     -DCOMPILER_TOOLCHAIN=clang \
     -DGCC_ARCH="$GCC_ARCH" \
-    -DMAKEJOBS="$JOBS" \
+    -DMAKEJOBS="$SUB_MAKEJOBS" \
     -DCMAKE_INSTALL_PREFIX="$CLANG_ROOT" \
     -DMINGW_INSTALL_PREFIX="$MINGW_PREFIX" \
     -DSINGLE_SOURCE_LOCATION="$SRC_DIR" \
     -DRUSTUP_LOCATION="$RUSTUP_DIR" \
     -DENABLE_CCACHE=ON \
-    -DCCACHE_MAXSIZE=2.5G \
+    -DCCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
     -DCCACHE_DIR="$CCACHE_DIR" \
     "${CMAKE_EXTRA[@]}"
+
+if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]] && ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | grep -Eq '^llvm-wrapper(:|[[:space:]])'; then
+    log "Building llvm-wrapper target before package builds"
+    ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
+    if ! full_lto_wrappers_installed; then
+        log "llvm-wrapper replaced compiler wrappers; reinstalling Full LTO promotion wrappers"
+        if ! install_full_lto_clang_wrappers; then
+            echo "WARNING: Could not restore Full LTO wrappers after llvm-wrapper; disabling C Full LTO." >&2
+            ACTIVE_FULL_LTO_C_PKGS=""
+            python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
+                --c-pkgs "" --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
+        fi
+    fi
+fi
 
 NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"
 rm -f "$NINJA_LOG"
@@ -722,7 +962,7 @@ log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
-if ! ninja -C "$BUILD_DIR" -j "$JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
+if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
     CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
     dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
@@ -892,6 +1132,10 @@ VERIFY_COMMON_FFMPEG=(
     --ffmpeg-ref "$FFMPEG_REF"
     --toolchain-digest "$TOOLCHAIN_DIGEST"
     --recipe-commit "$RECIPE_COMMIT"
+    --full-lto-tier "$FULL_LTO_TIER"
+    --full-lto-c-pkgs "$ACTIVE_FULL_LTO_C_PKGS"
+    --full-lto-rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
+    --opt-profile "$OPT_PROFILE_DESC"
     --allow-opencl
 )
 if [[ -f "$FFMPEG_CONFIG_MAK" ]]; then
@@ -928,6 +1172,10 @@ VERIFY_COMMON_MPV=(
     --ffmpeg-ref "$FFMPEG_REF"
     --toolchain-digest "$TOOLCHAIN_DIGEST"
     --recipe-commit "$RECIPE_COMMIT"
+    --full-lto-tier "$FULL_LTO_TIER"
+    --full-lto-c-pkgs "$ACTIVE_FULL_LTO_C_PKGS"
+    --full-lto-rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
+    --opt-profile "$OPT_PROFILE_DESC"
 )
 if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     VERIFY_COMMON_MPV+=(--smoke)
