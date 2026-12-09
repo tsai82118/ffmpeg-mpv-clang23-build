@@ -13,6 +13,10 @@ on:
         description: "FFmpeg git branch, tag, or commit"
         type: string
         default: "master"
+      toolchain_ref:
+        description: "Empty uses toolchain.lock.json; latest resolves once; or provide sha256:<64 hex>"
+        type: string
+        default: ""
       archs:
         description: "Target Windows x64 architectures to build"
         type: choice
@@ -43,12 +47,15 @@ jobs:
       matrix: ${{ steps.eval.outputs.matrix }}
       summary: ${{ steps.eval.outputs.summary }}
       ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
+      recipe_commit: ${{ steps.eval.outputs.recipe_commit }}
+      toolchain_digest: ${{ steps.eval.outputs.toolchain_digest }}
     steps:
       - name: Validate workflow inputs
         env:
           INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
           INPUT_ARCHS: ${{ inputs.archs }}
           INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          INPUT_TOOLCHAIN_REF: ${{ inputs.toolchain_ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 - <<'PY_VAL'
@@ -75,11 +82,60 @@ jobs:
               print(f"ERROR: Invalid archs input: {archs!r}", file=sys.stderr)
               sys.exit(2)
 
+          toolchain_ref = os.environ.get("INPUT_TOOLCHAIN_REF", "")
+          if toolchain_ref not in ("", "latest") and not re.fullmatch(r"sha256:[0-9a-f]{64}", toolchain_ref):
+              print("ERROR: toolchain_ref must be empty, 'latest', or sha256:<64 lowercase hex>", file=sys.stderr)
+              sys.exit(2)
+
           print(f"Validated inputs: ffmpeg_ref={ref}, archs={archs or 'both'}, event={os.environ.get('EVENT_NAME', '')}")
           PY_VAL
 
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Log in to GitHub Container Registry to resolve pinned digest
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve immutable toolchain image digest
+        id: toolchain
+        env:
+          INPUT_TOOLCHAIN_REF: ${{ inputs.toolchain_ref }}
+        run: |
+          mapfile -t LOCK_FIELDS < <(python3 - <<'PY_LOCK'
+          import json, re, sys
+          with open("toolchain.lock.json", encoding="utf-8") as fh:
+              lock = json.load(fh)
+          image_repo = lock.get("image_repo", "")
+          digest = lock.get("image_digest", "")
+          if image_repo != "ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain":
+              print("ERROR: Unexpected image_repo in toolchain.lock.json", file=sys.stderr)
+              raise SystemExit(2)
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              print("ERROR: Invalid image_digest in toolchain.lock.json", file=sys.stderr)
+              raise SystemExit(2)
+          print(image_repo)
+          print(digest)
+          PY_LOCK
+          )
+          IMAGE_REPO="${LOCK_FIELDS[0]}"
+          LOCK_DIGEST="${LOCK_FIELDS[1]}"
+          case "$INPUT_TOOLCHAIN_REF" in
+            "") TOOLCHAIN_DIGEST="$LOCK_DIGEST" ;;
+            latest)
+              TOOLCHAIN_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REPO}:latest" | awk '$1 == "Digest:" { print $2; exit }')"
+              ;;
+            sha256:*) TOOLCHAIN_DIGEST="$INPUT_TOOLCHAIN_REF" ;;
+            *) echo "ERROR: Invalid toolchain_ref" >&2; exit 2 ;;
+          esac
+          if [[ ! "$TOOLCHAIN_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Could not resolve an immutable toolchain digest: $TOOLCHAIN_DIGEST" >&2
+            exit 1
+          fi
+          printf 'toolchain_digest=%s\n' "$TOOLCHAIN_DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Clone shinchiro/mpv-winbuild-cmake (shallow)
         run: |
@@ -101,6 +157,7 @@ jobs:
           INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
           INPUT_ARCHS: ${{ inputs.archs }}
           GH_SHA: ${{ github.sha }}
+          TOOLCHAIN_DIGEST: ${{ steps.toolchain.outputs.toolchain_digest }}
         run: |
           FORCE="false"
           if [[ "$INPUT_FORCE_BUILD" == "true" ]] || { [[ "$EVENT_NAME" == "workflow_dispatch" ]] && [[ "$INPUT_FORCE_BUILD" != "false" ]]; }; then
@@ -114,29 +171,47 @@ jobs:
             MATRIX_JSON="[\"${INPUT_ARCHS}\"]"
           fi
 
-          STAMP="$(date -u +%Y%m%d-%H%M)"
-          SHOULD_BUILD="true"
-          SUMMARY="Initial build (no previous revisions.json found in latest release)"
+          RECIPE_COMMIT="$(git -C /tmp/recipe rev-parse HEAD)"
+          if [[ ! "$RECIPE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid upstream recipe commit SHA: $RECIPE_COMMIT" >&2
+            exit 1
+          fi
 
-          if [[ -f /tmp/prev/revisions.json ]]; then
-            python3 scripts/check_updates.py \
-              --ci-check /tmp/recipe /tmp/prev/revisions.json \
-              --repo-sha "$GH_SHA" \
-              --json-out /tmp/check.json
-            DELTA_BUILD="$(python3 -c 'import json; print("true" if json.load(open("/tmp/check.json"))["should_build"] else "false")')"
-            SUMMARY="$(python3 -c 'import json; print(json.load(open("/tmp/check.json")).get("reason", "unknown").replace("\n", "; "))')"
-            if [[ "$FORCE" == "true" ]]; then
-              SHOULD_BUILD="true"
-              SUMMARY="Forced build (${SUMMARY})"
-            else
-              SHOULD_BUILD="$DELTA_BUILD"
-            fi
+          python3 overlays/apply_overlay.py --repo /tmp/recipe --license gpl --ffmpeg-ref "$FFMPEG_REF" --x265-12bit
+          python3 overlays/apply_wave2_codecs.py /tmp/recipe/packages
+          python3 overlays/apply_compat_fixes.py /tmp/recipe/packages --license gpl
+          python3 overlays/apply_vmaf_overlay.py --repo /tmp/recipe
+          python3 overlays/apply_wave3_parity.py --repo /tmp/recipe --helper-path overlays/wave3_helper.py
+
+          PREV_ARG="/tmp/prev/revisions.json"
+          if [[ ! -f "$PREV_ARG" ]]; then
+            printf '{}\n' > /tmp/prev/empty-revisions.json
+            PREV_ARG="/tmp/prev/empty-revisions.json"
+          fi
+
+          python3 scripts/check_updates.py \
+            --ci-check /tmp/recipe "$PREV_ARG" \
+            --repo-sha "$GH_SHA" \
+            --ffmpeg-ref "$FFMPEG_REF" \
+            --toolchain-digest "$TOOLCHAIN_DIGEST" \
+            --json-out /tmp/check.json
+
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          DELTA_BUILD="$(python3 -c 'import json; print("true" if json.load(open("/tmp/check.json"))["should_build"] else "false")')"
+          SUMMARY="$(python3 -c 'import json; print(json.load(open("/tmp/check.json")).get("reason", "unknown").replace("\n", "; "))')"
+          if [[ "$FORCE" == "true" ]]; then
+            SHOULD_BUILD="true"
+            SUMMARY="Forced build (${SUMMARY})"
+          else
+            SHOULD_BUILD="$DELTA_BUILD"
           fi
 
           EXPORT_SHOULD_BUILD="$SHOULD_BUILD" \
           EXPORT_STAMP="$STAMP" \
           EXPORT_MATRIX="$MATRIX_JSON" \
           EXPORT_FFMPEG_REF="$FFMPEG_REF" \
+          EXPORT_RECIPE_COMMIT="$RECIPE_COMMIT" \
+          EXPORT_TOOLCHAIN_DIGEST="$TOOLCHAIN_DIGEST" \
           EXPORT_SUMMARY="$SUMMARY" \
           python3 - <<'PY_OUT'
           import os, secrets, sys
@@ -147,6 +222,8 @@ jobs:
               "stamp": os.environ["EXPORT_STAMP"],
               "matrix": os.environ["EXPORT_MATRIX"],
               "ffmpeg_ref": os.environ["EXPORT_FFMPEG_REF"],
+              "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
+              "toolchain_digest": os.environ["EXPORT_TOOLCHAIN_DIGEST"],
           }
           for k, v in single_fields.items():
               if "\n" in v or "\r" in v:
@@ -163,7 +240,7 @@ jobs:
                   fh.write(f"{k}={v}\n")
               fh.write(f"summary<<{delim}\n{summary}\n{delim}\n")
           PY_OUT
-          echo "Evaluation: should_build=${SHOULD_BUILD}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
+          echo "Evaluation: should_build=${SHOULD_BUILD}, recipe=${RECIPE_COMMIT}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
 
   build:
     name: Build (${{ matrix.arch }})
@@ -239,11 +316,13 @@ jobs:
           GH_SHA: ${{ github.sha }}
           MATRIX_ARCH: ${{ matrix.arch }}
           FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
+          RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
+          TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
           GH_WORKSPACE: ${{ github.workspace }}
         run: |
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
+          IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
           docker pull "$IMAGE"
           mkdir -p /tmp/work /tmp/ccache /tmp/out
           chmod 777 /tmp/work /tmp/ccache /tmp/out
@@ -259,6 +338,8 @@ jobs:
               --arch "$MATRIX_ARCH" \
               --license gpl \
               --ffmpeg-ref "$FFMPEG_REF" \
+              --recipe-commit "$RECIPE_COMMIT" \
+              --toolchain-digest "$TOOLCHAIN_DIGEST" \
               --prebuilt-shaders-dir /prebuilt-shaders \
               --stamp "$BUILD_STAMP" \
               --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \
@@ -353,7 +434,9 @@ jobs:
         env:
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
           FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
+          TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_SUMMARY: ${{ needs.check-updates.outputs.summary }}
+          MATRIX_JSON: ${{ needs.check-updates.outputs.matrix }}
           GH_SERVER_URL: ${{ github.server_url }}
           GH_REPOSITORY: ${{ github.repository }}
           GH_SHA: ${{ github.sha }}
@@ -368,7 +451,40 @@ jobs:
             cp -f "$REV_SRC" "$ASSETS/revisions.json"
           fi
 
-          (cd "$ASSETS" && sha256sum *.zip > SHA256SUMS.txt)
+          (cd "$ASSETS" && sha256sum *.zip build-report-*.json revisions.json > SHA256SUMS.txt)
+          (cd "$ASSETS" && sha256sum -c SHA256SUMS.txt)
+          python3 - "$ASSETS" "$MATRIX_JSON" "$TOOLCHAIN_DIGEST" <<'PY_ASSETS'
+          import json, sys, zipfile
+          from pathlib import Path
+          assets = Path(sys.argv[1])
+          matrix = json.loads(sys.argv[2])
+          expected_digest = sys.argv[3]
+          zips = sorted(assets.glob("*.zip"))
+          if len(zips) != 2 * len(matrix):
+              raise SystemExit(f"Expected {2 * len(matrix)} package ZIPs for {len(matrix)} architecture(s), found {len(zips)}")
+          for archive in zips:
+              if archive.stat().st_size <= 0:
+                  raise SystemExit(f"Empty release archive: {archive.name}")
+              with zipfile.ZipFile(archive) as zf:
+                  bad = zf.testzip()
+                  if bad:
+                      raise SystemExit(f"Corrupt ZIP member in {archive.name}: {bad}")
+          reports = sorted(assets.glob("build-report-*.json"))
+          if len(reports) != 2 * len(matrix):
+              raise SystemExit(f"Expected {2 * len(matrix)} build reports, found {len(reports)}")
+          for report in reports:
+              data = json.loads(report.read_text(encoding="utf-8"))
+              if data.get("ToolchainDigest") != expected_digest:
+                  raise SystemExit(f"Toolchain digest mismatch in {report.name}")
+          revisions = assets / "revisions.json"
+          if not revisions.is_file():
+              raise SystemExit("Missing revisions.json in release assets")
+          manifest = json.loads(revisions.read_text(encoding="utf-8"))
+          if manifest.get("toolchain_digest") != expected_digest:
+              raise SystemExit("Toolchain digest mismatch in revisions.json")
+          if not manifest.get("ffmpeg_ref") or not manifest.get("ffmpeg_commit") or not manifest.get("recipe_commit"):
+              raise SystemExit("revisions.json is missing ffmpeg_ref, ffmpeg_commit, or recipe_commit")
+          PY_ASSETS
 
           {
             printf '%s\n' '## LLVM/Clang 23 + ThinLTO + Control Flow Guard (GNU GPL-3.0-or-later)'
@@ -382,6 +498,7 @@ jobs:
             printf '\n'
             printf -- '- **Build Stamp (UTC):** `%s`\n' "$BUILD_STAMP"
             printf -- '- **FFmpeg Ref:** `%s`\n' "$FFMPEG_REF"
+            printf -- '- **Toolchain Image Digest:** `%s`\n' "$TOOLCHAIN_DIGEST"
             printf -- '- **Trigger Reason:** %s\n' "$BUILD_SUMMARY"
             printf '%s\n' '- **License Variant:** Intended effective binary license is `GNU GPL-3.0-or-later` (`--enable-gpl --enable-version3`, subject to all compiled/linked libraries; omits `libfdk-aac`, `libfdk-xhe-aac`, `libmpeghdec`, `libnpp`, `decklink`, `libndi-newtek`). Project build scripts are `MIT` (third-party `overlays/patches/v9-libvvdec.patch` retains upstream `LGPL-2.1-or-later`); binary archives ship full GNU GPLv3 text (`licenses/GPL-3.0.txt`) as `LICENSE.txt`. The 25 bundled mpv GLSL shaders are runtime-loaded GPLv3 §5 aggregate resources retaining upstream `MIT` / `BSD-2-Clause` / `LGPL-3.0-or-later` licenses.'
             printf -- '- **Corresponding Source (GPLv3 §6(d)):** Builder commit %s/tree/%s + bundled `revisions.json` & `THIRD_PARTY_LICENSES.md` (if any upstream link becomes unreachable while hosted, open an issue in this repo for a source snapshot).\n' "${GH_SERVER_URL}/${GH_REPOSITORY}" "$GH_SHA"
@@ -410,13 +527,21 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
         run: |
           TAG="build-${BUILD_STAMP}"
-          gh release delete "$TAG" -R "$GH_REPOSITORY" --cleanup-tag -y || true
-          gh release create "$TAG" /tmp/release-assets/* \
-            -R "$GH_REPOSITORY" \
+          gh release create "$TAG" -R "$GH_REPOSITORY" \
             --target "main" \
-            --latest \
+            --draft \
+            --latest=false \
             --title "Clang 23 GPLv3 Build (${BUILD_STAMP})" \
             --notes-file /tmp/release-notes.md
+          gh release upload "$TAG" /tmp/release-assets/* -R "$GH_REPOSITORY" --clobber
+          EXPECTED_ASSETS="$(find /tmp/release-assets -maxdepth 1 -type f -printf '%f\n' | sort)"
+          ACTUAL_ASSETS="$(gh release view "$TAG" -R "$GH_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
+          if [[ "$EXPECTED_ASSETS" != "$ACTUAL_ASSETS" ]]; then
+            echo "ERROR: Uploaded release asset names do not match local assets." >&2
+            diff -u <(printf '%s\n' "$EXPECTED_ASSETS") <(printf '%s\n' "$ACTUAL_ASSETS") || true
+            exit 1
+          fi
+          gh release edit "$TAG" -R "$GH_REPOSITORY" --draft=false --latest
 
       - name: Prune dated releases beyond newest 14
         env:
