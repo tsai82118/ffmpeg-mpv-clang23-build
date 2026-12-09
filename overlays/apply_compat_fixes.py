@@ -61,6 +61,57 @@ def fix_mpeghdec_pc(install_prefix: Path) -> None:
         print(f"[compat] Synced {pc} -> {dst}")
 
 
+def fix_gme_pc(install_prefix: Path) -> None:
+    for sub in ("bin", "lib", "lib64"):
+        d = install_prefix / sub
+        if not d.is_dir():
+            continue
+        for pat in ("*gme*.dll", "*gme*.dll.a"):
+            for artifact in d.rglob(pat):
+                if artifact.is_file() or artifact.is_symlink():
+                    artifact.unlink()
+                    print(f"[compat] Removed shared artifact: {artifact}")
+
+    lib_a = install_prefix / "lib" / "libgme.a"
+    lib64_a = install_prefix / "lib64" / "libgme.a"
+    if not lib_a.is_file() and lib64_a.is_file():
+        lib_a.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(lib64_a, lib_a)
+        print(f"[compat] Copied {lib64_a} -> {lib_a}")
+
+    lib_pc_dir = install_prefix / "lib" / "pkgconfig"
+    dst_pc = lib_pc_dir / "libgme.pc"
+    if not dst_pc.is_file():
+        for alt_dir in (install_prefix / "lib64" / "pkgconfig", install_prefix / "share" / "pkgconfig"):
+            cand = alt_dir / "libgme.pc"
+            if cand.is_file():
+                lib_pc_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cand, dst_pc)
+                print(f"[compat] Synced {cand} -> {dst_pc}")
+                break
+
+    if dst_pc.is_file():
+        use_libcxx = (install_prefix / "lib" / "libc++.a").is_file()
+        target_cxx_lib = "-lc++" if use_libcxx else "-lstdc++"
+        txt = dst_pc.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        lines = txt.splitlines()
+        idx = next((i for i, ln in enumerate(lines) if ln.startswith("Libs.private:")), None)
+        if idx is None:
+            lines.append(f"Libs.private: {target_cxx_lib}")
+        else:
+            raw_val = lines[idx][len("Libs.private:") :].strip()
+            new_tokens: list[str] = []
+            for tok in raw_val.split():
+                mapped = "-lc++" if (use_libcxx and tok == "-lstdc++") else tok
+                if mapped not in new_tokens:
+                    new_tokens.append(mapped)
+            if target_cxx_lib not in new_tokens:
+                new_tokens.append(target_cxx_lib)
+            lines[idx] = "Libs.private: " + " ".join(new_tokens)
+        dst_pc.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        print(f"[compat] Normalized {dst_pc} (Libs.private uses {target_cxx_lib})")
+
+
 def patch_ffmpeg_vvdec(src_dir: Path) -> None:
     patch_file = SCRIPT_DIR / "patches" / "v9-libvvdec.patch"
     if not patch_file.is_file():
@@ -114,22 +165,55 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
     if not pkg_dir.is_dir():
         raise SystemExit(f"Package directory not found: {pkg_dir}")
 
-    # A. game-music-emu: C++14 + debug_printf fallback macro
+    # A. game-music-emu: GitHub mirror (bitbucket deactivated), static-only Clang/LGPL flags, debug_printf & pc fixer
     gme_cmake = pkg_dir / "game-music-emu.cmake"
     if gme_cmake.is_file():
-        s = gme_cmake.read_text(encoding="utf-8")
-        changed = False
-        if "-DCMAKE_CXX_STANDARD=14" not in s:
+        s = gme_cmake.read_text(encoding="utf-8").replace("\r\n", "\n")
+        orig_s = s
+
+        s = re.sub(
+            r"https://bitbucket\.org/mpyne/game-music-emu(?:\.git)?",
+            "https://github.com/libgme/game-music-emu.git",
+            s,
+        )
+
+        gme_flags = [
+            ("CMAKE_CXX_STANDARD", "14"),
+            ("CMAKE_CXX_STANDARD_REQUIRED", "ON"),
+            ("BUILD_SHARED_LIBS", "OFF"),
+            ("GME_BUILD_SHARED", "OFF"),
+            ("GME_BUILD_STATIC", "ON"),
+            ("GME_BUILD_TESTING", "OFF"),
+            ("GME_BUILD_EXAMPLES", "OFF"),
+            ("GME_ENABLE_UBSAN", "OFF"),
+            ("ENABLE_UBSAN", "OFF"),
+            ("GME_YM2612_EMU", "Nuked"),
+        ]
+        missing_flags: list[str] = []
+        for key, val in gme_flags:
+            flag_re = re.compile(rf"^([ \t]*)-D{re.escape(key)}=[^\r\n]*$", flags=re.M)
+            found = False
+
+            def _normalize_flag(m: re.Match[str], *, flag_val: str = val) -> str:
+                nonlocal found
+                if found:
+                    return ""
+                found = True
+                return f"{m.group(1)}-D{key}={flag_val}"
+
+            s = flag_re.sub(_normalize_flag, s)
+            if not found:
+                missing_flags.append(f"-D{key}={val}")
+
+        if missing_flags:
             m = re.search(r"^([ \t]*)-DCMAKE_BUILD_TYPE=Release\r?$", s, flags=re.M)
-            if m:
-                indent = m.group(1)
-                repl = (
-                    f"{indent}-DCMAKE_BUILD_TYPE=Release\n"
-                    f"{indent}-DCMAKE_CXX_STANDARD=14\n"
-                    f"{indent}-DCMAKE_CXX_STANDARD_REQUIRED=ON"
-                )
-                s = s[: m.start()] + repl + s[m.end() :]
-                changed = True
+            if not m:
+                raise SystemExit(f"Could not locate CMAKE_BUILD_TYPE=Release in {gme_cmake}; cannot enforce static LGPL flags")
+            indent = m.group(1)
+            repl = f"{indent}-DCMAKE_BUILD_TYPE=Release\n" + "\n".join(
+                f"{indent}{flg}" for flg in missing_flags
+            )
+            s = s[: m.start()] + repl + s[m.end() :]
 
         gme_patch_line = (
             f"    PATCH_COMMAND python3 {COMPAT_SCRIPT} "
@@ -138,21 +222,27 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
         if "apply_compat_fixes.py --patch-gme" not in s:
             if re.search(r'^[ \t]*PATCH_COMMAND\s+""\s*$', s, flags=re.M):
                 s = re.sub(r'^[ \t]*PATCH_COMMAND\s+""\s*$', lambda _: gme_patch_line, s, count=1, flags=re.M)
-                changed = True
             elif "PATCH_COMMAND" not in s:
-                s, n = re.subn(
+                s, _ = re.subn(
                     r"^([ \t]*)CONFIGURE_COMMAND\b",
                     lambda m: f"{gme_patch_line}\n{m.group(1)}CONFIGURE_COMMAND",
                     s,
                     count=1,
                     flags=re.M,
                 )
-                if n > 0:
-                    changed = True
 
-        if changed:
-            gme_cmake.write_text(s, encoding="utf-8")
-            print("[compat] Patched game-music-emu.cmake")
+        if "--fix-gme-pc" not in s:
+            s, _ = re.subn(
+                r"^([ \t]*INSTALL_COMMAND[^\n]+)$",
+                lambda m: f"{m.group(1)}\n        COMMAND python3 {COMPAT_SCRIPT} --fix-gme-pc ${{MINGW_INSTALL_PREFIX}}",
+                s,
+                count=1,
+                flags=re.M,
+            )
+
+        if s != orig_s:
+            gme_cmake.write_text(s, encoding="utf-8", newline="\n")
+            print("[compat] Patched game-music-emu.cmake (GitHub mirror + static/LGPL flags + post-install pc fixer)")
 
     # A2. mpeghdec: 預設分支改為 main + Python 修補 mpeghdec.pc
     mpegh_cmake = pkg_dir / "mpeghdec.cmake"
@@ -302,6 +392,9 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--patch-gme":
         patch_gme_source(Path(sys.argv[2]))
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--fix-gme-pc":
+        fix_gme_pc(Path(sys.argv[2]))
         return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--fix-mpeghdec-pc":
         fix_mpeghdec_pc(Path(sys.argv[2]))

@@ -181,6 +181,27 @@ ExternalProject_Add(x265
             encoding="utf-8",
         )
 
+    (repo_dir / "packages" / "game-music-emu.cmake").write_text(
+        """ExternalProject_Add(game-music-emu
+    GIT_REPOSITORY https://bitbucket.org/mpyne/game-music-emu.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    GIT_CLONE_FLAGS "--filter=tree:0"
+    UPDATE_COMMAND ""
+    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -H<SOURCE_DIR> -B<BINARY_DIR>
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN_FILE}
+        -DCMAKE_INSTALL_PREFIX=${MINGW_INSTALL_PREFIX}
+        -DCMAKE_FIND_ROOT_PATH=${MINGW_INSTALL_PREFIX}
+        -DBUILD_SHARED_LIBS=OFF
+        -DENABLE_UBSAN=NO
+    BUILD_COMMAND ${MAKE} -C <BINARY_DIR>
+    INSTALL_COMMAND ${MAKE} -C <BINARY_DIR> install
+    LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
+)
+""",
+        encoding="utf-8",
+    )
+
     (repo_dir / "packages" / "aom.cmake").write_text(
         """ExternalProject_Add(aom
     GIT_REPOSITORY https://aomedia.googlesource.com/aom
@@ -603,6 +624,30 @@ class OfflineSuiteTests(unittest.TestCase):
                     self.assertNotIn(forbidden, pkg_list_txt, f"iter {iteration}: forbidden {forbidden} in CMakeLists.txt")
                 for required in ("--enable-gpl", "--enable-version3", "--enable-openssl", "--enable-opencl", "--enable-libvmaf", "--enable-liboapv", "--enable-libxeve", "--enable-libxevd", "--enable-libsvtjpegxs", "--enable-whisper", "--enable-librsvg", "--enable-libopencolorio"):
                     self.assertIn(required, ffmpeg_txt, f"iter {iteration}: missing {required}")
+
+                gme_txt = (gpl_repo / "packages" / "game-music-emu.cmake").read_text(encoding="utf-8")
+                self.assertIn("https://github.com/libgme/game-music-emu.git", gme_txt)
+                self.assertNotIn("bitbucket.org", gme_txt)
+                self.assertNotIn("-DENABLE_UBSAN=NO", gme_txt)
+                self.assertIn("--patch-gme", gme_txt)
+                self.assertIn("--fix-gme-pc", gme_txt)
+                for gme_flag in (
+                    "-DCMAKE_CXX_STANDARD=14",
+                    "-DCMAKE_CXX_STANDARD_REQUIRED=ON",
+                    "-DBUILD_SHARED_LIBS=OFF",
+                    "-DGME_BUILD_SHARED=OFF",
+                    "-DGME_BUILD_STATIC=ON",
+                    "-DGME_BUILD_TESTING=OFF",
+                    "-DGME_BUILD_EXAMPLES=OFF",
+                    "-DGME_ENABLE_UBSAN=OFF",
+                    "-DENABLE_UBSAN=OFF",
+                    "-DGME_YM2612_EMU=Nuked",
+                ):
+                    self.assertEqual(
+                        gme_txt.count(gme_flag),
+                        1,
+                        f"iter {iteration}: expected exact count 1 for {gme_flag} in:\n{gme_txt}",
+                    )
 
             nf_repo = Path(tmp) / "repo-nonfree"
             create_mock_upstream_repo(nf_repo)
