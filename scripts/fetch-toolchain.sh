@@ -72,9 +72,9 @@ if [[ "$HOST_ARCH" != "x86_64" ]]; then
     warn "Detected host architecture '$HOST_ARCH'; prebuilt binaries target x86_64 Linux."
 fi
 
-for cmd in curl tar zstd; do
+for cmd in curl tar zstd python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "ERROR: Missing required tool '$cmd'. Install on Ubuntu/Debian with: sudo apt-get update && sudo apt-get install -y curl tar zstd" >&2
+        echo "ERROR: Missing required tool '$cmd'. Install on Ubuntu/Debian with: sudo apt-get update && sudo apt-get install -y curl tar zstd python3" >&2
         exit 1
     fi
 done
@@ -246,11 +246,11 @@ import sys
 from pathlib import Path
 
 bdir = Path(sys.argv[1])
-new_clang_root = sys.argv[2].rstrip("/")
-new_sysroot = sys.argv[3].rstrip("/")
+new_clang_root = os.path.abspath(sys.argv[2]).rstrip("/")
+new_sysroot = os.path.abspath(sys.argv[3]).rstrip("/")
 if bdir.is_dir():
-    clang_root_re = re.compile(r"/[^\s\"']*/clang_root[^/\"'\s]*/")
-    mingw_re = re.compile(r"/[^\s\"']*/x86_64-w64-mingw32(?=$|[\s\"'/:;])")
+    clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=`<>|&])")
+    mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=`<>|&])")
     for p in sorted(bdir.iterdir()):
         if p.is_symlink() or not p.is_file():
             continue
@@ -269,9 +269,12 @@ if bdir.is_dir():
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        new_text = clang_root_re.sub(lambda m: f"{new_clang_root}/", text)
+        new_text = clang_root_re.sub(lambda m: new_clang_root, text)
         def _mingw_repl(m, _prefix=new_sysroot):
-            return m.group(0) if Path(m.group(0)).exists() else _prefix
+            matched = m.group(0)
+            if matched == _prefix or matched == "/usr" or matched.startswith("/usr/"):
+                return matched
+            return _prefix
         new_text = mingw_re.sub(_mingw_repl, new_text)
         if new_text != text:
             p.write_bytes(new_text.encode("utf-8"))
@@ -304,10 +307,6 @@ print(f"Clang major version verified: {m.group(1)}")
         exit 1
     fi
 done
-if ! "$CLANG_BIN" --version | head -n1; then
-    echo "ERROR: Failed executing extracted clang binary ($CLANG_BIN); check host glibc >= 2.39." >&2
-    exit 1
-fi
 if [[ -x "$CARGO_BIN" ]]; then
     "$CARGO_BIN" --version
 fi

@@ -741,6 +741,24 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("-Wl,-Xlink=-opt:lldltopartitions=1", build_ci)
         self.assertIn(r'b"\x7fELF"', build_ci)
         self.assertIn("p.symlink_to(cand_name)", build_ci)
+        self.assertIn('ninja -C "$BUILD_DIR" -t query llvm-wrapper', build_ci)
+        self.assertNotIn("-t targets all", build_ci)
+        self.assertIn("discard_stale_full_lto_backups", build_ci)
+        self.assertIn('if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then', build_ci)
+        self.assertIn('grep -Fq -- "-march=$GCC_ARCH"', build_ci)
+        self.assertIn('grep -Fq -- "$MINGW_PREFIX"', build_ci)
+        self.assertIn("full_lto_vsprintf_ref)(char *, const char *, va_list)", build_ci)
+        self.assertNotIn("full_lto_vsprintf_ref)(char *, const char *, ...)", build_ci)
+        self.assertIn("#include <stdarg.h>", build_ci)
+        self.assertIn("va_start(ap, fmt)", build_ci)
+        self.assertIn('LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG"', build_ci)
+        self.assertIn('args+=("-flto=full")', build_ci)
+        self.assertIn("exec env LTO=0", build_ci)
+        self.assertEqual(build_ci.count('FULL_LTO_TIER="off"'), 2)
+        self.assertIn(
+            'if [[ -z "$ACTIVE_FULL_LTO_C_PKGS" && -z "$ACTIVE_FULL_LTO_RUST_PKGS" ]]; then',
+            build_ci,
+        )
         fetch_toolchain = (REPO_ROOT / "scripts" / "fetch-toolchain.sh").read_text(encoding="utf-8")
         for needle in (
             "--expected-sums-sha256", "verify_toolchain_release.py", "verify-manifest", "safe-extract",
@@ -752,6 +770,10 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("clang_root[^/", fetch_toolchain)
         self.assertIn('data.startswith(b"#!")', fetch_toolchain)
         self.assertIn(r'b"\x7fELF"', fetch_toolchain)
+        self.assertIn("for cmd in curl tar zstd python3", fetch_toolchain)
+        self.assertNotIn('"$CLANG_BIN" --version | head', fetch_toolchain)
+        self.assertIn("sysroot-x86-64(?:-v3)?", fetch_toolchain)
+        self.assertIn("sysroot-x86-64(?:-v3)?", build_ci)
         curl_lines = [line.strip() for line in fetch_toolchain.splitlines() if re.match(r"^\s*curl\b", line)]
         self.assertTrue(curl_lines)
         self.assertTrue(all("--proto '=https' --proto-redir '=https' --tlsv1.2" in line for line in curl_lines))
@@ -777,11 +799,18 @@ class OfflineSuiteTests(unittest.TestCase):
             root = Path(tmp)
             bin_dir = root / "clang_root_23" / "bin"
             bin_dir.mkdir(parents=True)
+            stale_mingw = root / "stale" / "x86_64-w64-mingw32"
+            stale_mingw.mkdir(parents=True)
             wrapper = bin_dir / "x86_64-w64-mingw32-clang"
             wrapper.write_text(
                 "#!/bin/sh\n"
                 'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
-                'exec /tmp/toolchain-work/build/x86_64-w64-mingw32/bin/clang "$@"\n',
+                'PATH="/usr/bin:/tmp/toolchain-out/clang_root_23/bin:$PATH"\n'
+                'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n'
+                'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
+                f'exec {stale_mingw.as_posix()}/bin/clang "$@"\n'
+                'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
+                'exec /opt/toolchain/sysroot-x86-64-v3/bin/clang "$@"\n',
                 encoding="utf-8",
                 newline="\n",
             )
@@ -804,16 +833,119 @@ class OfflineSuiteTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
+                cwd=str(root),
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected_clang = os.path.abspath("/opt/toolchain/clang_root_23")
+            expected_mingw = os.path.abspath("/work/build64-clang-x86-64-v3/x86_64-w64-mingw32")
             rewritten = wrapper.read_text(encoding="utf-8")
-            self.assertIn("/opt/toolchain/clang_root_23/bin/clang", rewritten)
-            self.assertIn("/work/build64-clang-x86-64-v3/x86_64-w64-mingw32/bin/clang", rewritten)
+            self.assertIn(f"exec {expected_clang}/bin/clang", rewritten)
+            self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
+            self.assertIn(f'CLANG_ROOT="{expected_clang}"', rewritten)
+            self.assertNotIn(f'CLANG_ROOT="{expected_clang}/"', rewritten)
+            self.assertIn(
+                f'PKG_CONFIG_LIBDIR="{expected_mingw}/lib/pkgconfig:{expected_mingw}/share/pkgconfig"',
+                rewritten,
+            )
+            self.assertIn(f"{expected_mingw}/bin/clang", rewritten)
+            self.assertNotIn(stale_mingw.as_posix(), rewritten)
+            self.assertNotIn("sysroot-x86-64-v3", rewritten)
+            self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
             self.assertNotIn("/tmp/toolchain-out/clang_root_23", rewritten)
-            self.assertNotIn("/tmp/toolchain-work/build/x86_64-w64-mingw32", rewritten)
+            self.assertNotIn("/work/old/build/x86_64-w64-mingw32", rewritten)
             self.assertEqual(elf_file.read_bytes(), elf_bytes)
             if os.name == "posix":
                 self.assertTrue(wrapper.stat().st_mode & 0o111)
+
+            rel_wrapper = bin_dir / "rel-clang"
+            rel_wrapper.write_text(
+                "#!/bin/sh\n"
+                'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
+                'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            rel_wrapper.chmod(0o755)
+            env_rel = os.environ.copy()
+            env_rel.update({"PATH": "", "CLANG_ROOT": "relative/clang_root_99", "MINGW_PREFIX": ""})
+            rel_result = subprocess.run(
+                [sys.executable, str(reloc_py), str(bin_dir)],
+                capture_output=True,
+                text=True,
+                env=env_rel,
+                cwd=str(root),
+            )
+            self.assertEqual(rel_result.returncode, 0, rel_result.stdout + rel_result.stderr)
+            expected_rel_clang = str(root / "relative" / "clang_root_99")
+            self.assertTrue(os.path.isabs(expected_rel_clang))
+            rewritten_rel = rel_wrapper.read_text(encoding="utf-8")
+            self.assertIn(f"exec {expected_rel_clang}/bin/clang", rewritten_rel)
+            self.assertIn(f'CLANG_ROOT="{expected_rel_clang}"', rewritten_rel)
+            self.assertEqual(elf_file.read_bytes(), elf_bytes)
+
+    def test_fetch_toolchain_wrapper_relocation_rewrites_colon_lists_and_sysroot(self) -> None:
+        fetch = (REPO_ROOT / "scripts" / "fetch-toolchain.sh").read_text(encoding="utf-8")
+        marker = "<<'PY_RELOCATE_WRAPPERS'\n"
+        start = fetch.index(marker) + len(marker)
+        end = fetch.index("\nPY_RELOCATE_WRAPPERS\n", start)
+        reloc_src = fetch[start:end]
+        elf_bytes = b"\x7fELF\x02\x01\x01\x00/tmp/toolchain-out/clang_root_23/bin/clang\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "clang_root_23" / "bin"
+            bin_dir.mkdir(parents=True)
+            wrapper = bin_dir / "x86_64-w64-mingw32-clang"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
+                'PATH="/usr/bin:/tmp/toolchain-out/clang_root_23/bin:$PATH"\n'
+                'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n'
+                'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
+                'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
+                'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            wrapper.chmod(0o755)
+            elf_file = bin_dir / "clang"
+            elf_file.write_bytes(elf_bytes)
+            elf_file.chmod(0o755)
+            reloc_py = root / "relocate_fetch_wrappers.py"
+            reloc_py.write_text(reloc_src, encoding="utf-8", newline="\n")
+            env = os.environ.copy()
+            env["PATH"] = ""
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(reloc_py),
+                    str(bin_dir),
+                    "relout/clang_root_23",
+                    "relout/sysroot-x86-64-v3",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(root),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected_clang = str(root / "relout" / "clang_root_23")
+            expected_sysroot = str(root / "relout" / "sysroot-x86-64-v3")
+            self.assertTrue(os.path.isabs(expected_clang))
+            self.assertTrue(os.path.isabs(expected_sysroot))
+            rewritten = wrapper.read_text(encoding="utf-8")
+            self.assertIn(f"exec {expected_clang}/bin/clang", rewritten)
+            self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
+            self.assertIn(f'CLANG_ROOT="{expected_clang}"', rewritten)
+            self.assertIn(
+                f'PKG_CONFIG_LIBDIR="{expected_sysroot}/lib/pkgconfig:{expected_sysroot}/share/pkgconfig"',
+                rewritten,
+            )
+            self.assertIn(f"{expected_sysroot}/bin/clang", rewritten)
+            self.assertNotIn("/opt/toolchain/sysroot-x86-64/", rewritten)
+            self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
+            self.assertNotIn("/tmp/toolchain-out/clang_root_23", rewritten)
+            self.assertNotIn("/work/old/build/x86_64-w64-mingw32", rewritten)
+            self.assertEqual(elf_file.read_bytes(), elf_bytes)
 
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [

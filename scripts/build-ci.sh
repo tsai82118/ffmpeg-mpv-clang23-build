@@ -221,7 +221,9 @@ fix_host_ownership() {
 
 on_exit() {
     stop_ci_heartbeat
-    restore_full_lto_clang_wrappers
+    if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then
+        restore_full_lto_clang_wrappers
+    fi
     fix_host_ownership
 }
 
@@ -264,10 +266,10 @@ if pkgconf_bin:
             wp.symlink_to(pkgconf_bin)
             fixed += 1
 
-new_clang_root = (os.environ.get("CLANG_ROOT") or str(bdir.parent)).rstrip("/")
-new_mingw_prefix = (os.environ.get("MINGW_PREFIX") or "").rstrip("/")
-clang_root_re = re.compile(r"/[^\s\"']*/clang_root[^/\"'\s]*/")
-mingw_re = re.compile(r"/[^\s\"']*/x86_64-w64-mingw32(?=$|[\s\"'/:;])")
+new_clang_root = os.path.abspath(os.environ.get("CLANG_ROOT") or str(bdir.parent)).rstrip("/")
+new_mingw_prefix = os.path.abspath(os.environ["MINGW_PREFIX"]).rstrip("/") if os.environ.get("MINGW_PREFIX") else ""
+clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=`<>|&])")
+mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=`<>|&])")
 for p in sorted(bdir.iterdir()):
     if p.is_symlink() or not p.is_file():
         continue
@@ -286,10 +288,13 @@ for p in sorted(bdir.iterdir()):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         continue
-    new_text = clang_root_re.sub(lambda m: f"{new_clang_root}/", text)
+    new_text = clang_root_re.sub(lambda m: new_clang_root, text)
     if new_mingw_prefix:
         def _mingw_repl(m, _prefix=new_mingw_prefix):
-            return m.group(0) if Path(m.group(0)).exists() else _prefix
+            matched = m.group(0)
+            if matched == _prefix or matched == "/usr" or matched.startswith("/usr/"):
+                return matched
+            return _prefix
         new_text = mingw_re.sub(_mingw_repl, new_text)
     if new_text != text:
         p.write_bytes(new_text.encode("utf-8"))
@@ -615,6 +620,19 @@ restore_full_lto_clang_wrappers() {
     FULL_LTO_WRAPPERS_ACTIVE=0
 }
 
+discard_stale_full_lto_backups() {
+    local tool orig
+    [[ -n "${CLANG_ROOT:-}" ]] || return 0
+    for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
+        orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
+        if [[ -e "$orig" || -L "$orig" ]]; then
+            log "Discarding stale Full LTO wrapper backup from a previous run: $orig"
+            rm -f "$orig"
+        fi
+    done
+    FULL_LTO_WRAPPERS_ACTIVE=0
+}
+
 install_full_lto_clang_wrappers() {
     local tool path orig
     [[ -w "$CLANG_ROOT/bin" ]] || return 1
@@ -645,10 +663,20 @@ for arg in "\${args[@]}"; do
     esac
 done
 if [[ "\$promote" -eq 1 ]]; then
+    has_full=0
     for i in "\${!args[@]}"; do
-        [[ "\${args[i]}" == "-flto=thin" ]] && args[i]="-flto=full"
+        if [[ "\${args[i]}" == "-flto=thin" ]]; then
+            args[i]="-flto=full"
+            has_full=1
+        elif [[ "\${args[i]}" == "-flto=full" ]]; then
+            has_full=1
+        fi
     done
-    exec "\$orig" "\${args[@]}"
+    if [[ "\$has_full" -eq 0 ]]; then
+        args+=("-flto=full")
+    fi
+    # LTO=0 only suppresses the inner wrapper's injected -flto=thin/-flto-jobs; its sysroot/arch/linker flags are unchanged.
+    exec env LTO=0 "\$orig" "\${args[@]}"
 fi
 exec "\$orig" "\$@"
 WRAPPER_EOF
@@ -661,25 +689,41 @@ preflight_hybrid_full_lto() {
     local test_dir="$BUILD_DIR/.full-lto-preflight"
     mkdir -p "$test_dir"
     cat > "$test_dir/a1.c" <<'FULL_LTO_A1'
+#include <stdarg.h>
 #include <stdio.h>
-int (*volatile full_lto_vsprintf_ref)(char *, const char *, ...) = vsprintf;
-int full_lto_a1(char *out) { return full_lto_vsprintf_ref(out, "%s", "full"); }
+int (*volatile full_lto_vsprintf_ref)(char *, const char *, va_list) = vsprintf;
+static int full_lto_vformat_a1(char *out, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = full_lto_vsprintf_ref(out, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+int full_lto_a1(char *out) { return full_lto_vformat_a1(out, "%s", "full"); }
 FULL_LTO_A1
     cat > "$test_dir/a2.c" <<'FULL_LTO_A2'
+#include <stdarg.h>
 #include <stdio.h>
-int full_lto_a2(char *out) { return vsnprintf(out, 8, "%s", "lto"); }
+static int full_lto_vformat_a2(char *out, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = vsnprintf(out, 8, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+int full_lto_a2(char *out) { return full_lto_vformat_a2(out, "%s", "lto"); }
 FULL_LTO_A2
     cat > "$test_dir/b.c" <<'FULL_LTO_B'
 extern int full_lto_a1(char *);
 extern int full_lto_a2(char *);
 int main(void) { char out[16] = {0}; return full_lto_a1(out) < 0 || full_lto_a2(out) < 0; }
 FULL_LTO_B
-    if ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a1.c" -o "$test_dir/a1.o" \
-        || ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a2.c" -o "$test_dir/a2.o" \
-        || ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=thin -ffunction-sections -fdata-sections -c "$test_dir/b.c" -o "$test_dir/b.o"; then
+    if ! LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a1.c" -o "$test_dir/a1.o" \
+        || ! LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a2.c" -o "$test_dir/a2.o" \
+        || ! LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=thin -ffunction-sections -fdata-sections -c "$test_dir/b.c" -o "$test_dir/b.o"; then
         return 1
     fi
-    CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full \
+    LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full \
         -Wl,--guard-cf -Wl,--gc-sections -Wl,--icf=safe \
         -Wl,-Xlink=-opt:lldlto=3 -Wl,-Xlink=-opt:lldltocgo=3 -Wl,-Xlink=-opt:lldltopartitions=1 \
         "$test_dir/a1.o" "$test_dir/a2.o" "$test_dir/b.o" -o "$test_dir/full-lto-preflight.exe"
@@ -1012,11 +1056,24 @@ cmake -G Ninja \
     -DCCACHE_DIR="$CCACHE_DIR" \
     "${CMAKE_EXTRA[@]}"
 
-if ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | grep -Eq '^llvm-wrapper(:|[[:space:]])'; then
-    log "Building llvm-wrapper target to generate live cross-compiler wrappers"
-    ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
+if ! ninja -C "$BUILD_DIR" -t query llvm-wrapper >/dev/null 2>&1; then
+    echo "ERROR: Required 'llvm-wrapper' ninja target not found in $BUILD_DIR; refusing to build with stale prebuilt cross-compiler wrappers." >&2
+    exit 1
 fi
+discard_stale_full_lto_backups
+log "Building llvm-wrapper target to generate live cross-compiler wrappers"
+ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
 relocate_clang_symlinks "$CLANG_ROOT/bin"
+if [[ -f "$CROSS_CLANG" ]] && grep -q '^#!' "$CROSS_CLANG"; then
+    if ! grep -Fq -- "-march=$GCC_ARCH" "$CROSS_CLANG"; then
+        echo "ERROR: Regenerated cross-compiler wrapper $CROSS_CLANG does not reference -march=$GCC_ARCH; refusing to build with stale wrappers." >&2
+        exit 1
+    fi
+    if ! grep -Fq -- "$MINGW_PREFIX" "$CROSS_CLANG"; then
+        echo "ERROR: Regenerated cross-compiler wrapper $CROSS_CLANG does not reference active MINGW_PREFIX $MINGW_PREFIX; refusing to build with stale wrappers." >&2
+        exit 1
+    fi
+fi
 
 for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
     if [[ ! -x "$compiler" ]]; then
@@ -1053,6 +1110,9 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
             echo "WARNING: Hybrid Full LTO preflight or wrapper installation failed; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
             restore_full_lto_clang_wrappers
             ACTIVE_FULL_LTO_C_PKGS=""
+            if [[ -z "$ACTIVE_FULL_LTO_C_PKGS" && -z "$ACTIVE_FULL_LTO_RUST_PKGS" ]]; then
+                FULL_LTO_TIER="off"
+            fi
             python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
                 --c-pkgs "" --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
             cmake -B "$BUILD_DIR" -S "$REPO_DIR"
@@ -1060,6 +1120,9 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
     else
         echo "WARNING: CLANG_ROOT/bin is read-only; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
         ACTIVE_FULL_LTO_C_PKGS=""
+        if [[ -z "$ACTIVE_FULL_LTO_C_PKGS" && -z "$ACTIVE_FULL_LTO_RUST_PKGS" ]]; then
+            FULL_LTO_TIER="off"
+        fi
         python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
             --c-pkgs "" --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
         cmake -B "$BUILD_DIR" -S "$REPO_DIR"
