@@ -1219,6 +1219,7 @@ MOCK_C_EOF
                 REPO_ROOT / "README.md",
                 REPO_ROOT / "toolchain.lock.json",
                 REPO_ROOT / "CONTRIBUTORS.md",
+                REPO_ROOT / "AGENTS.md",
                 REPO_ROOT / ".gitignore",
             ]
         )
