@@ -268,8 +268,8 @@ if pkgconf_bin:
 
 new_clang_root = os.path.abspath(os.environ.get("CLANG_ROOT") or str(bdir.parent)).rstrip("/")
 new_mingw_prefix = os.path.abspath(os.environ["MINGW_PREFIX"]).rstrip("/") if os.environ.get("MINGW_PREFIX") else ""
-clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=`<>|&])")
-mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=`<>|&])")
+clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=()`<>|&])")
+mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=()`<>|&])")
 for p in sorted(bdir.iterdir()):
     if p.is_symlink() or not p.is_file():
         continue
@@ -637,9 +637,10 @@ discard_stale_full_lto_backups() {
 }
 
 install_full_lto_clang_wrappers() {
-    local tool path orig full_orig lto_probe_output
+    local tool path orig full_orig lto_probe_output wrapped_tool link_target_name is_wrapped_alias
     [[ -w "$CLANG_ROOT/bin" ]] || return 1
     restore_full_lto_clang_wrappers
+    FULL_LTO_WRAPPERS_ACTIVE=1
     for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
         path="$CLANG_ROOT/bin/$tool"
         orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
@@ -649,12 +650,25 @@ install_full_lto_clang_wrappers() {
             restore_full_lto_clang_wrappers
             return 1
         fi
+        is_wrapped_alias=0
+        if [[ -L "$path" ]]; then
+            link_target_name="$(basename "$(readlink "$path")")"
+            for wrapped_tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
+                if [[ "$link_target_name" == "$wrapped_tool" ]]; then
+                    is_wrapped_alias=1
+                    break
+                fi
+            done
+        fi
+        if [[ "$is_wrapped_alias" -eq 1 ]]; then
+            continue
+        fi
         if ! mv -f "$path" "$orig"; then
             restore_full_lto_clang_wrappers
             return 1
         fi
         rm -f "$full_orig"
-        if [[ -f "$orig" && ! -L "$orig" ]] && grep -q '^#!' "$orig" && grep -q -- '-flto=thin' "$orig"; then
+        if [[ -f "$orig" ]] && grep -q '^#!' "$orig" && grep -q -- '-flto=thin' "$orig"; then
             if ! sed 's/-flto=thin/-flto=full/g' "$orig" > "$full_orig"; then
                 rm -f "$full_orig"
                 restore_full_lto_clang_wrappers
@@ -683,12 +697,12 @@ if [[ "\$promote" -eq 1 ]]; then
         fi
     done
     if [[ -x "\$full_orig" ]]; then
-        exec "\$full_orig" "\${args[@]}"
+        exec -a "\$0" "\$full_orig" "\${args[@]}"
     fi
     # LTO=0 only suppresses the inner wrapper's injected -flto=thin/-flto-jobs; its sysroot/arch/linker flags are unchanged.
-    LTO=0 exec "\$orig" "\${args[@]}" -flto=full
+    LTO=0 exec -a "\$0" "\$orig" "\${args[@]}" -flto=full
 fi
-exec "\$orig" "\$@"
+exec -a "\$0" "\$orig" "\$@"
 WRAPPER_EOF
         chmod +x "$path"
     done
@@ -707,6 +721,23 @@ WRAPPER_EOF
             echo "ERROR: Full-LTO promotion probe for $CROSS_CLANG still contains -flto=thin; disabling C Full LTO." >&2
             restore_full_lto_clang_wrappers
             return 1
+        fi
+        if [[ -x "${CROSS_CLANG}++" ]]; then
+            if ! lto_probe_output="$(FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 "${CROSS_CLANG}++" -### -x c++ -c "$BUILD_DIR/.full-lto-preflight/a1.c" 2>&1)"; then
+                echo "ERROR: Full-LTO promotion probe failed for ${CROSS_CLANG}++; disabling C Full LTO." >&2
+                restore_full_lto_clang_wrappers
+                return 1
+            fi
+            if [[ "$lto_probe_output" != *"-flto=full"* ]]; then
+                echo "ERROR: Full-LTO promotion probe for ${CROSS_CLANG}++ does not contain -flto=full; disabling C Full LTO." >&2
+                restore_full_lto_clang_wrappers
+                return 1
+            fi
+            if [[ "$lto_probe_output" == *"-flto=thin"* ]]; then
+                echo "ERROR: Full-LTO promotion probe for ${CROSS_CLANG}++ still contains -flto=thin; disabling C Full LTO." >&2
+                restore_full_lto_clang_wrappers
+                return 1
+            fi
         fi
     fi
     FULL_LTO_WRAPPERS_ACTIVE=1
@@ -770,13 +801,18 @@ set -euo pipefail
 parse_args "$@"
 trap on_exit EXIT
 
+mkdir -p "$WORK_DIR" "$WORK_DIR/src" "$WORK_DIR/build64-clang-${GCC_ARCH}" "$WORK_DIR/build64-clang-${GCC_ARCH}/x86_64-w64-mingw32" "$CCACHE_DIR" "$OUT_DIR"
+
+WORK_DIR="$(realpath -m "$WORK_DIR")"
+CCACHE_DIR="$(realpath -m "$CCACHE_DIR")"
+OUT_DIR="$(realpath -m "$OUT_DIR")"
+TOOLCHAIN_DIR="$(realpath -m "$TOOLCHAIN_DIR")"
+
 REPO_DIR="$WORK_DIR/mpv-winbuild-cmake"
 SRC_DIR="$WORK_DIR/src"
 BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"
 MINGW_PREFIX="$BUILD_DIR/x86_64-w64-mingw32"
 RUSTUP_DIR="$WORK_DIR/rustup"
-
-mkdir -p "$WORK_DIR" "$SRC_DIR" "$BUILD_DIR" "$MINGW_PREFIX" "$CCACHE_DIR" "$OUT_DIR"
 
 ensure_host_deps
 

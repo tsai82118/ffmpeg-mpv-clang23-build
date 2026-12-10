@@ -249,8 +249,8 @@ bdir = Path(sys.argv[1])
 new_clang_root = os.path.abspath(sys.argv[2]).rstrip("/")
 new_sysroot = os.path.abspath(sys.argv[3]).rstrip("/")
 if bdir.is_dir():
-    clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=`<>|&])")
-    mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=`<>|&])")
+    clang_root_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/clang_root[^/\s\"':;=,()`<>|&*]*(?=$|[\s\"'/:;,=()`<>|&])")
+    mingw_re = re.compile(r"(?:/[^\s\"':;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"'/:;,=()`<>|&])")
     for p in sorted(bdir.iterdir()):
         if p.is_symlink() or not p.is_file():
             continue

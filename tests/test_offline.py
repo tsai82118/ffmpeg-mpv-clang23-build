@@ -747,7 +747,15 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then', build_ci)
         self.assertIn(".ci-full-${tool}", build_ci)
         self.assertIn("sed 's/-flto=thin/-flto=full/g'", build_ci)
-        self.assertIn(r'exec "\$full_orig"', build_ci)
+        self.assertIn(r'exec -a "\$0" "\$full_orig"', build_ci)
+        self.assertIn(r'exec -a "\$0" "\$orig" "\$@"', build_ci)
+        self.assertIn('FULL_LTO_WRAPPERS_ACTIVE=1\n    for tool in', build_ci)
+        self.assertIn('[[ -L "$path" ]]', build_ci)
+        self.assertIn('link_target_name="$(basename "$(readlink "$path")")"', build_ci)
+        self.assertIn('"${CROSS_CLANG}++" -### -x c++', build_ci)
+        self.assertIn('WORK_DIR="$(realpath -m "$WORK_DIR")"', build_ci)
+        self.assertIn('TOOLCHAIN_DIR="$(realpath -m "$TOOLCHAIN_DIR")"', build_ci)
+        self.assertIn("=()`<>|&]", build_ci)
         self.assertIn(
             'FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 "$CROSS_CLANG" -### -c "$BUILD_DIR/.full-lto-preflight/a1.c" 2>&1',
             build_ci,
@@ -759,7 +767,7 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("#include <stdarg.h>", build_ci)
         self.assertIn("va_start(ap, fmt)", build_ci)
         self.assertIn('LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG"', build_ci)
-        self.assertIn(r'LTO=0 exec "\$orig"', build_ci)
+        self.assertIn(r'LTO=0 exec -a "\$0" "\$orig"', build_ci)
         self.assertIn(r'"\$orig" "\${args[@]}" -flto=full', build_ci)
         self.assertEqual(build_ci.count('FULL_LTO_TIER="off"'), 2)
         self.assertIn(
@@ -814,6 +822,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
                 'PATH="/usr/bin:/tmp/toolchain-out/clang_root_23/bin:$PATH"\n'
                 'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n'
+                'ROOT="$(dirname /tmp/toolchain-out/clang_root_23)"\n'
                 'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
                 f'exec {stale_mingw.as_posix()}/bin/clang "$@"\n'
                 'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
@@ -851,6 +860,7 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
             self.assertIn(f'CLANG_ROOT="{expected_clang}"', rewritten)
             self.assertNotIn(f'CLANG_ROOT="{expected_clang}/"', rewritten)
+            self.assertIn(f'ROOT="$(dirname {expected_clang})"', rewritten)
             self.assertIn(
                 f'PKG_CONFIG_LIBDIR="{expected_mingw}/lib/pkgconfig:{expected_mingw}/share/pkgconfig"',
                 rewritten,
@@ -909,6 +919,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
                 'PATH="/usr/bin:/tmp/toolchain-out/clang_root_23/bin:$PATH"\n'
                 'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n'
+                'ROOT="$(dirname /tmp/toolchain-out/clang_root_23)"\n'
                 'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
                 'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
                 'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n'
@@ -946,6 +957,7 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn(f"exec {expected_clang}/bin/clang", rewritten)
             self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
             self.assertIn(f'CLANG_ROOT="{expected_clang}"', rewritten)
+            self.assertIn(f'ROOT="$(dirname {expected_clang})"', rewritten)
             self.assertIn(
                 f'PKG_CONFIG_LIBDIR="{expected_sysroot}/lib/pkgconfig:{expected_sysroot}/share/pkgconfig"',
                 rewritten,
@@ -983,6 +995,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n'
                 'PKG_CONFIG_LIBDIR="/opt/toolchain/sysroot-x86-64/lib/pkgconfig:/opt/toolchain/sysroot-x86-64/share/pkgconfig"\n'
                 'PATH="/usr/bin:/opt/toolchain/clang_root_23/bin:$PATH"\n'
+                'ROOT="$(dirname /opt/toolchain/clang_root_23)"\n'
                 'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n',
                 encoding="utf-8",
                 newline="\n",
@@ -1020,11 +1033,165 @@ class OfflineSuiteTests(unittest.TestCase):
                 rewritten,
             )
             self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
+            self.assertIn(f'ROOT="$(dirname {expected_clang})"', rewritten)
             self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
             self.assertNotIn("/opt/toolchain/", rewritten)
             self.assertEqual(elf_file.read_bytes(), elf_bytes)
             if link is not None:
                 self.assertEqual(os.readlink(link), "clang")
+
+    def test_install_full_lto_wrappers_alias_skip_and_argv0_preservation(self) -> None:
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        else:
+            bash_bin = shutil.which("bash")
+        if bash_bin is None:
+            self.skipTest("install_full_lto_clang_wrappers runtime test requires a POSIX or Git Bash runtime")
+        try:
+            bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"Bash runtime cannot be started in this environment: {exc}")
+        if bash_probe.returncode != 0:
+            self.skipTest(f"Bash runtime is restricted in this environment: {bash_probe.stderr.strip()}")
+
+        script = r"""
+          to_posix_path() {
+            if command -v cygpath >/dev/null 2>&1; then
+              cygpath -u "$1"
+            else
+              printf '%s' "$1"
+            fi
+          }
+          TEST_REPO="$(to_posix_path "$TEST_REPO")"
+          TEST_CLANG_ROOT="$(to_posix_path "$TEST_CLANG_ROOT")"
+          TEST_BUILD_DIR="$(to_posix_path "$TEST_BUILD_DIR")"
+          cat > "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-clang" <<'MOCK_SCRIPT_EOF'
+#!/bin/bash
+flags=""
+if [ "$LTO" != "0" ]; then flags="-flto=thin"; fi
+echo "ARGV0=$0 FLAGS=$flags ARGS=$*"
+MOCK_SCRIPT_EOF
+          chmod +x "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+          ln -sfn x86_64-w64-mingw32-clang "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-clang++"
+          ln -sfn x86_64-w64-mingw32-clang "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-gcc"
+          ln -sfn x86_64-w64-mingw32-clang++ "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-g++"
+          ln -sfn x86_64-w64-mingw32-clang++ "$TEST_CLANG_ROOT/bin/x86_64-w64-mingw32-c++"
+          source "$TEST_REPO/scripts/build-ci.sh"
+          CLANG_ROOT="$TEST_CLANG_ROOT"
+          BUILD_DIR="$TEST_BUILD_DIR"
+          CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+          install_full_lto_clang_wrappers || { echo PHASEA_INSTALL_FAIL; exit 3; }
+          echo PHASEA_INSTALL_OK
+          if [[ -f "$CLANG_ROOT/bin/.ci-full-x86_64-w64-mingw32-clang" ]]; then echo FULL_EXISTS; else echo FULL_MISSING; fi
+          echo ---phaseA clang promote---
+          FULL_LTO_PROMOTE=1 "$CLANG_ROOT/bin/x86_64-w64-mingw32-clang" -c foo.c
+          restore_full_lto_clang_wrappers
+          MOCK_CC=""
+          for cand in cc gcc clang; do
+            if command -v "$cand" >/dev/null 2>&1; then MOCK_CC="$cand"; break; fi
+          done
+          if [[ -z "$MOCK_CC" ]]; then echo SKIP_NO_CC; exit 0; fi
+          cat > "$TEST_BUILD_DIR/mock.c" <<'MOCK_C_EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    const char *lto = getenv("LTO");
+    printf("ARGV0=%s FLAGS=%s ARGS=", argv[0], (lto && strcmp(lto, "0") == 0) ? "(none)" : "-flto=thin");
+    for (int i = 1; i < argc; i++) {
+        printf("%s%s", i > 1 ? " " : "", argv[i]);
+    }
+    printf("\n");
+    return 0;
+}
+MOCK_C_EOF
+          "$MOCK_CC" -O2 -o "$CLANG_ROOT/bin/x86_64-w64-mingw32-clang" "$TEST_BUILD_DIR/mock.c" || { echo MOCK_COMPILE_FAIL; exit 4; }
+          chmod +x "$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+          ln -sfn x86_64-w64-mingw32-clang "$CLANG_ROOT/bin/x86_64-w64-mingw32-clang++"
+          ln -sfn x86_64-w64-mingw32-clang "$CLANG_ROOT/bin/x86_64-w64-mingw32-gcc"
+          ln -sfn x86_64-w64-mingw32-clang++ "$CLANG_ROOT/bin/x86_64-w64-mingw32-g++"
+          ln -sfn x86_64-w64-mingw32-clang++ "$CLANG_ROOT/bin/x86_64-w64-mingw32-c++"
+          install_full_lto_clang_wrappers || { echo PHASEB_INSTALL_FAIL; exit 3; }
+          echo PHASEB_INSTALL_OK
+          echo ---phaseB clangpp promote---
+          FULL_LTO_PROMOTE=1 "$CLANG_ROOT/bin/x86_64-w64-mingw32-clang++" -c foo.cpp
+          echo ---phaseB gcc no promote---
+          "$CLANG_ROOT/bin/x86_64-w64-mingw32-gcc" -c foo.c
+          restore_full_lto_clang_wrappers
+          for alias in x86_64-w64-mingw32-clang++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-c++; do
+            if [[ -L "$CLANG_ROOT/bin/$alias" ]]; then
+              echo "LINK $alias symlink $(readlink "$CLANG_ROOT/bin/$alias")"
+            else
+              echo "LINK $alias regular"
+            fi
+          done
+          leftovers="$(find "$CLANG_ROOT/bin" \( -name '.ci-orig-*' -o -name '.ci-full-*' \) | wc -l | tr -d ' ')"
+          echo "LEFTOVERS=$leftovers"
+          echo DONE
+        """
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(parents=True)
+            build_dir = root / "build"
+            preflight_dir = build_dir / ".full-lto-preflight"
+            preflight_dir.mkdir(parents=True)
+            (preflight_dir / "a1.c").write_text("int main(void) { return 0; }\n", encoding="utf-8", newline="\n")
+            env = os.environ.copy()
+            env.update(
+                {
+                    "TEST_REPO": str(REPO_ROOT),
+                    "TEST_CLANG_ROOT": str(root),
+                    "TEST_BUILD_DIR": str(build_dir),
+                }
+            )
+            result = subprocess.run(
+                [bash_bin, "-c", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=120,
+            )
+            if "SKIP_NO_CC" in result.stdout:
+                self.skipTest("no C compiler available to build the argv0 mock")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PHASEA_INSTALL_OK", result.stdout)
+            self.assertIn("FULL_EXISTS", result.stdout)
+            self.assertIn("PHASEB_INSTALL_OK", result.stdout)
+            self.assertIn("LEFTOVERS=0", result.stdout)
+            lines = result.stdout.splitlines()
+            clangpp_line = next(line for line in lines if "foo.cpp" in line)
+            clangpp_argv0 = clangpp_line.split(" FLAGS=")[0]
+            self.assertIn("x86_64-w64-mingw32-clang++", clangpp_argv0)
+            self.assertIn("-flto=full", clangpp_line)
+            self.assertNotIn("-flto=thin", clangpp_line)
+            foo_c_lines = [line for line in lines if "foo.c" in line and "foo.cpp" not in line]
+            self.assertGreaterEqual(len(foo_c_lines), 2)
+            gcc_line = foo_c_lines[-1]
+            gcc_argv0 = gcc_line.split(" FLAGS=")[0]
+            self.assertIn("x86_64-w64-mingw32-gcc", gcc_argv0)
+            self.assertIn("-flto=thin", gcc_line)
+            clang_path = bin_dir / "x86_64-w64-mingw32-clang"
+            self.assertIn(b"-flto=thin", clang_path.read_bytes())
+            leftovers = sorted(bin_dir.glob(".ci-orig-*")) + sorted(bin_dir.glob(".ci-full-*"))
+            self.assertEqual(leftovers, [])
+            expected_links = {
+                "x86_64-w64-mingw32-clang++": "x86_64-w64-mingw32-clang",
+                "x86_64-w64-mingw32-gcc": "x86_64-w64-mingw32-clang",
+                "x86_64-w64-mingw32-g++": "x86_64-w64-mingw32-clang++",
+                "x86_64-w64-mingw32-c++": "x86_64-w64-mingw32-clang++",
+            }
+            if os.name == "posix":
+                for name, target in expected_links.items():
+                    link_path = bin_dir / name
+                    self.assertTrue(link_path.is_symlink(), f"alias is not a symlink: {name}")
+                    self.assertEqual(os.readlink(link_path), target)
+                    self.assertIn(f"LINK {name} symlink {target}", result.stdout)
+            else:
+                for name in expected_links:
+                    self.assertTrue((bin_dir / name).is_file(), f"alias file missing after restore: {name}")
 
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [
@@ -1799,6 +1966,8 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("find /tmp/ccache -type f -size +0c 2>/dev/null -print -quit", daily_yml)
         self.assertIn("find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' -print -quit", daily_yml)
         self.assertNotIn("| head -n1", daily_yml)
+        self.assertIn('- "off"', daily_yml)
+        self.assertNotRegex(daily_yml, r"(?m)^\s+- off$")
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
     def test_toolchain_2026_12_09_checksum_snapshot(self) -> None:

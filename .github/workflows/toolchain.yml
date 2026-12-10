@@ -164,8 +164,8 @@ jobs:
               new_clang_root = os.path.abspath(os.path.dirname(bin_dir))
               sysroot_base = os.path.abspath(os.path.join(new_clang_root, ".."))
               # \x27 above avoids a literal single quote terminating the shell python3 -c string.
-              clang_root_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/clang_root[^/\s\"\x27:;=,()`<>|&*]*(?=$|[\s\"\x27/:;,=`<>|&])")
-              mingw_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"\x27/:;,=`<>|&])")
+              clang_root_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/clang_root[^/\s\"\x27:;=,()`<>|&*]*(?=$|[\s\"\x27/:;,=()`<>|&])")
+              mingw_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"\x27/:;,=()`<>|&])")
               fixed_wrappers = 0
               for name in sorted(os.listdir(bin_dir)):
                   p = os.path.join(bin_dir, name)

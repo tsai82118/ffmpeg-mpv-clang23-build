@@ -32,7 +32,7 @@ on:
         type: choice
         options:
           - auto
-          - off
+          - "off"
           - "0"
           - "1"
           - "2"
