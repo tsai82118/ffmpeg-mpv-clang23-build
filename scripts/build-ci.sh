@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 GCC_ARCH="${GCC_ARCH:-x86-64-v3}"
 LICENSE="${LICENSE:-gpl}"
 FFMPEG_REF="${FFMPEG_REF:-master}"
+FFMPEG_COMMIT="${FFMPEG_COMMIT:-}"
 X265_12BIT="${X265_12BIT:-1}"
 ENABLE_VMAF="${ENABLE_VMAF:-1}"
 ENABLE_WAVE3="${ENABLE_WAVE3:-1}"
@@ -35,6 +36,9 @@ REPO_SHA="${REPO_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo u
 PINNED_RECIPE_COMMIT="${PINNED_RECIPE_COMMIT:-}"
 PREBUILT_SHADERS_DIR="${PREBUILT_SHADERS_DIR:-}"
 TOOLCHAIN_DIGEST="${TOOLCHAIN_DIGEST:-}"
+HOST_UID="${HOST_UID:-}"
+HOST_GID="${HOST_GID:-}"
+BUILD_INCREMENTAL_OK=0
 HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
 
@@ -50,6 +54,7 @@ Options:
   --arch <x86-64|x86-64-v3>   Target CPU ISA                        [x86-64-v3]
   --license <gpl|nonfree>     License variant (default: gpl)        [gpl]
   --ffmpeg-ref <ref>          FFmpeg branch, tag, or commit         [master]
+  --ffmpeg-commit <sha40>     Pin FFmpeg to a resolved full commit  [none]
   --toolchain-digest <digest>  Immutable toolchain image digest      [from environment]
   --prebuilt-shaders-dir <d>  Pre-staged curated shader dir         [none]
   --x265-12bit                Enable x265 8+10+12-bit multilib      [enabled]
@@ -103,6 +108,7 @@ parse_args() {
             --arch) GCC_ARCH="$2"; shift 2 ;;
             --license) LICENSE="$2"; shift 2 ;;
             --ffmpeg-ref) FFMPEG_REF="$2"; shift 2 ;;
+            --ffmpeg-commit) FFMPEG_COMMIT="$2"; shift 2 ;;
             --prebuilt-shaders-dir) PREBUILT_SHADERS_DIR="$2"; shift 2 ;;
             --x265-12bit) X265_12BIT=1; shift ;;
             --no-x265-12bit) X265_12BIT=0; shift ;;
@@ -148,6 +154,11 @@ parse_args() {
 
     validate_ffmpeg_ref "$FFMPEG_REF"
 
+    if [[ -n "$FFMPEG_COMMIT" ]] && [[ ! "$FFMPEG_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: Invalid --ffmpeg-commit (expected 40 lowercase hex characters)." >&2
+        return 2
+    fi
+
     for jobs_value in "$JOBS" "$USER_TOP_JOBS_OVERRIDE" "$USER_LTO_JOBS_OVERRIDE" "$USER_CARGO_JOBS_OVERRIDE" "$USER_CARGO_JOBS_ENV"; do
         if [[ -n "$jobs_value" && ! "$jobs_value" =~ ^[1-9][0-9]*$ ]]; then
             echo "ERROR: Job counts must be positive decimal integers (got '$jobs_value')." >&2
@@ -181,17 +192,44 @@ else
     stop_ci_heartbeat() { :; }
 fi
 
+fix_host_ownership() {
+    [[ "$(id -u)" -eq 0 ]] || return 0
+    local dir target_uid target_gid stat_uid stat_gid
+    for dir in "$OUT_DIR" "$CCACHE_DIR"; do
+        [[ -d "$dir" ]] || continue
+        target_uid=""
+        target_gid=""
+        if [[ "$HOST_UID" =~ ^[0-9]+$ && "$HOST_GID" =~ ^[0-9]+$ ]] \
+            && [[ "$HOST_UID:$HOST_GID" != "0:0" ]]; then
+            target_uid="$HOST_UID"
+            target_gid="$HOST_GID"
+        else
+            stat_uid="$(stat -c '%u' "$dir" 2>/dev/null || true)"
+            stat_gid="$(stat -c '%g' "$dir" 2>/dev/null || true)"
+            if [[ "$stat_uid" =~ ^[0-9]+$ && "$stat_gid" =~ ^[0-9]+$ ]] \
+                && [[ "$stat_uid:$stat_gid" != "0:0" ]]; then
+                target_uid="$stat_uid"
+                target_gid="$stat_gid"
+            fi
+        fi
+        if [[ -n "$target_uid" && -n "$target_gid" ]]; then
+            chown -R "${target_uid}:${target_gid}" "$dir" || true
+            chmod -R u+rwX,go+rX,go-w "$dir" || true
+        fi
+    done
+}
+
 on_exit() {
     stop_ci_heartbeat
     restore_full_lto_clang_wrappers
-    chmod -R a+rwX "$OUT_DIR" "$CCACHE_DIR" 2>/dev/null || true
+    fix_host_ownership
 }
 
 log() { printf '\n==> [ci:%s:%s] %s\n' "$LICENSE" "$GCC_ARCH" "$*"; }
 
 relocate_clang_symlinks() {
     local bin_dir="$1"
-    python3 - "$bin_dir" <<'FIXSYM'
+    CLANG_ROOT="${CLANG_ROOT:-}" MINGW_PREFIX="${MINGW_PREFIX:-}" python3 - "$bin_dir" <<'FIXSYM'
 import os
 import re
 import shutil
@@ -225,6 +263,38 @@ if pkgconf_bin:
         elif not wp.exists():
             wp.symlink_to(pkgconf_bin)
             fixed += 1
+
+new_clang_root = (os.environ.get("CLANG_ROOT") or str(bdir.parent)).rstrip("/")
+new_mingw_prefix = (os.environ.get("MINGW_PREFIX") or "").rstrip("/")
+clang_root_re = re.compile(r"/[^\s\"']*/clang_root[^/\"'\s]*/")
+mingw_re = re.compile(r"/[^\s\"']*/x86_64-w64-mingw32(?=$|[\s\"'/:;])")
+for p in sorted(bdir.iterdir()):
+    if p.is_symlink() or not p.is_file():
+        continue
+    try:
+        mode = p.stat().st_mode
+    except OSError:
+        continue
+    if os.name == "posix" and not mode & 0o111:
+        continue
+    data = p.read_bytes()
+    if data.startswith(b"\x7fELF"):
+        continue
+    if not data.startswith(b"#!"):
+        continue
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        continue
+    new_text = clang_root_re.sub(lambda m: f"{new_clang_root}/", text)
+    if new_mingw_prefix:
+        def _mingw_repl(m, _prefix=new_mingw_prefix):
+            return m.group(0) if Path(m.group(0)).exists() else _prefix
+        new_text = mingw_re.sub(_mingw_repl, new_text)
+    if new_text != text:
+        p.write_bytes(new_text.encode("utf-8"))
+        os.chmod(p, mode & 0o7777)
+        fixed += 1
 
 if fixed:
     print(f"  [ci] Relocated/repaired {fixed} toolchain symlink(s) in {bdir}")
@@ -432,7 +502,7 @@ copy_exe() {
     local dst="$2"
     shift 2
     local stamp="${BUILD_START_STAMP:-${BUILD_DIR:-}/.build-start-stamp}"
-    local candidate resolved allowed root root_real dir tier
+    local candidate resolved allowed root root_real dir tier freshness
     local found=""
     local search_dirs=()
     local candidates=()
@@ -450,59 +520,61 @@ copy_exe() {
         return 2
     fi
 
-    for tier in install build; do
-        candidates=()
-        if [[ "$tier" == "install" ]]; then
-            search_dirs=("$MINGW_PREFIX/bin")
-        else
-            search_dirs=("$@")
-        fi
-
-        for dir in "${search_dirs[@]}"; do
-            if [[ "$tier" == "build" && "$dir" == "$MINGW_PREFIX/bin" ]]; then
-                continue
-            fi
-            candidate="$dir/$name"
-            if [[ ! -f "$candidate" ]]; then
-                continue
+    for freshness in fresh existing; do
+        [[ "$freshness" != "existing" || "$BUILD_INCREMENTAL_OK" == "1" ]] || break
+        for tier in install build; do
+            candidates=()
+            if [[ "$tier" == "install" ]]; then
+                search_dirs=("$MINGW_PREFIX/bin")
+            else
+                search_dirs=("$@")
             fi
 
-            resolved="$(realpath -e -- "$candidate" 2>/dev/null)" || {
-                echo "ERROR: Could not resolve executable candidate: $candidate" >&2
-                return 2
-            }
-            allowed=0
-            for root in "$BUILD_DIR" "$MINGW_PREFIX"; do
-                root_real="$(realpath -e -- "$root" 2>/dev/null)" || continue
-                if [[ "$resolved" == "$root_real"/* ]]; then
-                    allowed=1
-                    break
+            for dir in "${search_dirs[@]}"; do
+                if [[ "$tier" == "build" && "$dir" == "$MINGW_PREFIX/bin" ]]; then
+                    continue
                 fi
-            done
-            if [[ "$allowed" -ne 1 ]]; then
-                echo "ERROR: Executable candidate is outside this build/install tree: $candidate -> $resolved" >&2
-                return 2
-            fi
-            if [[ ! "$resolved" -nt "$stamp" ]]; then
-                continue
-            fi
-            candidates+=("$resolved")
-        done
-
-        if [[ "${#candidates[@]}" -gt 0 ]]; then
-            found="${candidates[0]}"
-            for candidate in "${candidates[@]:1}"; do
-                if ! cmp -s -- "$found" "$candidate"; then
-                    echo "ERROR: Conflicting fresh $name candidates found in $tier tier: $found and $candidate" >&2
+                candidate="$dir/$name"
+                [[ -f "$candidate" ]] || continue
+                resolved="$(realpath -e -- "$candidate" 2>/dev/null)" || {
+                    echo "ERROR: Could not resolve executable candidate: $candidate" >&2
+                    return 2
+                }
+                allowed=0
+                for root in "$BUILD_DIR" "$MINGW_PREFIX"; do
+                    root_real="$(realpath -e -- "$root" 2>/dev/null)" || continue
+                    if [[ "$resolved" == "$root_real"/* ]]; then
+                        allowed=1
+                        break
+                    fi
+                done
+                if [[ "$allowed" -ne 1 ]]; then
+                    echo "ERROR: Executable candidate is outside this build/install tree: $candidate -> $resolved" >&2
                     return 2
                 fi
+                if [[ "$freshness" == "fresh" ]]; then
+                    [[ "$resolved" -nt "$stamp" ]] || continue
+                else
+                    [[ ! "$resolved" -nt "$stamp" ]] || continue
+                fi
+                candidates+=("$resolved")
             done
-            break
-        fi
+
+            if [[ "${#candidates[@]}" -gt 0 ]]; then
+                found="${candidates[0]}"
+                for candidate in "${candidates[@]:1}"; do
+                    if ! cmp -s -- "$found" "$candidate"; then
+                        echo "ERROR: Conflicting $freshness $name candidates found in $tier tier: $found and $candidate" >&2
+                        return 2
+                    fi
+                done
+                break 2
+            fi
+        done
     done
 
     if [[ -z "$found" ]]; then
-        echo "ERROR: No fresh $name candidate newer than $stamp in the explicit build/install locations." >&2
+        echo "ERROR: No fresh $name candidate newer than $stamp in the explicit build/install locations (BUILD_INCREMENTAL_OK=$BUILD_INCREMENTAL_OK)." >&2
         return 1
     fi
 
@@ -602,14 +674,14 @@ extern int full_lto_a1(char *);
 extern int full_lto_a2(char *);
 int main(void) { char out[16] = {0}; return full_lto_a1(out) < 0 || full_lto_a2(out) < 0; }
 FULL_LTO_B
-    if ! "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a1.c" -o "$test_dir/a1.o" \
-        || ! "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a2.c" -o "$test_dir/a2.o" \
-        || ! "$CROSS_CLANG" -O3 -mguard=cf -flto=thin -ffunction-sections -fdata-sections -c "$test_dir/b.c" -o "$test_dir/b.o"; then
+    if ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a1.c" -o "$test_dir/a1.o" \
+        || ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full -ffunction-sections -fdata-sections -c "$test_dir/a2.c" -o "$test_dir/a2.o" \
+        || ! CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=thin -ffunction-sections -fdata-sections -c "$test_dir/b.c" -o "$test_dir/b.o"; then
         return 1
     fi
-    "$CROSS_CLANG" -O3 -mguard=cf -flto=full \
+    CCACHE_DISABLE=1 "$CROSS_CLANG" -O3 -mguard=cf -flto=full \
         -Wl,--guard-cf -Wl,--gc-sections -Wl,--icf=safe \
-        -Wl,-Xlink=-opt:lldlto=3 -Wl,-Xlink=-opt:lldltocgo=3 \
+        -Wl,-Xlink=-opt:lldlto=3 -Wl,-Xlink=-opt:lldltocgo=3 -Wl,-Xlink=-opt:lldltopartitions=1 \
         "$test_dir/a1.o" "$test_dir/a2.o" "$test_dir/b.o" -o "$test_dir/full-lto-preflight.exe"
 }
 
@@ -659,6 +731,10 @@ PROFILE_SHELL="$(python3 "$REPO_ROOT/scripts/detect_vm_resources.py" "${PROFILE_
     exit 1
 }
 eval "$PROFILE_SHELL"
+if [[ ! "${AUTO_FULL_LTO_PARTITIONS:-}" =~ ^(0|1)$ ]]; then
+    echo "ERROR: AUTO_FULL_LTO_PARTITIONS must be 0 or 1 (LLD COFF SplitModule conflicts with MinGW-w64 UCRT vsprintf above 1)." >&2
+    exit 2
+fi
 TOP_NINJA_JOBS="${USER_TOP_JOBS_OVERRIDE:-$AUTO_TOP_NINJA_JOBS}"
 SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-$AUTO_SUB_MAKEJOBS}"
 THINLTO_JOBS="${USER_LTO_JOBS_OVERRIDE:-$AUTO_THINLTO_JOBS}"
@@ -776,30 +852,27 @@ relocate_clang_symlinks "$CLANG_ROOT/bin"
 
 HOST_CLANG="$CLANG_ROOT/bin/clang"
 CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
-for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
-    if [[ ! -x "$compiler" ]]; then
-        echo "ERROR: Missing Clang compiler: $compiler" >&2
-        exit 1
-    fi
-done
-for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
-    if ! "$compiler" --version 2>&1 | python3 -c '
+if [[ ! -x "$HOST_CLANG" ]]; then
+    echo "ERROR: Missing Clang compiler: $HOST_CLANG" >&2
+    exit 1
+fi
+if ! CCACHE_DISABLE=1 "$HOST_CLANG" --version 2>&1 | python3 -c '
 import re, sys
 expected = sys.argv[1]
 text = sys.stdin.read()
 m = re.search(r"\bclang version\s+(\d+)", text)
 if not m:
-    print("ERROR: Could not parse Clang version output", file=sys.stderr)
+    preview = "\n".join(text.splitlines()[:20]) or "<empty output>"
+    print(f"ERROR: Could not parse Clang version output:\n{preview}", file=sys.stderr)
     raise SystemExit(1)
 if m.group(1) != expected:
     print(f"ERROR: Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
     raise SystemExit(1)
 print(f"Clang major version verified: {m.group(1)}")
 ' "$CLANG_VER"; then
-        echo "ERROR: Failed to validate $compiler version." >&2
-        exit 1
-    fi
-done
+    echo "ERROR: Failed to validate $HOST_CLANG version." >&2
+    exit 1
+fi
 
 # Verify prebuilt toolchain completeness before touching packages
 if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
@@ -826,22 +899,6 @@ if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" || ! -x "$RUSTUP_DIR/.cargo/bin/rustc"
     exit 1
 fi
 
-if [[ "$FULL_LTO_TIER" != "off" ]]; then
-    if [[ -w "$CLANG_ROOT/bin" ]]; then
-        log "Running hybrid Full LTO preflight (tier=$FULL_LTO_TIER, partitions=$FULL_LTO_PARTITIONS)"
-        if preflight_hybrid_full_lto && install_full_lto_clang_wrappers; then
-            log "Hybrid Full LTO preflight passed; compiler wrappers are active"
-        else
-            echo "WARNING: Hybrid Full LTO preflight or wrapper installation failed; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
-            restore_full_lto_clang_wrappers
-            ACTIVE_FULL_LTO_C_PKGS=""
-        fi
-    else
-        echo "WARNING: CLANG_ROOT/bin is read-only; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
-        ACTIVE_FULL_LTO_C_PKGS=""
-    fi
-fi
-
 if [[ -f "$REPO_DIR/toolchain/rustup.cmake" ]]; then
     cat > "$REPO_DIR/toolchain/rustup.cmake" <<'RUSTUP_NOOP_EOF'
 ExternalProject_Add(rustup
@@ -863,6 +920,9 @@ log "Using prebuilt LLVM/Clang: $("$CLANG_ROOT/bin/clang" --version | head -n1)"
 # Apply all 5 overlays cleanly in dependency order
 log "Applying Wave 1+1b + Wave 2 + Compat + VMAF + Wave 3 overlays (license=$LICENSE, ffmpeg_ref=$FFMPEG_REF)"
 OVERLAY_ARGS=(--repo "$REPO_DIR" --license "$LICENSE" --ffmpeg-ref "$FFMPEG_REF")
+if [[ -n "$FFMPEG_COMMIT" ]]; then
+    OVERLAY_ARGS+=(--ffmpeg-commit "$FFMPEG_COMMIT")
+fi
 if [[ "$X265_12BIT" -eq 1 ]]; then
     OVERLAY_ARGS+=(--x265-12bit)
 fi
@@ -920,6 +980,10 @@ if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
         LLD_FLAGS+=" --thinlto-jobs=$THINLTO_JOBS --thinlto-cache-dir=$THINLTO_CACHE_DIR"
     fi
 fi
+if [[ "$FULL_LTO_TIER" != "off" && "$FULL_LTO_PARTITIONS" == "1" ]]; then
+    # MinGW-w64 UCRT's vsprintf must not be split across LLD COFF Full LTO partitions.
+    LLD_FLAGS+=" -Xlink=-opt:lldltopartitions=1"
+fi
 if [[ "$AUTO_USE_MIMALLOC" -eq 1 ]]; then
     if [[ -f "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2" ]]; then
         CMAKE_EXTRA+=("-DMALLOC=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2")
@@ -948,17 +1012,57 @@ cmake -G Ninja \
     -DCCACHE_DIR="$CCACHE_DIR" \
     "${CMAKE_EXTRA[@]}"
 
-if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]] && ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | grep -Eq '^llvm-wrapper(:|[[:space:]])'; then
-    log "Building llvm-wrapper target before package builds"
+if ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | grep -Eq '^llvm-wrapper(:|[[:space:]])'; then
+    log "Building llvm-wrapper target to generate live cross-compiler wrappers"
     ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
-    if ! full_lto_wrappers_installed; then
-        log "llvm-wrapper replaced compiler wrappers; reinstalling Full LTO promotion wrappers"
-        if ! install_full_lto_clang_wrappers; then
-            echo "WARNING: Could not restore Full LTO wrappers after llvm-wrapper; disabling C Full LTO." >&2
+fi
+relocate_clang_symlinks "$CLANG_ROOT/bin"
+
+for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
+    if [[ ! -x "$compiler" ]]; then
+        echo "ERROR: Missing Clang compiler: $compiler" >&2
+        exit 1
+    fi
+done
+for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
+    if ! CCACHE_DISABLE=1 "$compiler" --version 2>&1 | python3 -c '
+import re, sys
+expected = sys.argv[1]
+text = sys.stdin.read()
+m = re.search(r"\bclang version\s+(\d+)", text)
+if not m:
+    preview = "\n".join(text.splitlines()[:20]) or "<empty output>"
+    print(f"ERROR: Could not parse Clang version output:\n{preview}", file=sys.stderr)
+    raise SystemExit(1)
+if m.group(1) != expected:
+    print(f"ERROR: Clang major version {m.group(1)} does not match CLANG_VER {expected}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"Clang major version verified: {m.group(1)}")
+' "$CLANG_VER"; then
+        echo "ERROR: Failed to validate $compiler version." >&2
+        exit 1
+    fi
+done
+
+if [[ "$FULL_LTO_TIER" != "off" ]]; then
+    if [[ -w "$CLANG_ROOT/bin" ]]; then
+        log "Running hybrid Full LTO preflight (tier=$FULL_LTO_TIER, partitions=$FULL_LTO_PARTITIONS)"
+        if preflight_hybrid_full_lto && install_full_lto_clang_wrappers; then
+            log "Hybrid Full LTO preflight passed; compiler wrappers are active"
+        else
+            echo "WARNING: Hybrid Full LTO preflight or wrapper installation failed; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
+            restore_full_lto_clang_wrappers
             ACTIVE_FULL_LTO_C_PKGS=""
             python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
                 --c-pkgs "" --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
+            cmake -B "$BUILD_DIR" -S "$REPO_DIR"
         fi
+    else
+        echo "WARNING: CLANG_ROOT/bin is read-only; disabling C Full LTO and continuing with ThinLTO. Rust package Full LTO remains eligible." >&2
+        ACTIVE_FULL_LTO_C_PKGS=""
+        python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
+            --c-pkgs "" --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
+        cmake -B "$BUILD_DIR" -S "$REPO_DIR"
     fi
 fi
 
@@ -975,9 +1079,35 @@ if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; the
     dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
     exit 1
 fi
+BUILD_INCREMENTAL_OK=1
 stop_ci_heartbeat
 cleanup_thinlto_cache
 CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
+
+ACTUAL_FFMPEG_HEAD=""
+FFMPEG_SRC_DIR=""
+for candidate in "$SRC_DIR/ffmpeg" "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg"; do
+    if [[ -d "$candidate" ]] && git -C "$candidate" rev-parse --git-dir >/dev/null 2>&1; then
+        FFMPEG_SRC_DIR="$candidate"
+        break
+    fi
+done
+if [[ -n "$FFMPEG_SRC_DIR" ]]; then
+    if ! ACTUAL_FFMPEG_HEAD="$(git -C "$FFMPEG_SRC_DIR" rev-parse HEAD)"; then
+        echo "ERROR: Could not resolve HEAD in the built FFmpeg source checkout: $FFMPEG_SRC_DIR." >&2
+        exit 1
+    fi
+fi
+if [[ -n "$FFMPEG_COMMIT" ]]; then
+    if [[ ! "$ACTUAL_FFMPEG_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: Could not read a full FFmpeg git commit from the built source checkout." >&2
+        exit 1
+    fi
+    if [[ "$ACTUAL_FFMPEG_HEAD" != "$FFMPEG_COMMIT" ]]; then
+        echo "ERROR: Built FFmpeg commit mismatch: expected $FFMPEG_COMMIT, got $ACTUAL_FFMPEG_HEAD ($FFMPEG_SRC_DIR)." >&2
+        exit 1
+    fi
+fi
 
 # Snapshot exact upstream revisions
 REVISIONS_JSON="$WORK_DIR/revisions.json"
@@ -986,6 +1116,7 @@ python3 "$REPO_ROOT/scripts/check_updates.py" \
     --repo-sha "$REPO_SHA" \
     --repo-url "$REPO_URL" \
     --ffmpeg-ref "$FFMPEG_REF" \
+    --ffmpeg-commit "${ACTUAL_FFMPEG_HEAD:-$FFMPEG_COMMIT}" \
     --recipe-commit "$RECIPE_COMMIT" \
     --toolchain-digest "$TOOLCHAIN_DIGEST"
 
@@ -1146,6 +1277,9 @@ VERIFY_COMMON_FFMPEG=(
     --opt-profile "$OPT_PROFILE_DESC"
     --allow-opencl
 )
+if [[ -n "${ACTUAL_FFMPEG_HEAD:-$FFMPEG_COMMIT}" ]]; then
+    VERIFY_COMMON_FFMPEG+=(--ffmpeg-commit "${ACTUAL_FFMPEG_HEAD:-$FFMPEG_COMMIT}")
+fi
 if [[ -f "$FFMPEG_CONFIG_MAK" ]]; then
     VERIFY_COMMON_FFMPEG+=(--config-mak "$FFMPEG_CONFIG_MAK")
 fi
@@ -1185,6 +1319,9 @@ VERIFY_COMMON_MPV=(
     --full-lto-rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
     --opt-profile "$OPT_PROFILE_DESC"
 )
+if [[ -n "${ACTUAL_FFMPEG_HEAD:-$FFMPEG_COMMIT}" ]]; then
+    VERIFY_COMMON_MPV+=(--ffmpeg-commit "${ACTUAL_FFMPEG_HEAD:-$FFMPEG_COMMIT}")
+fi
 if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     VERIFY_COMMON_MPV+=(--smoke)
 fi

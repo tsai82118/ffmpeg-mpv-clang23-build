@@ -59,6 +59,7 @@ jobs:
       matrix: ${{ steps.eval.outputs.matrix }}
       summary: ${{ steps.eval.outputs.summary }}
       ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
+      ffmpeg_commit: ${{ steps.eval.outputs.ffmpeg_commit }}
       recipe_commit: ${{ steps.eval.outputs.recipe_commit }}
       toolchain_digest: ${{ steps.eval.outputs.toolchain_digest }}
     steps:
@@ -222,18 +223,23 @@ jobs:
           EXPORT_STAMP="$STAMP" \
           EXPORT_MATRIX="$MATRIX_JSON" \
           EXPORT_FFMPEG_REF="$FFMPEG_REF" \
+          EXPORT_FFMPEG_COMMIT="$(python3 -c 'import json; print(json.load(open("/tmp/check.json", encoding="utf-8")).get("ffmpeg_commit", ""))')" \
           EXPORT_RECIPE_COMMIT="$RECIPE_COMMIT" \
           EXPORT_TOOLCHAIN_DIGEST="$TOOLCHAIN_DIGEST" \
           EXPORT_SUMMARY="$SUMMARY" \
           python3 - <<'PY_OUT'
-          import os, secrets, sys
+          import os, re, secrets, sys
 
           out_path = os.environ["GITHUB_OUTPUT"]
+          if os.environ["EXPORT_SHOULD_BUILD"] == "true" and not re.fullmatch(r"[0-9a-f]{40}", os.environ["EXPORT_FFMPEG_COMMIT"]):
+              print("ERROR: should_build=true requires a full resolved ffmpeg_commit SHA", file=sys.stderr)
+              sys.exit(2)
           single_fields = {
               "should_build": os.environ["EXPORT_SHOULD_BUILD"],
               "stamp": os.environ["EXPORT_STAMP"],
               "matrix": os.environ["EXPORT_MATRIX"],
               "ffmpeg_ref": os.environ["EXPORT_FFMPEG_REF"],
+              "ffmpeg_commit": os.environ["EXPORT_FFMPEG_COMMIT"],
               "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
               "toolchain_digest": os.environ["EXPORT_TOOLCHAIN_DIGEST"],
           }
@@ -329,6 +335,7 @@ jobs:
           GH_SHA: ${{ github.sha }}
           MATRIX_ARCH: ${{ matrix.arch }}
           FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
+          INPUT_FFMPEG_COMMIT: ${{ needs.check-updates.outputs.ffmpeg_commit }}
           RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
@@ -340,6 +347,11 @@ jobs:
             echo "ERROR: Invalid full_lto_tier input: $FULL_LTO_TIER" >&2
             exit 2
           fi
+          FFMPEG_COMMIT="$INPUT_FFMPEG_COMMIT"
+          if [[ ! "$FFMPEG_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: check-updates did not provide a valid resolved FFmpeg commit SHA." >&2
+            exit 2
+          fi
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
           docker pull "$IMAGE"
@@ -347,6 +359,8 @@ jobs:
           chmod 777 /tmp/work /tmp/ccache /tmp/out
           docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${GH_WORKSPACE}:/repo:ro" \
             -v "/tmp/prebuilt-shaders:/prebuilt-shaders:ro" \
             -v "/tmp/work:/work" \
@@ -357,6 +371,7 @@ jobs:
               --arch "$MATRIX_ARCH" \
               --license gpl \
               --ffmpeg-ref "$FFMPEG_REF" \
+              --ffmpeg-commit "$FFMPEG_COMMIT" \
               --recipe-commit "$RECIPE_COMMIT" \
               --toolchain-digest "$TOOLCHAIN_DIGEST" \
               --prebuilt-shaders-dir /prebuilt-shaders \

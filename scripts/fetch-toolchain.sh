@@ -156,6 +156,20 @@ fi
 if [[ "$VERIFY" -eq 1 ]]; then
     log "Downloading SHA-256 manifest: ${BASE_URL}/SHA256SUMS-toolchain.txt"
     curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$SUMS_FILE" "${BASE_URL}/SHA256SUMS-toolchain.txt"
+    log "Verifying release manifest, required archive set, repository metadata, and host glibc"
+    VERIFY_ARGS=(
+        verify-manifest
+        --sums-file "$SUMS_FILE"
+        --metadata-file "$META_FILE"
+        --repo "$REPO"
+        --check-glibc
+    )
+    [[ -n "$EXPECTED_SUMS_SHA256" ]] && VERIFY_ARGS+=(--expected-sums-sha256 "$EXPECTED_SUMS_SHA256")
+    [[ -n "$CLANG_VER" ]] && VERIFY_ARGS+=(--expected-clang-ver "$CLANG_VER")
+    for archive in "${ARCHIVES[@]}"; do
+        VERIFY_ARGS+=(--require-archive "$archive")
+    done
+    python3 "$SCRIPT_DIR/verify_toolchain_release.py" "${VERIFY_ARGS[@]}"
 fi
 
 CURL_PROGRESS=(-sS)
@@ -169,20 +183,6 @@ for archive in "${ARCHIVES[@]}"; do
         -o "${DL_DIR}/${archive}" \
         "${BASE_URL}/${archive}"
 done
-
-if [[ "$VERIFY" -eq 1 ]]; then
-    log "Verifying release manifest, archive hashes, repository metadata, and host glibc"
-    VERIFY_ARGS=(
-        verify-manifest
-        --sums-file "$SUMS_FILE"
-        --metadata-file "$META_FILE"
-        --repo "$REPO"
-        --check-glibc
-    )
-    [[ -n "$EXPECTED_SUMS_SHA256" ]] && VERIFY_ARGS+=(--expected-sums-sha256 "$EXPECTED_SUMS_SHA256")
-    [[ -n "$CLANG_VER" ]] && VERIFY_ARGS+=(--expected-clang-ver "$CLANG_VER")
-    python3 "$SCRIPT_DIR/verify_toolchain_release.py" "${VERIFY_ARGS[@]}"
-fi
 
 mkdir -p "$OUT_DIR"
 for idx in "${!ARCHIVES[@]}"; do
@@ -239,6 +239,45 @@ relocate_clang_symlinks() {
 }
 relocate_clang_symlinks "${OUT_DIR}/clang_root_${CLANG_VER}/bin"
 
+python3 - "${OUT_DIR}/clang_root_${CLANG_VER}/bin" "${OUT_DIR}/clang_root_${CLANG_VER}" "${OUT_DIR}/sysroot-${SYSROOT_ARCHES[0]}" <<'PY_RELOCATE_WRAPPERS'
+import os
+import re
+import sys
+from pathlib import Path
+
+bdir = Path(sys.argv[1])
+new_clang_root = sys.argv[2].rstrip("/")
+new_sysroot = sys.argv[3].rstrip("/")
+if bdir.is_dir():
+    clang_root_re = re.compile(r"/[^\s\"']*/clang_root[^/\"'\s]*/")
+    mingw_re = re.compile(r"/[^\s\"']*/x86_64-w64-mingw32(?=$|[\s\"'/:;])")
+    for p in sorted(bdir.iterdir()):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            mode = p.stat().st_mode
+        except OSError:
+            continue
+        if os.name == "posix" and not mode & 0o111:
+            continue
+        data = p.read_bytes()
+        if data.startswith(b"\x7fELF"):
+            continue
+        if not data.startswith(b"#!"):
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        new_text = clang_root_re.sub(lambda m: f"{new_clang_root}/", text)
+        def _mingw_repl(m, _prefix=new_sysroot):
+            return m.group(0) if Path(m.group(0)).exists() else _prefix
+        new_text = mingw_re.sub(_mingw_repl, new_text)
+        if new_text != text:
+            p.write_bytes(new_text.encode("utf-8"))
+            os.chmod(p, mode & 0o7777)
+PY_RELOCATE_WRAPPERS
+
 CLANG_BIN="${OUT_DIR}/clang_root_${CLANG_VER}/bin/clang"
 CLANG_CROSS_BIN="${OUT_DIR}/clang_root_${CLANG_VER}/bin/x86_64-w64-mingw32-clang"
 CARGO_BIN="${OUT_DIR}/rustup/.cargo/bin/cargo"
@@ -247,13 +286,14 @@ if [[ ! -x "$CLANG_BIN" || ! -x "$CLANG_CROSS_BIN" ]]; then
     exit 1
 fi
 for clang_bin in "$CLANG_BIN" "$CLANG_CROSS_BIN"; do
-    if ! "$clang_bin" --version 2>&1 | python3 -c '
+    if ! CCACHE_DISABLE=1 "$clang_bin" --version 2>&1 | python3 -c '
 import re, sys
 expected = sys.argv[1]
 text = sys.stdin.read()
 m = re.search(r"\bclang version\s+(\d+)", text)
 if not m:
-    print("ERROR: Could not parse Clang version output", file=sys.stderr)
+    preview = "\n".join(text.splitlines()[:20]) or "<empty output>"
+    print(f"ERROR: Could not parse Clang version output:\n{preview}", file=sys.stderr)
     raise SystemExit(1)
 if m.group(1) != expected:
     print(f"ERROR: Clang major version {m.group(1)} does not match expected {expected}", file=sys.stderr)

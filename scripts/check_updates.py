@@ -12,13 +12,13 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 
 class RemoteQueryResult(NamedTuple):
     name: str
     ref: str
-    status: str  # "OK", "MISSING_REF", "UNREACHABLE"
+    status: Literal["OK", "MISSING_REF", "AMBIGUOUS_REF", "UNREACHABLE"]
     sha: str
     full_sha: str
     error: str = ""
@@ -132,7 +132,7 @@ def _parse_ls_remote(out: str) -> dict[str, str]:
     return ref_map
 
 
-def query_remote(name: str, url: str, ref: str) -> RemoteQueryResult:
+def query_remote(name: str, url: str, ref: str, *, strict_prefix: bool = False) -> RemoteQueryResult:
     if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
         full = ref.lower()
         return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
@@ -146,7 +146,17 @@ def query_remote(name: str, url: str, ref: str) -> RemoteQueryResult:
         if len(matches) == 1:
             full = matches[0]
             return RemoteQueryResult(name, ref, "OK", full[:12], full, "")
-        return RemoteQueryResult(name, ref, "OK", prefix[:12], prefix, "")
+        if len(matches) > 1:
+            return RemoteQueryResult(
+                name, ref, "AMBIGUOUS_REF", "AMBIGUOUS_REF", "",
+                f"Abbreviated ref '{ref}' matched {len(matches)} remote commits on {url}",
+            )
+        if strict_prefix:
+            return RemoteQueryResult(
+                name, ref, "MISSING_REF", "MISSING_REF", "",
+                f"Abbreviated ref '{ref}' did not uniquely match any advertised ref on {url}; pass a full 40-character commit SHA",
+            )
+        return RemoteQueryResult(name, ref, "OK", prefix[:12], "", "")
 
     if ref == "HEAD":
         rc, out, err = run_git(["ls-remote", url, "HEAD"])
@@ -216,7 +226,10 @@ def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[Remot
 
     results: list[RemoteQueryResult] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        futs = {ex.submit(query_remote, n, u, r): (n, r) for n, u, r in items}
+        futs = {
+            ex.submit(query_remote, n, u, r, strict_prefix=n in ("ffmpeg", "mpv-winbuild-cmake")): (n, r)
+            for n, u, r in items
+        }
         for f in concurrent.futures.as_completed(futs):
             name, ref = futs[f]
             try:
@@ -237,6 +250,7 @@ def save_snapshot(
     recipe_commit: str = "",
     toolchain_digest: str = "",
     prev_revisions: Path | None = None,
+    ffmpeg_commit: str = "",
 ) -> int:
     pkgs = parse_packages(repo_dir / "packages")
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
@@ -287,20 +301,36 @@ def save_snapshot(
 
     unreachable_packages: list[str] = []
     missing_ref_packages: list[str] = []
+    ambiguous_ref_packages: list[str] = []
+    requested_ffmpeg_commit = ffmpeg_commit.strip().lower()
+    if requested_ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", requested_ffmpeg_commit):
+        raise ValueError("ffmpeg_commit must be a full 40-character lowercase SHA")
     if remote_items:
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-            futs = [ex.submit(query_remote, n, u, r) for n, u, r in remote_items]
+            futs = [
+                ex.submit(query_remote, n, u, r, strict_prefix=n in ("ffmpeg", "mpv-winbuild-cmake"))
+                for n, u, r in remote_items
+            ]
             for f in concurrent.futures.as_completed(futs):
                 res = f.result()
                 if res.status == "OK":
                     revs[res.name] = res.sha
-                    full_shas[res.name] = res.full_sha
-                    if res.name == "mpv-winbuild-cmake" and not effective_recipe:
+                    if re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
+                        full_shas[res.name] = res.full_sha
+                    if res.name == "mpv-winbuild-cmake" and not effective_recipe and re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
                         effective_recipe = res.full_sha
+                elif res.status == "AMBIGUOUS_REF":
+                    ambiguous_ref_packages.append(res.name)
+                    if res.name in prev_revs_map:
+                        revs[res.name] = prev_revs_map[res.name]
                 else:
                     (unreachable_packages if res.status == "UNREACHABLE" else missing_ref_packages).append(res.name)
                     if res.name in prev_revs_map:
                         revs[res.name] = prev_revs_map[res.name]
+
+    if requested_ffmpeg_commit:
+        full_shas["ffmpeg"] = requested_ffmpeg_commit
+        revs["ffmpeg"] = requested_ffmpeg_commit[:12]
 
     if effective_recipe:
         revs["mpv-winbuild-cmake"] = effective_recipe[:12]
@@ -316,9 +346,10 @@ def save_snapshot(
         "toolchain_digest": toolchain_digest,
         "revisions": dict(sorted(revs.items())),
         "repo_urls": {k: repo_urls[k] for k in sorted(revs) if k in repo_urls},
-        "verification_complete": not unreachable_packages and not missing_ref_packages,
+        "verification_complete": not unreachable_packages and not missing_ref_packages and not ambiguous_ref_packages,
         "unreachable_packages": sorted(unreachable_packages),
         "missing_ref_packages": sorted(missing_ref_packages),
+        "ambiguous_ref_packages": sorted(ambiguous_ref_packages),
     }
     if repo_sha:
         payload["repo_sha"] = repo_sha
@@ -329,7 +360,7 @@ def save_snapshot(
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     print(f"[snapshot] Saved {len(revs)} git revisions (clang {clang_ver}, ffmpeg_ref={effective_ffmpeg_ref}) to {out_json}")
-    return 1 if unreachable_packages or missing_ref_packages else 0
+    return 1 if unreachable_packages or missing_ref_packages or ambiguous_ref_packages else 0
 
 
 def ci_check(
@@ -347,6 +378,7 @@ def ci_check(
     reachable_revs = {r.name: r.sha for r in results if r.status == "OK"}
     unreachable = sorted(r.name for r in results if r.status == "UNREACHABLE")
     missing_ref = sorted(r.name for r in results if r.status == "MISSING_REF")
+    ambiguous = sorted(r.name for r in results if r.status == "AMBIGUOUS_REF")
 
     local_recipe_sha = git_out(["-C", str(repo_dir), "rev-parse", "HEAD"]).lower()
     if re.fullmatch(r"[0-9a-f]{40}", local_recipe_sha):
@@ -358,8 +390,12 @@ def ci_check(
 
     ffmpeg_res = next((r for r in results if r.name == "ffmpeg"), None)
     ffmpeg_commit = ffmpeg_res.full_sha if (ffmpeg_res and ffmpeg_res.status == "OK") else ""
+    invalid_ffmpeg_commit = ffmpeg_res is not None and ffmpeg_res.status == "OK" and not re.fullmatch(r"[0-9a-f]{40}", ffmpeg_commit)
+    if invalid_ffmpeg_commit and "ffmpeg" not in missing_ref:
+        missing_ref.append("ffmpeg")
+        missing_ref.sort()
 
-    verification_complete = (not unreachable) and (not missing_ref)
+    verification_complete = (not unreachable) and (not missing_ref) and (not ambiguous)
 
     if not verification_complete:
         err_parts: list[str] = []
@@ -367,6 +403,10 @@ def ci_check(
             err_parts.append(f"unreachable upstream(s): {', '.join(unreachable)}")
         if missing_ref:
             err_parts.append(f"missing ref(s): {', '.join(missing_ref)}")
+        if ambiguous:
+            err_parts.append(f"ambiguous ref(s): {', '.join(ambiguous)}")
+        if invalid_ffmpeg_commit:
+            err_parts.append("ffmpeg did not resolve to a full 40-character commit SHA")
         reason = "; ".join(err_parts)
         out_payload = {
             "verification_complete": False,
@@ -377,6 +417,7 @@ def ci_check(
             "added_packages": [],
             "unreachable_packages": unreachable,
             "missing_ref_packages": missing_ref,
+            "ambiguous_ref_packages": ambiguous,
             "clang_version": cur_clang,
             "ffmpeg_ref": effective_ffmpeg_ref,
             "ffmpeg_commit": ffmpeg_commit,
@@ -448,6 +489,7 @@ def ci_check(
         "added_packages": added_packages,
         "unreachable_packages": [],
         "missing_ref_packages": [],
+        "ambiguous_ref_packages": [],
         "clang_version": cur_clang,
         "ffmpeg_ref": effective_ffmpeg_ref,
         "ffmpeg_commit": ffmpeg_commit,
@@ -542,6 +584,7 @@ def main() -> int:
         parser.add_argument("--repo-sha", default="")
         parser.add_argument("--repo-url", default="")
         parser.add_argument("--ffmpeg-ref", default="")
+        parser.add_argument("--ffmpeg-commit", default="")
         parser.add_argument("--recipe-commit", default="")
         parser.add_argument("--toolchain-digest", default="")
         parser.add_argument("--prev-revisions", type=Path, default=None)
@@ -556,6 +599,7 @@ def main() -> int:
             recipe_commit=ns.recipe_commit,
             toolchain_digest=ns.toolchain_digest,
             prev_revisions=ns.prev_revisions,
+            ffmpeg_commit=ns.ffmpeg_commit,
         )
     elif mode == "--ci-check":
         parser = argparse.ArgumentParser()

@@ -103,6 +103,10 @@ def verify_manifest(args: argparse.Namespace) -> dict[str, object]:
     archives = metadata.get("archives")
     if not isinstance(archives, dict) or set(archives) != set(sums):
         raise ValueError("metadata archives must exactly match the filenames in SHA256SUMS")
+    required_archives = getattr(args, "require_archive", []) or []
+    missing_required = sorted(set(required_archives) - set(archives))
+    if missing_required:
+        raise ValueError(f"required archive(s) missing from metadata: {', '.join(missing_required)}")
     verified: dict[str, dict[str, object]] = {}
     for filename, manifest_digest in sums.items():
         item = archives[filename]
@@ -252,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--expected-sums-sha256", default="")
     manifest.add_argument("--expected-clang-ver", default="")
     manifest.add_argument("--check-glibc", action="store_true")
+    manifest.add_argument("--require-archive", action="append", default=[])
     manifest.add_argument("--json-out", type=Path)
     extract = sub.add_parser("safe-extract")
     extract.add_argument("--archive", required=True)

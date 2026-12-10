@@ -243,5 +243,6 @@ python.exe .\tests\test_offline.py
 
 - **Project Author & Maintainer:** [Peter Tsai (`@tsai82118`)](https://github.com/tsai82118)
 - **AI Co-Author & Engineering Assistant:** **Antigravity (Google DeepMind)** — CI/CD architecture, GPLv3 compliance overlays, curated shader license auditing, live VM heartbeat telemetry, and cross-platform verification tooling
-- **AI Co-Author & Engineering Assistant:** **Codex (OpenAI)** — toolchain update watcher, manual-only toolchain policy, lockfile generation, and related offline regression tests
+- **AI Co-Author & Engineering Assistant:** **Gemini (Google)** — architecture review, security/CI/LTO auditing, root-cause diagnostics, and remediation guidance (including VM resource tiering safety, Full LTO alias/wrapper lifecycle fixes, FFmpeg commit pinning design, and GitHub Actions free-tier limit analysis)
+- **AI Co-Author & Engineering Assistant:** **Codex (OpenAI)** — toolchain update watcher, manual-only toolchain policy, lockfile generation, cgroup-aware VM resource detection, selective Full LTO tiering, prebuilt toolchain archive verification, FFmpeg resolved-commit pinning, incremental build handling, PE Load Config CFG auditing, Wave 3/VMAF static-link hardening, and related offline regression tests
 - **Upstream Foundations:** [`shinchiro/mpv-winbuild-cmake`](https://github.com/shinchiro/mpv-winbuild-cmake), FFmpeg, mpv, LLVM/Clang, and the upstream GLSL shader authors

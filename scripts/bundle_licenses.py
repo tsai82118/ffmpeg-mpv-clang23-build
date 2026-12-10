@@ -122,6 +122,7 @@ def main() -> int:
     build_metadata_lines = []
     for key, label in (
         ("ffmpeg_ref", "FFmpeg Ref"),
+        ("ffmpeg_commit", "FFmpeg Commit"),
         ("recipe_commit", "mpv-winbuild-cmake Recipe Commit"),
         ("toolchain_digest", "Toolchain Image Digest"),
     ):

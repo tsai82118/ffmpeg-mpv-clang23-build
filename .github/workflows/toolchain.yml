@@ -157,13 +157,22 @@ jobs:
             exit 1
           fi
           for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
-            "$compiler" --version | python3 -c '
+            if ! CCACHE_DISABLE=1 "$compiler" --version 2>&1 | python3 -c '
           import re, sys
           text = sys.stdin.read()
           m = re.search(r"\bclang version\s+(\d+)", text)
-          if not m or m.group(1) != sys.argv[1]:
-              raise SystemExit(f"ERROR: Clang version metadata does not match {sys.argv[1]}: {text.splitlines()[:1]}")
-          ' "$CLANG_VER"
+          if not m:
+              preview = "\n".join(text.splitlines()[:20]) or "<empty output>"
+              print(f"ERROR: Could not parse Clang version output:\n{preview}", file=sys.stderr)
+              raise SystemExit(1)
+          if m.group(1) != sys.argv[1]:
+              preview = "\n".join(text.splitlines()[:20]) or "<empty output>"
+              print(f"ERROR: Clang version metadata does not match {sys.argv[1]}:\n{preview}", file=sys.stderr)
+              raise SystemExit(1)
+          ' "$CLANG_VER"; then
+            echo "ERROR: Failed to validate $compiler version." >&2
+            exit 1
+          fi
           done
           ls -lh /tmp/toolchain-out
 
@@ -409,6 +418,16 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
         run: |
           DIST="/tmp/toolchain-dist"
+          python3 scripts/verify_toolchain_release.py verify-manifest \
+            --sums-file "$DIST/SHA256SUMS-toolchain.txt" \
+            --metadata-file "$DIST/toolchain-metadata.json" \
+            --repo "$GH_REPOSITORY" \
+            --expected-clang-ver "$CLANG_VER" \
+            --require-archive "toolchain-llvm${CLANG_VER}-host.tar.zst" \
+            --require-archive "toolchain-llvm${CLANG_VER}-sysroot-x86-64-v3.tar.zst" \
+            --require-archive "toolchain-llvm${CLANG_VER}-sysroot-x86-64.tar.zst" \
+            --require-archive "toolchain-llvm${CLANG_VER}-rustup.tar.zst" \
+            --require-archive "toolchain-llvm${CLANG_VER}-licenses.tar.zst"
           {
             printf '%s\n' "## Prebuilt LLVM/Clang ${CLANG_VER} + Dual MinGW-w64 Sysroots + Rust Toolchain"
             printf '\n'

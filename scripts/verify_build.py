@@ -710,6 +710,7 @@ def main() -> int:
     parser.add_argument("--no-report", action="store_true", help="Skip writing build-report.json and SHA256SUMS.txt")
     parser.add_argument("--gcc-arch", default="clang-x86-64-v3", help="Architecture label recorded in report")
     parser.add_argument("--ffmpeg-ref", default="master", help="FFmpeg git ref recorded in report")
+    parser.add_argument("--ffmpeg-commit", default="", help="Resolved FFmpeg commit recorded in report")
     parser.add_argument("--recipe-commit", default="", help="mpv-winbuild-cmake git commit")
     parser.add_argument("--toolchain-digest", default="", help="Immutable toolchain container digest")
     parser.add_argument("--full-lto-tier", default="off", choices=["off", "0", "1", "2", "3"])
@@ -725,6 +726,8 @@ def main() -> int:
         args.smoke = True
     if args.toolchain_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.toolchain_digest):
         parser.error("--toolchain-digest must match sha256:<64 lowercase hex characters>")
+    if args.ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", args.ffmpeg_commit):
+        parser.error("--ffmpeg-commit must be a full 40-character lowercase SHA")
 
     tmp_ctx = None
     try:
@@ -930,6 +933,7 @@ def main() -> int:
                 "Variant": f"{args.license}-clang",
                 "GccArch": args.gcc_arch,
                 "FFmpegRef": args.ffmpeg_ref,
+                "FFmpegCommit": args.ffmpeg_commit,
                 "RecipeCommit": args.recipe_commit,
                 "ToolchainDigest": args.toolchain_digest,
                 "FullLtoTier": args.full_lto_tier,

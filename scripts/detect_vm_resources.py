@@ -139,12 +139,20 @@ def select_full_lto_plan(
     eff_cpus: int,
     override: str = "auto",
     license_mode: str = "gpl",
+    avail_ram_gb: float | None = None,
+    swap_gb: float = 0.0,
 ) -> dict[str, object]:
     if license_mode not in {"gpl", "nonfree"}:
         raise ValueError("license_mode must be 'gpl' or 'nonfree'")
     normalized = override.strip().lower()
     if normalized == "auto":
-        tier = 0 if eff_ram_gb < 16.0 else 1 if eff_ram_gb < 36.0 else 2 if eff_ram_gb < 80.0 else 3
+        if avail_ram_gb is not None and avail_ram_gb < 5.0 and swap_gb < 2.0:
+            tier = None
+        else:
+            lto_ram = eff_ram_gb
+            if avail_ram_gb is not None:
+                lto_ram = min(eff_ram_gb, avail_ram_gb + min(swap_gb, 4.0))
+            tier = 0 if lto_ram < 16.0 else 1 if lto_ram < 36.0 else 2 if lto_ram < 80.0 else 3
     elif normalized in {"off", "none", "disable", "disabled"}:
         tier = None
     elif normalized in {"0", "1", "2", "3"}:
@@ -244,8 +252,19 @@ def compute_profile(
         ccache_gb = 16
         auto_prune_build = 1 if disk_free_gb < 110.0 else 0
 
+    avail_mem_jobs = max(1, int(math.floor(max(0.0, avail_ram_gb - 2.0) / 1.8)))
+    if avail_ram_gb < eff_ram_gb * 0.75:
+        sub_makejobs = max(1, min(sub_makejobs, avail_mem_jobs))
+        if avail_ram_gb < 10.0:
+            top_ninja_jobs = 1
+            thinlto_jobs = max(1, min(thinlto_jobs, max(1, avail_mem_jobs // 2)))
+            cargo_build_jobs = max(1, min(cargo_build_jobs, max(1, avail_mem_jobs // 2)))
+
     disk_capped_ccache = max(1, min(ccache_gb, int(math.floor(max(1.0, disk_free_gb * 0.15)))))
-    full_lto = select_full_lto_plan(eff_ram_gb, eff_cpus, full_lto_override, license_mode)
+    full_lto = select_full_lto_plan(
+        eff_ram_gb, eff_cpus, full_lto_override, license_mode,
+        avail_ram_gb=avail_ram_gb, swap_gb=swap_gb,
+    )
     profile: dict[str, object] = {
         "VM_TIER": tier,
         "EFF_CPUS": eff_cpus,

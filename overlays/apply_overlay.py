@@ -195,8 +195,11 @@ def patch_ffmpeg_cmake(
     include_fdk_aac: bool,
     include_vvc: bool,
     include_mpeghdec: bool,
+    ffmpeg_commit: str = "",
 ) -> None:
     validate_ffmpeg_ref(ffmpeg_ref)
+    if ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", ffmpeg_commit):
+        raise ValueError("--ffmpeg-commit must be a full 40-character lowercase SHA")
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
 
     if "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n" not in text:
@@ -224,11 +227,24 @@ def patch_ffmpeg_cmake(
     merged_deps = existing_deps + [f"        {d}" for d in extra_deps]
     text = text[:dep_match.start(2)] + "\n".join(merged_deps) + text[dep_match.end(2):]
 
-    # 2. Handle optional GIT_TAG
-    text = re.sub(r"^\s*GIT_TAG\s+[^\n]+\n", "", text, flags=re.M)
-    if ffmpeg_ref and ffmpeg_ref != "master":
-        repo_line = "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n"
-        text = text.replace(repo_line, f"{repo_line}    GIT_TAG {ffmpeg_ref}\n", 1)
+    # 2. Pin the source ref. A full commit must not use a shallow branch checkout.
+    git_target = ffmpeg_commit if ffmpeg_commit else ("" if ffmpeg_ref == "master" else ffmpeg_ref)
+    text = re.sub(r"^[ \t]*GIT_TAG\s+[^\n]+\n", "", text, flags=re.M)
+    if ffmpeg_commit:
+        text = re.sub(r"^[ \t]*GIT_SHALLOW\s+[^\n]+\n", "", text, flags=re.M)
+    repo_line = "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n"
+    if git_target:
+        text = text.replace(repo_line, f"{repo_line}    GIT_TAG {git_target}\n", 1)
+    if ffmpeg_commit:
+        block_match = re.search(r"(ExternalProject_Add\(ffmpeg\s*\n)([\s\S]*?)(\n\))", text)
+        if not block_match:
+            raise RuntimeError(f"Could not locate ExternalProject_Add(ffmpeg) block in {path}")
+        block = block_match.group(0)
+        if re.search(r"^[ \t]*UPDATE_COMMAND\b", block, re.M):
+            block = re.sub(r"^[ \t]*UPDATE_COMMAND\s+[^\n]*", '    UPDATE_COMMAND ""', block, count=1, flags=re.M)
+        else:
+            block = block[:-2] + '\n    UPDATE_COMMAND ""\n)'
+        text = text[:block_match.start()] + block + text[block_match.end():]
 
     # 3. Re-enable ffprobe + ffplay and inject overlay flags
     text = re.sub(r"^\s*--disable-ffplay\s*\n", "", text, flags=re.M)
@@ -306,12 +322,15 @@ def main() -> int:
     parser.add_argument("--repo", required=True, type=Path, help="Path to mpv-winbuild-cmake clone")
     parser.add_argument("--license", choices=["gpl", "nonfree"], default="gpl", help="License mode: gpl (redistributable) or nonfree (includes fdk-aac/mpeghdec)")
     parser.add_argument("--ffmpeg-ref", default="master", help="FFmpeg git branch, tag, or commit (default: master)")
+    parser.add_argument("--ffmpeg-commit", default="", help="Pin FFmpeg to a resolved full 40-character commit SHA")
     parser.add_argument("--x265-12bit", action="store_true", help="Enable x265 8+10+12-bit multilib")
     parser.add_argument("--no-vvc", action="store_true", help="Omit vvenc/vvdec (H.266/VVC)")
     parser.add_argument("--no-mpeghdec", action="store_true", help="Omit Fraunhofer mpeghdec")
     args = parser.parse_args()
     try:
         validate_ffmpeg_ref(args.ffmpeg_ref)
+        if args.ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", args.ffmpeg_commit):
+            raise ValueError("--ffmpeg-commit must be a full 40-character lowercase SHA")
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -345,12 +364,15 @@ def main() -> int:
             cp.unlink()
 
     patch_packages_cmakelists(packages_dir / "CMakeLists.txt", include_fdk_aac, include_vvc, include_mpeghdec)
-    patch_ffmpeg_cmake(packages_dir / "ffmpeg.cmake", args.ffmpeg_ref, include_fdk_aac, include_vvc, include_mpeghdec)
+    patch_ffmpeg_cmake(
+        packages_dir / "ffmpeg.cmake", args.ffmpeg_ref, include_fdk_aac, include_vvc, include_mpeghdec,
+        ffmpeg_commit=args.ffmpeg_commit,
+    )
     patch_mpv_cmake(packages_dir / "mpv.cmake")
     patch_x265_cmake(packages_dir / "x265.cmake", args.x265_12bit)
 
     print(
-        f"Overlay applied cleanly: license={args.license}, ffmpeg_ref={args.ffmpeg_ref}, "
+        f"Overlay applied cleanly: license={args.license}, ffmpeg_ref={args.ffmpeg_ref}, ffmpeg_commit={args.ffmpeg_commit or '(ref)'}, "
         f"x265_12bit={args.x265_12bit}, vvc={include_vvc}, fdk_aac={include_fdk_aac}, mpeghdec={include_mpeghdec}"
     )
     return 0

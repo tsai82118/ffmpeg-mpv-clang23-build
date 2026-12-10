@@ -427,6 +427,20 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertEqual(profile["AUTO_RUST_LTO"], "thin")
         ci = vm.compute_profile(4, 15.6, 15.6, 9.0, 140.0)
         self.assertEqual(ci["AUTO_FULL_LTO_PARTITIONS"], 1)
+        clean_gha = vm.compute_profile(4, 15.6, 12.5, 6.0, 140.0)
+        self.assertEqual(clean_gha["AUTO_VM_TIER"], "CI_STANDARD_16G")
+        self.assertEqual(clean_gha["AUTO_SUB_MAKEJOBS"], 4)
+        self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
+        self.assertEqual(clean_gha["AUTO_CARGO_BUILD_JOBS"], 2)
+        self.assertEqual(clean_gha["AUTO_FULL_LTO_TIER"], "0")
+        busy_wsl = vm.compute_profile(8, 32.0, 7.0, 0.0, 140.0)
+        self.assertEqual(busy_wsl["AUTO_TOP_NINJA_JOBS"], 1)
+        self.assertEqual(busy_wsl["AUTO_SUB_MAKEJOBS"], 2)
+        self.assertEqual(busy_wsl["AUTO_THINLTO_JOBS"], 1)
+        self.assertEqual(busy_wsl["AUTO_CARGO_BUILD_JOBS"], 1)
+        self.assertEqual(busy_wsl["AUTO_FULL_LTO_TIER"], "0")
+        starved = vm.compute_profile(4, 16.0, 4.0, 0.0, 140.0)
+        self.assertEqual(starved["AUTO_FULL_LTO_TIER"], "off")
         mid = vm.compute_profile(8, 24.0, 24.0, 0.0, 140.0)
         high = vm.compute_profile(16, 52.0, 52.0, 0.0, 140.0)
         beast = vm.compute_profile(32, 128.0, 128.0, 0.0, 140.0)
@@ -568,8 +582,13 @@ class OfflineSuiteTests(unittest.TestCase):
             args = SimpleNamespace(
                 sums_file=str(sums), metadata_file=str(metadata), repo="tsai82118/ffmpeg-mpv-clang23-build",
                 expected_sums_sha256=hashlib.sha256(sums.read_bytes()).hexdigest(), expected_clang_ver="23", check_glibc=False,
+                require_archive=["toolchain-llvm23-host.tar.zst"],
             )
             self.assertIn("toolchain-llvm23-host.tar.zst", verifier.verify_manifest(args)["archives"])
+            args.require_archive = ["toolchain-llvm23-rustup.tar.zst"]
+            with self.assertRaisesRegex(ValueError, "required archive.*rustup"):
+                verifier.verify_manifest(args)
+            args.require_archive = ["toolchain-llvm23-host.tar.zst"]
             args.expected_sums_sha256 = "0" * 64
             with self.assertRaisesRegex(ValueError, "expected-sums-sha256"):
                 verifier.verify_manifest(args)
@@ -674,6 +693,15 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertNotIn("BUILD_COMMAND ${MAKE} CFLAGS=", wave3)
         self.assertIn("--exclude-all-symbols", wave3)
         self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_ci)
+        self.assertIn('-Xlink=-opt:lldltopartitions=1', build_ci)
+        self.assertIn("BUILD_INCREMENTAL_OK=1", build_ci)
+        self.assertIn("--ffmpeg-commit", build_ci)
+        self.assertIn('git -C "$FFMPEG_SRC_DIR" rev-parse HEAD', build_ci)
+        self.assertIn('"$ACTUAL_FFMPEG_HEAD" != "$FFMPEG_COMMIT"', build_ci)
+        self.assertIn('=~ ^[0-9a-f]{40}$', build_ci)
+        self.assertNotIn("chmod -R a+rwX", build_ci)
+        self.assertIn('chown -R "${target_uid}:${target_gid}" "$dir" || true', build_ci)
+        self.assertIn("chmod -R u+rwX,go+rX,go-w", build_ci)
         self.assertIn('FULL_LTO_TIER="$AUTO_FULL_LTO_TIER"', build_ci)
         self.assertIn('THINLTO_CACHE_DIR="$BUILD_DIR/thinlto-cache"', build_ci)
         self.assertIn('BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"', build_ci)
@@ -681,7 +709,7 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('"${AUTO_AUTO_PRUNE_BUILD:-0}" == "1"', build_ci)
         build_done_pos = build_ci.index('if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv')
         prune_pos = build_ci.index("cleanup_thinlto_cache\nCCACHE_CONFIGPATH", build_done_pos)
-        success_prune_pos = build_ci.index("fi\nstop_ci_heartbeat\ncleanup_thinlto_cache", build_done_pos)
+        success_prune_pos = build_ci.index("fi\nBUILD_INCREMENTAL_OK=1\nstop_ci_heartbeat\ncleanup_thinlto_cache", build_done_pos)
         stage_pos = build_ci.index("# Stage TWO independent archives", build_done_pos)
         self.assertLess(build_done_pos, prune_pos)
         self.assertLess(success_prune_pos, stage_pos)
@@ -692,12 +720,38 @@ class OfflineSuiteTests(unittest.TestCase):
             "-Xlink=-opt:lldlto=3", "-DLLD_LTO_ALL_THREADS=OFF", '-j "$TOP_NINJA_JOBS"',
         ):
             self.assertIn(flag, build_ci)
+        self.assertIn('if [[ ! "${AUTO_FULL_LTO_PARTITIONS:-}" =~ ^(0|1)$ ]]', build_ci)
+        cmake_pos = build_ci.index("cmake -G Ninja")
+        llvm_wrapper_pos = build_ci.index('ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper', cmake_pos)
+        compiler_loop_pos = build_ci.index('for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do', llvm_wrapper_pos)
+        preflight_pos = build_ci.index("preflight_hybrid_full_lto && install_full_lto_clang_wrappers", cmake_pos)
+        self.assertLess(cmake_pos, llvm_wrapper_pos)
+        self.assertLess(llvm_wrapper_pos, compiler_loop_pos)
+        self.assertLess(compiler_loop_pos, preflight_pos)
+        self.assertNotIn(
+            "preflight_hybrid_full_lto && install_full_lto_clang_wrappers",
+            build_ci[:cmake_pos],
+        )
+        early_relocate_pos = build_ci.index('relocate_clang_symlinks "$CLANG_ROOT/bin"')
+        self.assertNotIn('"$CROSS_CLANG" --version', build_ci[early_relocate_pos:cmake_pos])
+        self.assertIn('CCACHE_DISABLE=1 "$HOST_CLANG" --version 2>&1', build_ci[:cmake_pos])
+        self.assertIn('CCACHE_DISABLE=1 "$compiler" --version 2>&1', build_ci)
+        self.assertIn("preview", build_ci)
+        self.assertIn('CCACHE_DISABLE=1 "$CROSS_CLANG"', build_ci)
+        self.assertIn("-Wl,-Xlink=-opt:lldltopartitions=1", build_ci)
+        self.assertIn(r'b"\x7fELF"', build_ci)
+        self.assertIn("p.symlink_to(cand_name)", build_ci)
         fetch_toolchain = (REPO_ROOT / "scripts" / "fetch-toolchain.sh").read_text(encoding="utf-8")
         for needle in (
             "--expected-sums-sha256", "verify_toolchain_release.py", "verify-manifest", "safe-extract",
             "--proto '=https' --proto-redir '=https' --tlsv1.2",
         ):
             self.assertIn(needle, fetch_toolchain)
+        self.assertIn('CCACHE_DISABLE=1 "$clang_bin" --version 2>&1', fetch_toolchain)
+        self.assertIn("preview", fetch_toolchain)
+        self.assertIn("clang_root[^/", fetch_toolchain)
+        self.assertIn('data.startswith(b"#!")', fetch_toolchain)
+        self.assertIn(r'b"\x7fELF"', fetch_toolchain)
         curl_lines = [line.strip() for line in fetch_toolchain.splitlines() if re.match(r"^\s*curl\b", line)]
         self.assertTrue(curl_lines)
         self.assertTrue(all("--proto '=https' --proto-redir '=https' --tlsv1.2" in line for line in curl_lines))
@@ -712,6 +766,54 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")', extra_codecs)
         windows_verify = (REPO_ROOT / "scripts" / "Verify-WindowsBuild.ps1").read_bytes().decode("utf-8-sig")
         self.assertIn("sine=f=440:d=3.0", windows_verify)
+
+    def test_relocate_clang_wrappers_rewrites_text_scripts_and_skips_elf(self) -> None:
+        build_ci = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        start = build_ci.index("<<'FIXSYM'\n") + len("<<'FIXSYM'\n")
+        end = build_ci.index("\nFIXSYM\n", start)
+        reloc_src = build_ci[start:end]
+        elf_bytes = b"\x7fELF\x02\x01\x01\x00/tmp/toolchain-out/clang_root_23/bin/clang\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "clang_root_23" / "bin"
+            bin_dir.mkdir(parents=True)
+            wrapper = bin_dir / "x86_64-w64-mingw32-clang"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'exec /tmp/toolchain-out/clang_root_23/bin/clang "$@"\n'
+                'exec /tmp/toolchain-work/build/x86_64-w64-mingw32/bin/clang "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            wrapper.chmod(0o755)
+            elf_file = bin_dir / "clang"
+            elf_file.write_bytes(elf_bytes)
+            elf_file.chmod(0o755)
+            reloc_py = root / "relocate_clang_symlinks.py"
+            reloc_py.write_text(reloc_src, encoding="utf-8", newline="\n")
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": "",
+                    "CLANG_ROOT": "/opt/toolchain/clang_root_23",
+                    "MINGW_PREFIX": "/work/build64-clang-x86-64-v3/x86_64-w64-mingw32",
+                }
+            )
+            result = subprocess.run(
+                [sys.executable, str(reloc_py), str(bin_dir)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rewritten = wrapper.read_text(encoding="utf-8")
+            self.assertIn("/opt/toolchain/clang_root_23/bin/clang", rewritten)
+            self.assertIn("/work/build64-clang-x86-64-v3/x86_64-w64-mingw32/bin/clang", rewritten)
+            self.assertNotIn("/tmp/toolchain-out/clang_root_23", rewritten)
+            self.assertNotIn("/tmp/toolchain-work/build/x86_64-w64-mingw32", rewritten)
+            self.assertEqual(elf_file.read_bytes(), elf_bytes)
+            if os.name == "posix":
+                self.assertTrue(wrapper.stat().st_mode & 0o111)
 
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [
@@ -1149,6 +1251,19 @@ class OfflineSuiteTests(unittest.TestCase):
                 "${{ inputs.full_lto_tier || 'auto' }}",
             )
             self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_step["run"])
+            self.assertIn('if [[ ! "$FULL_LTO_TIER" =~ ^(auto|off|0|1|2|3)$ ]]', build_step["run"])
+            self.assertEqual(
+                db_data["jobs"]["check-updates"]["outputs"]["ffmpeg_commit"],
+                "${{ steps.eval.outputs.ffmpeg_commit }}",
+            )
+            self.assertEqual(
+                build_step["env"]["INPUT_FFMPEG_COMMIT"],
+                "${{ needs.check-updates.outputs.ffmpeg_commit }}",
+            )
+            self.assertIn('FFMPEG_COMMIT="$INPUT_FFMPEG_COMMIT"', build_step["run"])
+            self.assertIn('--ffmpeg-commit "$FFMPEG_COMMIT"', build_step["run"])
+            self.assertIn('-e HOST_UID="$(id -u)"', build_step["run"])
+            self.assertIn('-e HOST_GID="$(id -g)"', build_step["run"])
 
             build_job = db_data["jobs"]["build"]
             self.assertGreaterEqual(build_job.get("timeout-minutes", 0), 300)
@@ -1193,6 +1308,10 @@ class OfflineSuiteTests(unittest.TestCase):
             for archive_pos, final_pos in zip(archive_uploads, final_uploads):
                 self.assertLess(archive_pos, final_pos)
             self.assertIn('FINAL_ASSETS=("$DIST/toolchain-metadata.json" "$DIST/SHA256SUMS-toolchain.txt")', tc_release_run)
+            manifest_verify_pos = tc_release_run.index("verify_toolchain_release.py verify-manifest")
+            self.assertLess(manifest_verify_pos, min(archive_uploads))
+            for archive in ("host", "sysroot-x86-64-v3", "sysroot-x86-64", "rustup", "licenses"):
+                self.assertIn(f'--require-archive "toolchain-llvm${{CLANG_VER}}-{archive}.tar.zst"', tc_release_run)
         else:
             self.assertIn("workflow_dispatch:", toolchain_yml)
             self.assertNotIn("  schedule:", toolchain_yml)
@@ -1380,6 +1499,8 @@ class OfflineSuiteTests(unittest.TestCase):
             "toolchain-latest",
             "SHA256SUMS-toolchain.txt",
             "toolchain-metadata.json",
+            "--require-archive",
+            "verify-manifest",
             "--arch",
             "--out-dir",
             "--no-verify",
@@ -1447,6 +1568,10 @@ class OfflineSuiteTests(unittest.TestCase):
             "check_toolchain_updates.py",
         ):
             self.assertIn(needle, contributors_txt, f"Missing Codex contributor credit in CONTRIBUTORS.md: {needle}")
+        self.assertIn("Gemini (Google)", readme_txt)
+        self.assertIn("Gemini (Google)", contributors_txt)
+        self.assertIn('CCACHE_DISABLE=1 "$compiler" --version 2>&1', toolchain_yml)
+        self.assertIn("preview", toolchain_yml)
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
     def test_toolchain_2026_12_09_checksum_snapshot(self) -> None:
@@ -1605,6 +1730,37 @@ class OfflineSuiteTests(unittest.TestCase):
                 else:
                     self.assertIn("GIT_TAG release/7.1", ffmpeg_txt)
 
+            ffmpeg_cmake = gpl_repo / "packages" / "ffmpeg.cmake"
+            ffmpeg_txt = ffmpeg_cmake.read_text(encoding="utf-8")
+            ffmpeg_cmake.write_text(
+                ffmpeg_txt.replace(
+                    "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n",
+                    "    GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git\n    GIT_SHALLOW 1\n",
+                    1,
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            pinned_commit = "d" * 40
+            pinned = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--repo", str(gpl_repo),
+                 "--license", "gpl", "--ffmpeg-ref", "master", "--ffmpeg-commit", pinned_commit, "--x265-12bit"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(pinned.returncode, 0, pinned.stdout + pinned.stderr)
+            pinned_text = ffmpeg_cmake.read_text(encoding="utf-8")
+            self.assertIn(f"GIT_TAG {pinned_commit}", pinned_text)
+            self.assertNotIn("GIT_SHALLOW", pinned_text)
+            self.assertIn('UPDATE_COMMAND ""', pinned_text)
+            bad_pin = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--repo", str(gpl_repo),
+                 "--license", "gpl", "--ffmpeg-ref", "master", "--ffmpeg-commit", pinned_commit[:12]],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_pin.returncode, 2)
+
     def test_gme_pc_fixer_fallback_after_multiline_install_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg_dir = Path(tmp) / "packages"
@@ -1643,6 +1799,12 @@ class OfflineSuiteTests(unittest.TestCase):
             bash_bin = str(git_bash) if git_bash.is_file() else None
         if bash_bin is None:
             self.skipTest("copy_exe source-level test requires a POSIX or Git Bash runtime")
+        try:
+            bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"Bash runtime cannot be started in this environment: {exc}")
+        if bash_probe.returncode != 0:
+            self.skipTest(f"Bash runtime is restricted in this environment: {bash_probe.stderr.strip()}")
 
         script = """
           to_posix_path() {
@@ -1666,6 +1828,7 @@ class OfflineSuiteTests(unittest.TestCase):
           BUILD_DIR="$TEST_BUILD"
           MINGW_PREFIX="$TEST_PREFIX"
           BUILD_START_STAMP="$TEST_STAMP"
+          BUILD_INCREMENTAL_OK="${TEST_INCREMENTAL:-0}"
           STRIP_BIN="$TEST_STRIP"
           if [[ -n "${TEST_CANDIDATE_DIR2:-}" ]]; then
             copy_exe sample.exe "$TEST_DEST" "$TEST_CANDIDATE_DIR" "$TEST_CANDIDATE_DIR2"
@@ -1680,6 +1843,7 @@ class OfflineSuiteTests(unittest.TestCase):
             strip_path: Path,
             stamp: Path,
             candidate_dir2: Path | None = None,
+            incremental: bool = False,
         ) -> subprocess.CompletedProcess[str]:
             env = os.environ.copy()
             env.update(
@@ -1691,6 +1855,7 @@ class OfflineSuiteTests(unittest.TestCase):
                     "TEST_STRIP": str(strip_path),
                     "TEST_DEST": str(root / "copied.exe"),
                     "TEST_CANDIDATE_DIR": str(candidate_dir),
+                    "TEST_INCREMENTAL": "1" if incremental else "0",
                 }
             )
             if candidate_dir2 is not None:
@@ -1750,6 +1915,21 @@ class OfflineSuiteTests(unittest.TestCase):
             )
             installed_candidate.unlink()
 
+            candidate.write_bytes(b"valid no-op build output")
+            os.utime(candidate, (100, 100))
+            os.utime(stamp, (200, 200))
+            incremental_copy = run_copy(root, build, strip_ok, stamp, incremental=True)
+            self.assertEqual(incremental_copy.returncode, 0, incremental_copy.stdout + incremental_copy.stderr)
+            self.assertEqual((root / "copied.exe").read_bytes(), b"valid no-op build output")
+
+            installed_candidate.write_bytes(b"stale installed binary")
+            os.utime(installed_candidate, (100, 100))
+            candidate.write_bytes(b"fresh build binary")
+            os.utime(candidate, (300, 300))
+            fresh_build_wins = run_copy(root, build, strip_ok, stamp, incremental=True)
+            self.assertEqual(fresh_build_wins.returncode, 0, fresh_build_wins.stdout + fresh_build_wins.stderr)
+            self.assertEqual((root / "copied.exe").read_bytes(), b"fresh build binary")
+
             strip_fail = root / "strip-fail.sh"
             strip_fail.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
             strip_fail.chmod(0o755)
@@ -1760,13 +1940,14 @@ class OfflineSuiteTests(unittest.TestCase):
 
             copied = run_copy(root, build, strip_ok, stamp)
             self.assertEqual(copied.returncode, 0, copied.stdout + copied.stderr)
-            self.assertEqual((root / "copied.exe").read_bytes(), b"fresh-a")
+            self.assertEqual((root / "copied.exe").read_bytes(), b"fresh build binary")
 
         build_script = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
         self.assertIn("for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do", build_script)
         self.assertIn('if [[ "$exe" == "ffplay.exe" ]]; then', build_script)
         self.assertIn('touch "$BUILD_DIR/.build-start-stamp"', build_script)
         self.assertIn('for tier in install build; do', build_script)
+        self.assertIn('for freshness in fresh existing; do', build_script)
         self.assertIn('search_dirs=("$MINGW_PREFIX/bin")', build_script)
         self.assertIn('"$BUILD_DIR"/mpv-x86_64* "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"', build_script)
 
@@ -1777,6 +1958,12 @@ class OfflineSuiteTests(unittest.TestCase):
             bash_bin = str(git_bash) if git_bash.is_file() else None
         if bash_bin is None:
             self.skipTest("build-ci.sh ref validation requires a POSIX or Git Bash runtime")
+        try:
+            bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"Bash runtime cannot be started in this environment: {exc}")
+        if bash_probe.returncode != 0:
+            self.skipTest(f"Bash runtime is restricted in this environment: {bash_probe.stderr.strip()}")
 
         script = """
           if command -v cygpath >/dev/null 2>&1; then
@@ -1804,6 +1991,22 @@ class OfflineSuiteTests(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0, f"Unsafe shell FFmpeg ref accepted: {invalid!r}")
                 self.assertIn("Invalid --ffmpeg-ref", result.stderr)
+
+        commit_script = """
+          if command -v cygpath >/dev/null 2>&1; then
+            TEST_REPO="$(cygpath -u "$TEST_REPO")"
+          fi
+          source "$TEST_REPO/scripts/build-ci.sh"
+          parse_args --ffmpeg-commit "$TEST_COMMIT"
+        """
+        for commit, valid in (("a" * 40, True), ("a" * 12, False), ("A" * 40, False)):
+            result = subprocess.run(
+                [bash_bin, "-c", commit_script],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TEST_REPO": str(REPO_ROOT), "TEST_COMMIT": commit},
+            )
+            self.assertEqual(result.returncode == 0, valid, result.stdout + result.stderr)
 
     def test_verify_build_zip_safety_and_mpv_root_unwrap(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -1855,6 +2058,7 @@ class OfflineSuiteTests(unittest.TestCase):
                     {
                         "clang_version": "23",
                         "ffmpeg_ref": "release/7.1",
+                        "ffmpeg_commit": "d" * 40,
                         "recipe_commit": "b" * 40,
                         "toolchain_digest": "sha256:" + "c" * 64,
                         "revisions": {"ffmpeg": "aaaa"},
@@ -1892,6 +2096,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 "No Warranty",
                 "https://github.com/tsai82118/ffmpeg-mpv-clang23-build/tree/abc",
                 "**FFmpeg Ref:** `release/7.1`",
+                f"**FFmpeg Commit:** `{'d' * 40}`",
                 f"**mpv-winbuild-cmake Recipe Commit:** `{'b' * 40}`",
                 f"**Toolchain Image Digest:** `{'sha256:' + 'c' * 64}`",
                 "/issues",
@@ -1947,12 +2152,23 @@ class OfflineSuiteTests(unittest.TestCase):
                     "--expect-wave3",
                     "--allow-opencl",
                     "--toolchain-digest", "sha256:" + "a" * 64,
+                    "--ffmpeg-commit", "d" * 40,
                 ],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(pass_res.returncode, 0, pass_res.stdout + "\n" + pass_res.stderr)
             self.assertEqual(json.loads((stage / "build-report.json").read_text(encoding="utf-8"))["ToolchainDigest"], "sha256:" + "a" * 64)
+            self.assertEqual(json.loads((stage / "build-report.json").read_text(encoding="utf-8"))["FFmpegCommit"], "d" * 40)
+
+            invalid_commit = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "verify_build.py"),
+                 "--stage-dir", str(stage), "--package", "ffmpeg", "--no-report", "--ffmpeg-commit", "d" * 12],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(invalid_commit.returncode, 0)
+            self.assertIn("--ffmpeg-commit must be a full 40-character lowercase SHA", invalid_commit.stderr)
 
             for bad_line in (
                 "FFMPEG_CONFIGURATION=--enable-gpl --enable-version3 --enable-nonfree\n",
@@ -2167,10 +2383,16 @@ class OfflineSuiteTests(unittest.TestCase):
             historical_prefix = "e123456789abc"
             historical = check_updates.query_remote("pkg", "https://example.test/repo.git", historical_prefix)
             self.assertEqual(historical.status, "OK")
-            self.assertEqual(historical.full_sha, historical_prefix)
+            self.assertEqual(historical.sha, historical_prefix[:12])
+            self.assertEqual(historical.full_sha, "")
+            strict_missing = check_updates.query_remote(
+                "ffmpeg", "https://example.test/repo.git", historical_prefix, strict_prefix=True
+            )
+            self.assertEqual(strict_missing.status, "MISSING_REF")
+            self.assertEqual(strict_missing.full_sha, "")
             ambiguous = check_updates.query_remote("pkg", "https://example.test/ambiguous.git", "abcdef0")
-            self.assertEqual(ambiguous.status, "OK")
-            self.assertEqual(ambiguous.full_sha, "abcdef0")
+            self.assertEqual(ambiguous.status, "AMBIGUOUS_REF")
+            self.assertEqual(ambiguous.full_sha, "")
             unreachable_short = check_updates.query_remote("pkg", "https://example.test/offline-short.git", "e123456")
             self.assertEqual(unreachable_short.status, "UNREACHABLE")
             self.assertEqual(check_updates.query_remote("pkg", "unused", annotated).full_sha, annotated)
@@ -2283,7 +2505,7 @@ class OfflineSuiteTests(unittest.TestCase):
             ).stdout.strip()
             queried: list[str] = []
 
-            def fake_query(name: str, _url: str, ref: str) -> check_updates.RemoteQueryResult:
+            def fake_query(name: str, _url: str, ref: str, *, strict_prefix: bool = False) -> check_updates.RemoteQueryResult:
                 queried.append(name)
                 full = "a" * 40
                 return check_updates.RemoteQueryResult(name, ref, "OK", full[:12], full, "")
@@ -2297,6 +2519,25 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertNotIn("codec-lib", queried, "save_snapshot should use local transitive Git checkouts")
             saved = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(saved["revisions"]["codec-lib"], local_sha[:12])
+
+            def ambiguous_query(
+                name: str, url: str, ref: str, *, strict_prefix: bool = False
+            ) -> check_updates.RemoteQueryResult:
+                if name == "ffmpeg":
+                    return check_updates.RemoteQueryResult(
+                        name, ref, "AMBIGUOUS_REF", "AMBIGUOUS_REF", "", "ambiguous test prefix"
+                    )
+                sha = "a" * 40
+                return check_updates.RemoteQueryResult(name, ref, "OK", sha[:12], sha, "")
+
+            with mock.patch.object(check_updates, "query_remote", side_effect=ambiguous_query):
+                incomplete_rc = check_updates.save_snapshot(
+                    root / "recipe", src_dir, output, recipe_commit="b" * 40, prev_revisions=output
+                )
+            incomplete = json.loads(output.read_text(encoding="utf-8"))
+            self.assertNotEqual(incomplete_rc, 0)
+            self.assertFalse(incomplete["verification_complete"])
+            self.assertEqual(incomplete["ambiguous_ref_packages"], ["ffmpeg"])
 
     def test_check_updates_ci_check(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -2349,7 +2590,7 @@ class OfflineSuiteTests(unittest.TestCase):
             orig_query = check_updates.query_remote
             try:
                 queried_during_save: list[str] = []
-                def fake_query(n: str, _u: str, r: str) -> check_updates.RemoteQueryResult:
+                def fake_query(n: str, _u: str, r: str, *, strict_prefix: bool = False) -> check_updates.RemoteQueryResult:
                     queried_during_save.append(n)
                     fsha = mock_shas[n]
                     return check_updates.RemoteQueryResult(n, r, "OK", fsha[:12], fsha, "")
@@ -2400,8 +2641,10 @@ class OfflineSuiteTests(unittest.TestCase):
                 self.assertEqual(d3["changed_packages"], ["ffmpeg"])
 
                 snapshot_bytes = prev_json.read_bytes()
-                for status in ("UNREACHABLE", "MISSING_REF"):
-                    def failed_query(n: str, _u: str, r: str, *, failure: str = status) -> check_updates.RemoteQueryResult:
+                for status in ("UNREACHABLE", "MISSING_REF", "AMBIGUOUS_REF"):
+                    def failed_query(
+                        n: str, _u: str, r: str, *, strict_prefix: bool = False, failure: str = status
+                    ) -> check_updates.RemoteQueryResult:
                         if n == "ffmpeg":
                             return check_updates.RemoteQueryResult(n, r, failure, failure, "", "offline test")
                         sha = mock_shas[n]
@@ -2416,9 +2659,29 @@ class OfflineSuiteTests(unittest.TestCase):
                     self.assertFalse(failed_data["should_build"])
                     self.assertEqual(failed_data["ffmpeg_ref"], "master")
                     self.assertEqual(failed_data["recipe_commit"], init_full_sha)
-                    key = "unreachable_packages" if status == "UNREACHABLE" else "missing_ref_packages"
+                    key = {
+                        "UNREACHABLE": "unreachable_packages",
+                        "MISSING_REF": "missing_ref_packages",
+                        "AMBIGUOUS_REF": "ambiguous_ref_packages",
+                    }[status]
                     self.assertEqual(failed_data[key], ["ffmpeg"])
                     self.assertEqual(prev_json.read_bytes(), snapshot_bytes, "Incomplete check overwrote previous snapshot")
+
+                def invalid_ffmpeg_query(
+                    n: str, _u: str, r: str, *, strict_prefix: bool = False
+                ) -> check_updates.RemoteQueryResult:
+                    if n == "ffmpeg":
+                        return check_updates.RemoteQueryResult(n, r, "OK", "badsha", "badsha", "")
+                    sha = mock_shas[n]
+                    return check_updates.RemoteQueryResult(n, r, "OK", sha[:12], sha, "")
+
+                check_updates.query_remote = invalid_ffmpeg_query
+                invalid_out = root / "invalid-ffmpeg-commit.json"
+                invalid_rc = check_updates.ci_check(recipe, prev_json, "sha111", invalid_out)
+                invalid_data = json.loads(invalid_out.read_text(encoding="utf-8"))
+                self.assertNotEqual(invalid_rc, 0)
+                self.assertFalse(invalid_data["verification_complete"])
+                self.assertEqual(invalid_data["missing_ref_packages"], ["ffmpeg"])
 
                 check_updates.query_remote = fake_query
                 release_out = root / "release-ref.json"
