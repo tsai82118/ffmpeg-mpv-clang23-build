@@ -139,7 +139,7 @@ jobs:
           case "$INPUT_TOOLCHAIN_REF" in
             "") TOOLCHAIN_DIGEST="$LOCK_DIGEST" ;;
             latest)
-              TOOLCHAIN_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REPO}:latest" | awk '$1 == "Digest:" { print $2; exit }')"
+              TOOLCHAIN_DIGEST="$(docker buildx imagetools inspect "${IMAGE_REPO}:latest" | awk '$1 == "Digest:" && !found { print $2; found=1 }')"
               ;;
             sha256:*) TOOLCHAIN_DIGEST="$INPUT_TOOLCHAIN_REF" ;;
             *) echo "ERROR: Invalid toolchain_ref" >&2; exit 2 ;;
@@ -385,7 +385,7 @@ jobs:
         id: ccache-check
         if: always()
         run: |
-          if [[ -d /tmp/ccache ]] && [[ -n "$(find /tmp/ccache -type f -size +0c 2>/dev/null | head -n1)" ]]; then
+          if [[ -d /tmp/ccache ]] && [[ -n "$(find /tmp/ccache -type f -size +0c 2>/dev/null -print -quit)" ]]; then
             echo "has_files=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_files=false" >> "$GITHUB_OUTPUT"
@@ -481,7 +481,7 @@ jobs:
           mkdir -p "$ASSETS"
 
           find /tmp/dist -maxdepth 2 -type f \( -name '*.zip' -o -name 'build-report-*.json' \) -exec cp -f {} "$ASSETS/" \;
-          REV_SRC="$(find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' | head -n1)"
+          REV_SRC="$(find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' -print -quit)"
           if [[ -n "$REV_SRC" ]]; then
             cp -f "$REV_SRC" "$ASSETS/revisions.json"
           fi

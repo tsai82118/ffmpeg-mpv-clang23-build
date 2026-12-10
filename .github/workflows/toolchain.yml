@@ -105,6 +105,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract existing GHCR :latest toolchain (repackage_only)
+        id: repackage
         if: ${{ inputs.repackage_only == true }}
         env:
           GH_REPOSITORY: ${{ github.repository }}
@@ -113,6 +114,17 @@ jobs:
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain:latest"
           echo "Pulling existing toolchain image: $IMAGE"
           docker pull "$IMAGE"
+          IMAGE_INSPECT="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")"
+          IMAGE_DIGEST=""
+          if [[ "$IMAGE_INSPECT" =~ (sha256:[0-9a-f]{64}) ]]; then
+            IMAGE_DIGEST="${BASH_REMATCH[1]}"
+          fi
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Could not resolve immutable digest for pulled toolchain image: $IMAGE" >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Pinned repackage source image digest: $IMAGE_DIGEST"
           rm -rf /tmp/toolchain-out
           mkdir -p /tmp/toolchain-out
           cid="$(docker create "$IMAGE")"
@@ -126,7 +138,7 @@ jobs:
           fi
           CLANG_BIN="/tmp/toolchain-out/clang_root_${CLANG_VER}/bin"
           python3 -c '
-          import os, sys
+          import os, re, sys
           clang_ver = sys.argv[1]
           bin_dir = sys.argv[2]
           if os.path.isdir(bin_dir):
@@ -149,6 +161,42 @@ jobs:
                           os.symlink(new_target, p)
                           fixed += 1
               print(f"Relocated {fixed} absolute symlinks in {bin_dir}")
+              new_clang_root = os.path.abspath(os.path.dirname(bin_dir))
+              sysroot_base = os.path.abspath(os.path.join(new_clang_root, ".."))
+              # \x27 above avoids a literal single quote terminating the shell python3 -c string.
+              clang_root_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/clang_root[^/\s\"\x27:;=,()`<>|&*]*(?=$|[\s\"\x27/:;,=`<>|&])")
+              mingw_re = re.compile(r"(?:/[^\s\"\x27:;=,()`<>|&/]+)*/(?:x86_64-w64-mingw32|sysroot-x86-64(?:-v3)?)(?=$|[\s\"\x27/:;,=`<>|&])")
+              fixed_wrappers = 0
+              for name in sorted(os.listdir(bin_dir)):
+                  p = os.path.join(bin_dir, name)
+                  if os.path.islink(p) or not os.path.isfile(p):
+                      continue
+                  st = os.stat(p)
+                  if os.name == "posix" and not st.st_mode & 0o111:
+                      continue
+                  with open(p, "rb") as fh:
+                      data = fh.read()
+                  if data.startswith(b"\x7fELF"):
+                      continue
+                  if not data.startswith(b"#!"):
+                      continue
+                  try:
+                      text = data.decode("utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  new_text = clang_root_re.sub(lambda m: new_clang_root, text)
+                  def _mingw_repl(m, _base=sysroot_base):
+                      matched = m.group(0)
+                      if matched == "/usr" or matched.startswith("/usr/"):
+                          return matched
+                      return os.path.join(_base, os.path.basename(matched))
+                  new_text = mingw_re.sub(_mingw_repl, new_text)
+                  if new_text != text:
+                      with open(p, "wb") as fh:
+                          fh.write(new_text.encode("utf-8"))
+                      os.chmod(p, st.st_mode & 0o7777)
+                      fixed_wrappers += 1
+              print(f"Relocated {fixed_wrappers} text wrapper(s) in {bin_dir}")
           ' "$CLANG_VER" "$CLANG_BIN"
           HOST_CLANG="$CLANG_BIN/clang"
           CROSS_CLANG="$CLANG_BIN/x86_64-w64-mingw32-clang"
@@ -304,7 +352,7 @@ jobs:
           RUST_TOOLCHAIN: ${{ steps.meta.outputs.rust_toolchain }}
           CLANG_FULL_VERSION: ${{ steps.meta.outputs.clang_full_version }}
           IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
-          IMAGE_DIGEST: ${{ steps.image-push.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image-push.outputs.digest || steps.repackage.outputs.digest }}
           GH_REPOSITORY: ${{ github.repository }}
           REPACKAGE_ONLY: ${{ inputs.repackage_only }}
         run: |
@@ -413,7 +461,7 @@ jobs:
           BUILT_UTC: ${{ steps.meta.outputs.built_utc }}
           RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
           IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
-          IMAGE_DIGEST: ${{ steps.image-push.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.image-push.outputs.digest || steps.repackage.outputs.digest }}
           GH_SHA: ${{ github.sha }}
           GH_REPOSITORY: ${{ github.repository }}
         run: |

@@ -744,7 +744,14 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn('ninja -C "$BUILD_DIR" -t query llvm-wrapper', build_ci)
         self.assertNotIn("-t targets all", build_ci)
         self.assertIn("discard_stale_full_lto_backups", build_ci)
-        self.assertIn('if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then', build_ci)
+        self.assertIn('if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then', build_ci)
+        self.assertIn(".ci-full-${tool}", build_ci)
+        self.assertIn("sed 's/-flto=thin/-flto=full/g'", build_ci)
+        self.assertIn(r'exec "\$full_orig"', build_ci)
+        self.assertIn(
+            'FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 "$CROSS_CLANG" -### -c "$BUILD_DIR/.full-lto-preflight/a1.c" 2>&1',
+            build_ci,
+        )
         self.assertIn('grep -Fq -- "-march=$GCC_ARCH"', build_ci)
         self.assertIn('grep -Fq -- "$MINGW_PREFIX"', build_ci)
         self.assertIn("full_lto_vsprintf_ref)(char *, const char *, va_list)", build_ci)
@@ -752,8 +759,8 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("#include <stdarg.h>", build_ci)
         self.assertIn("va_start(ap, fmt)", build_ci)
         self.assertIn('LTO=0 CCACHE_DISABLE=1 "$CROSS_CLANG"', build_ci)
-        self.assertIn('args+=("-flto=full")', build_ci)
-        self.assertIn("exec env LTO=0", build_ci)
+        self.assertIn(r'LTO=0 exec "\$orig"', build_ci)
+        self.assertIn(r'"\$orig" "\${args[@]}" -flto=full', build_ci)
         self.assertEqual(build_ci.count('FULL_LTO_TIER="off"'), 2)
         self.assertIn(
             'if [[ -z "$ACTIVE_FULL_LTO_C_PKGS" && -z "$ACTIVE_FULL_LTO_RUST_PKGS" ]]; then',
@@ -810,7 +817,8 @@ class OfflineSuiteTests(unittest.TestCase):
                 'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
                 f'exec {stale_mingw.as_posix()}/bin/clang "$@"\n'
                 'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
-                'exec /opt/toolchain/sysroot-x86-64-v3/bin/clang "$@"\n',
+                'exec /opt/toolchain/sysroot-x86-64-v3/bin/clang "$@"\n'
+                'exec /tmp/toolchain-out/sysroot-x86-64/bin/clang "$@"\n',
                 encoding="utf-8",
                 newline="\n",
             )
@@ -850,6 +858,7 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertIn(f"{expected_mingw}/bin/clang", rewritten)
             self.assertNotIn(stale_mingw.as_posix(), rewritten)
             self.assertNotIn("sysroot-x86-64-v3", rewritten)
+            self.assertNotIn("/tmp/toolchain-out/sysroot-x86-64", rewritten)
             self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
             self.assertNotIn("/tmp/toolchain-out/clang_root_23", rewritten)
             self.assertNotIn("/work/old/build/x86_64-w64-mingw32", rewritten)
@@ -902,7 +911,8 @@ class OfflineSuiteTests(unittest.TestCase):
                 'CLANG_ROOT="/tmp/toolchain-out/clang_root_23"\n'
                 'PKG_CONFIG_LIBDIR="/work/old/build/x86_64-w64-mingw32/lib/pkgconfig:/work/old/build/x86_64-w64-mingw32/share/pkgconfig"\n'
                 'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n'
-                'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n',
+                'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n'
+                'exec /tmp/toolchain-out/sysroot-x86-64/bin/clang "$@"\n',
                 encoding="utf-8",
                 newline="\n",
             )
@@ -942,10 +952,79 @@ class OfflineSuiteTests(unittest.TestCase):
             )
             self.assertIn(f"{expected_sysroot}/bin/clang", rewritten)
             self.assertNotIn("/opt/toolchain/sysroot-x86-64/", rewritten)
+            self.assertNotIn("/tmp/toolchain-out/sysroot-x86-64", rewritten)
             self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
             self.assertNotIn("/tmp/toolchain-out/clang_root_23", rewritten)
             self.assertNotIn("/work/old/build/x86_64-w64-mingw32", rewritten)
             self.assertEqual(elf_file.read_bytes(), elf_bytes)
+
+    def test_toolchain_repackage_python_relocates_text_wrappers(self) -> None:
+        tc_txt = (REPO_ROOT / ".github" / "workflows" / "toolchain.yml").read_text(encoding="utf-8")
+        anchor = tc_txt.index('CLANG_BIN="/tmp/toolchain-out/clang_root_${CLANG_VER}/bin"')
+        marker = "python3 -c '\n"
+        start = tc_txt.index(marker, anchor) + len(marker)
+        end_marker = "\n" + " " * 10 + "' \"$CLANG_VER\" \"$CLANG_BIN\""
+        end = tc_txt.index(end_marker, start)
+        raw_block = tc_txt[start:end]
+        code = "\n".join(
+            line[10:] if line.startswith(" " * 10) else line
+            for line in raw_block.splitlines()
+        ) + "\n"
+        elf_bytes = b"\x7fELF\x02\x01\x01\x00/opt/toolchain/clang_root_23/bin/clang\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "clang_root_23" / "bin"
+            bin_dir.mkdir(parents=True)
+            wrapper = bin_dir / "x86_64-w64-mingw32-clang"
+            wrapper.write_text(
+                "#!/bin/bash\n"
+                'exec /opt/toolchain/clang_root_23/bin/clang "$@"\n'
+                'exec /opt/toolchain/sysroot-x86-64-v3/bin/clang "$@"\n'
+                'exec /opt/toolchain/sysroot-x86-64/bin/clang "$@"\n'
+                'PKG_CONFIG_LIBDIR="/opt/toolchain/sysroot-x86-64/lib/pkgconfig:/opt/toolchain/sysroot-x86-64/share/pkgconfig"\n'
+                'PATH="/usr/bin:/opt/toolchain/clang_root_23/bin:$PATH"\n'
+                'exec /usr/x86_64-w64-mingw32/bin/clang "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            wrapper.chmod(0o755)
+            elf_file = bin_dir / "clang"
+            elf_file.write_bytes(elf_bytes)
+            elf_file.chmod(0o755)
+            link = bin_dir / "clang-link"
+            try:
+                link.symlink_to("/opt/toolchain/clang_root_23/bin/clang")
+            except OSError:
+                link = None
+            reloc_py = root / "repackage_relocate.py"
+            reloc_py.write_text(code, encoding="utf-8", newline="\n")
+            env = os.environ.copy()
+            env["PATH"] = ""
+            result = subprocess.run(
+                [sys.executable, str(reloc_py), "23", str(bin_dir)],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(root),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected_clang = str(root / "clang_root_23")
+            expected_sysroot = str(root / "sysroot-x86-64")
+            expected_sysroot_v3 = str(root / "sysroot-x86-64-v3")
+            rewritten = wrapper.read_text(encoding="utf-8")
+            self.assertIn(f"exec {expected_clang}/bin/clang", rewritten)
+            self.assertIn(f"exec {expected_sysroot_v3}/bin/clang", rewritten)
+            self.assertIn(f"exec {expected_sysroot}/bin/clang", rewritten)
+            self.assertIn(
+                f'PKG_CONFIG_LIBDIR="{expected_sysroot}/lib/pkgconfig:{expected_sysroot}/share/pkgconfig"',
+                rewritten,
+            )
+            self.assertIn('PATH="/usr/bin:' + expected_clang + '/bin:$PATH"', rewritten)
+            self.assertIn("/usr/x86_64-w64-mingw32/bin/clang", rewritten)
+            self.assertNotIn("/opt/toolchain/", rewritten)
+            self.assertEqual(elf_file.read_bytes(), elf_bytes)
+            if link is not None:
+                self.assertEqual(os.readlink(link), "clang")
 
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [
@@ -1335,7 +1414,9 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(set(tc_on), {"workflow_dispatch"})
             full_lto_input = db_on["workflow_dispatch"]["inputs"]["full_lto_tier"]
             self.assertEqual(full_lto_input["default"], "auto")
-            self.assertEqual(full_lto_input["options"], ["auto", "off", "0", "1", "2", "3"])
+            # PyYAML (YAML 1.1) parses the unquoted choice option `off` as boolean False.
+            normalized_options = ["off" if option is False else option for option in full_lto_input["options"]]
+            self.assertEqual(normalized_options, ["auto", "off", "0", "1", "2", "3"])
             self.assertEqual(tc_data["permissions"], {"contents": "read"})
             self.assertEqual(
                 tc_data["jobs"]["build-toolchain"]["permissions"],
@@ -1704,6 +1785,20 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("Gemini (Google)", contributors_txt)
         self.assertIn('CCACHE_DISABLE=1 "$compiler" --version 2>&1', toolchain_yml)
         self.assertIn("preview", toolchain_yml)
+        self.assertIn("id: repackage", toolchain_yml)
+        self.assertIn("docker inspect --format='{{index .RepoDigests 0}}'", toolchain_yml)
+        self.assertIn("sha256:[0-9a-f]{64}", toolchain_yml)
+        self.assertEqual(
+            toolchain_yml.count("${{ steps.image-push.outputs.digest || steps.repackage.outputs.digest }}"),
+            2,
+        )
+        self.assertIn(r'b"\x7fELF"', toolchain_yml)
+        self.assertIn("clang_root[^/", toolchain_yml)
+        self.assertIn("sysroot-x86-64(?:-v3)?", toolchain_yml)
+        self.assertIn("""awk '$1 == "Digest:" && !found { print $2; found=1 }'""", daily_yml)
+        self.assertIn("find /tmp/ccache -type f -size +0c 2>/dev/null -print -quit", daily_yml)
+        self.assertIn("find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' -print -quit", daily_yml)
+        self.assertNotIn("| head -n1", daily_yml)
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
 
     def test_toolchain_2026_12_09_checksum_snapshot(self) -> None:

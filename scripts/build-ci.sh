@@ -221,7 +221,7 @@ fix_host_ownership() {
 
 on_exit() {
     stop_ci_heartbeat
-    if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then
+    if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then
         restore_full_lto_clang_wrappers
     fi
     fix_host_ownership
@@ -607,15 +607,17 @@ FULL_LTO_WRAPPED_TOOLS=(
 FULL_LTO_WRAPPERS_ACTIVE=0
 
 restore_full_lto_clang_wrappers() {
-    local tool orig wrapper
+    local tool orig wrapper full_orig
     [[ -n "${CLANG_ROOT:-}" ]] || return 0
     for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
         orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
         wrapper="$CLANG_ROOT/bin/$tool"
+        full_orig="$CLANG_ROOT/bin/.ci-full-${tool}"
         if [[ -e "$orig" || -L "$orig" ]]; then
             rm -f "$wrapper"
             mv -f "$orig" "$wrapper"
         fi
+        rm -f "$full_orig"
     done
     FULL_LTO_WRAPPERS_ACTIVE=0
 }
@@ -624,22 +626,24 @@ discard_stale_full_lto_backups() {
     local tool orig
     [[ -n "${CLANG_ROOT:-}" ]] || return 0
     for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
-        orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
-        if [[ -e "$orig" || -L "$orig" ]]; then
-            log "Discarding stale Full LTO wrapper backup from a previous run: $orig"
-            rm -f "$orig"
-        fi
+        for orig in "$CLANG_ROOT/bin/.ci-orig-${tool}" "$CLANG_ROOT/bin/.ci-full-${tool}"; do
+            if [[ -e "$orig" || -L "$orig" ]]; then
+                log "Discarding stale Full LTO wrapper backup from a previous run: $orig"
+                rm -f "$orig"
+            fi
+        done
     done
     FULL_LTO_WRAPPERS_ACTIVE=0
 }
 
 install_full_lto_clang_wrappers() {
-    local tool path orig
+    local tool path orig full_orig lto_probe_output
     [[ -w "$CLANG_ROOT/bin" ]] || return 1
     restore_full_lto_clang_wrappers
     for tool in "${FULL_LTO_WRAPPED_TOOLS[@]}"; do
         path="$CLANG_ROOT/bin/$tool"
         orig="$CLANG_ROOT/bin/.ci-orig-${tool}"
+        full_orig="$CLANG_ROOT/bin/.ci-full-${tool}"
         if [[ ! -e "$path" && ! -L "$path" ]]; then
             echo "ERROR: Cannot install Full LTO wrapper; original compiler is missing: $path" >&2
             restore_full_lto_clang_wrappers
@@ -649,11 +653,21 @@ install_full_lto_clang_wrappers() {
             restore_full_lto_clang_wrappers
             return 1
         fi
+        rm -f "$full_orig"
+        if [[ -f "$orig" && ! -L "$orig" ]] && grep -q '^#!' "$orig" && grep -q -- '-flto=thin' "$orig"; then
+            if ! sed 's/-flto=thin/-flto=full/g' "$orig" > "$full_orig"; then
+                rm -f "$full_orig"
+                restore_full_lto_clang_wrappers
+                return 1
+            fi
+            chmod "$(stat -c '%a' "$orig" 2>/dev/null || printf 755)" "$full_orig"
+        fi
         cat > "$path" <<WRAPPER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
 tool_dir="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 orig="\$tool_dir/.ci-orig-${tool}"
+full_orig="\$tool_dir/.ci-full-${tool}"
 args=("\$@")
 promote=1
 if [[ "\${FULL_LTO_PROMOTE:-0}" != "1" || "\${LTO:-1}" == "0" || "\${CONF:-0}" == "1" ]]; then promote=0; fi
@@ -663,25 +677,38 @@ for arg in "\${args[@]}"; do
     esac
 done
 if [[ "\$promote" -eq 1 ]]; then
-    has_full=0
     for i in "\${!args[@]}"; do
         if [[ "\${args[i]}" == "-flto=thin" ]]; then
             args[i]="-flto=full"
-            has_full=1
-        elif [[ "\${args[i]}" == "-flto=full" ]]; then
-            has_full=1
         fi
     done
-    if [[ "\$has_full" -eq 0 ]]; then
-        args+=("-flto=full")
+    if [[ -x "\$full_orig" ]]; then
+        exec "\$full_orig" "\${args[@]}"
     fi
     # LTO=0 only suppresses the inner wrapper's injected -flto=thin/-flto-jobs; its sysroot/arch/linker flags are unchanged.
-    exec env LTO=0 "\$orig" "\${args[@]}"
+    LTO=0 exec "\$orig" "\${args[@]}" -flto=full
 fi
 exec "\$orig" "\$@"
 WRAPPER_EOF
         chmod +x "$path"
     done
+    if [[ -n "${BUILD_DIR:-}" && -f "$BUILD_DIR/.full-lto-preflight/a1.c" ]]; then
+        if ! lto_probe_output="$(FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 "$CROSS_CLANG" -### -c "$BUILD_DIR/.full-lto-preflight/a1.c" 2>&1)"; then
+            echo "ERROR: Full-LTO promotion probe failed for $CROSS_CLANG; disabling C Full LTO." >&2
+            restore_full_lto_clang_wrappers
+            return 1
+        fi
+        if [[ "$lto_probe_output" != *"-flto=full"* ]]; then
+            echo "ERROR: Full-LTO promotion probe for $CROSS_CLANG does not contain -flto=full; disabling C Full LTO." >&2
+            restore_full_lto_clang_wrappers
+            return 1
+        fi
+        if [[ "$lto_probe_output" == *"-flto=thin"* ]]; then
+            echo "ERROR: Full-LTO promotion probe for $CROSS_CLANG still contains -flto=thin; disabling C Full LTO." >&2
+            restore_full_lto_clang_wrappers
+            return 1
+        fi
+    fi
     FULL_LTO_WRAPPERS_ACTIVE=1
 }
 
