@@ -978,7 +978,7 @@ function Invoke-BuildVerification {
                         @{ Name = 'wave3_drawvg';         Args = @('-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x120:d=0.1', '-vf', "drawvg='moveto 10 10 lineto 100 100 stroke'", '-f', 'null', '-') },
                         @{ Name = 'wave3_qrencode_quirc'; Args = @('-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'qrencodesrc=text=test', '-t', '0.1', '-vf', 'quirc', '-f', 'null', '-') },
                         @{ Name = 'wave3_vidstab';        Args = @('-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x120:d=0.2', '-vf', 'vidstabdetect=result=vidstab.trf', '-f', 'null', '-') },
-                        @{ Name = 'wave3_chromaprint';    Args = @('-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=440:d=1.0', '-f', 'chromaprint', '-') }
+                        @{ Name = 'wave3_chromaprint';    Args = @('-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=440:d=3.0', '-f', 'chromaprint', '-') }
                     )
                 }
                 foreach ($item in $matrix) {

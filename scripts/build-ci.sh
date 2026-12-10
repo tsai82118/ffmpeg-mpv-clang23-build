@@ -902,11 +902,17 @@ python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" \
     --rust-pkgs "$ACTIVE_FULL_LTO_RUST_PKGS"
 
 # Configure CMake
-CMAKE_EXTRA=(-DCLANG_PACKAGES_LTO=ON "-DLLD_LTO_ALL_THREADS=$AUTO_LLD_LTO_ALL_THREADS")
+CMAKE_EXTRA=(-DCLANG_PACKAGES_LTO=ON -DLLD_LTO_ALL_THREADS=OFF)
 CLANG_FLAGS="-mguard=cf"
 LLD_FLAGS="--guard-cf"
 THINLTO_CACHE_DIR="$BUILD_DIR/thinlto-cache"
 mkdir -p "$THINLTO_CACHE_DIR"
+cleanup_thinlto_cache() {
+    if [[ "${AUTO_AUTO_PRUNE_BUILD:-0}" == "1" && -n "${THINLTO_CACHE_DIR:-}" ]]; then
+        log "Pruning ThinLTO cache to reclaim runner disk space: $THINLTO_CACHE_DIR"
+        rm -rf "$THINLTO_CACHE_DIR"
+    fi
+}
 if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
     CLANG_FLAGS="-mguard=cf -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math -ffp-contract=on -Wno-unused-command-line-argument"
     LLD_FLAGS="--guard-cf --gc-sections --icf=safe -Xlink=-opt:lldlto=3 -Xlink=-opt:lldltocgo=3"
@@ -964,11 +970,13 @@ touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
 if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
+    cleanup_thinlto_cache
     CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
     dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
     exit 1
 fi
 stop_ci_heartbeat
+cleanup_thinlto_cache
 CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
 
 # Snapshot exact upstream revisions

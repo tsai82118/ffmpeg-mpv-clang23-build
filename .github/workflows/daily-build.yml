@@ -277,7 +277,8 @@ jobs:
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
-            /usr/local/share/boost
+            /usr/local/share/boost \
+            /usr/local/.ghcup
           sudo docker image prune -af || true
           df -h /
 

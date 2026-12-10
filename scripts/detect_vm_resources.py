@@ -127,7 +127,10 @@ def detect_memory() -> dict[str, float | None]:
 
 
 def detect_disk(work_path: Path) -> tuple[float, float]:
-    usage = shutil.disk_usage(work_path)
+    candidate = work_path.resolve()
+    if not candidate.is_dir():
+        candidate = next((parent for parent in candidate.parents if parent.is_dir()), Path.cwd())
+    usage = shutil.disk_usage(candidate)
     return usage.total / (1024 ** 3), usage.free / (1024 ** 3)
 
 
@@ -281,7 +284,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Print the resource report as JSON")
     parser.add_argument("--report", nargs="?", const="", help="Write a JSON report in work-dir, or to the optional path")
     parser.add_argument("--license", choices=["gpl", "nonfree"], default="gpl")
-    parser.add_argument("--full-lto-tier", default="auto", choices=["auto", "off", "0", "1", "2", "3"])
+    parser.add_argument(
+        "--full-lto-tier",
+        default="auto",
+        choices=["auto", "off", "none", "disable", "disabled", "0", "1", "2", "3"],
+    )
     parser.add_argument("--simulate-cpus", type=int)
     parser.add_argument("--simulate-ram-gb", type=float)
     parser.add_argument("--simulate-swap-gb", type=float)
@@ -292,20 +299,25 @@ def main(argv: list[str] | None = None) -> int:
     if any(v is not None and v < 0 for v in (args.simulate_ram_gb, args.simulate_swap_gb, args.simulate_disk_gb)):
         parser.error("simulated resource values cannot be negative")
 
-    _, _, _, detected_cpus = detect_cpus()
+    physical_cpus, affinity_cpus, quota_cpus, detected_cpus = detect_cpus()
     memory = detect_memory()
     disk_total, disk_free = detect_disk(args.work_dir)
     cpus = args.simulate_cpus or detected_cpus
     ram = args.simulate_ram_gb if args.simulate_ram_gb is not None else float(memory["eff_ram_gb"] or 0.0)
     avail_ram = min(ram, float(memory["avail_ram_gb"] or ram)) if args.simulate_ram_gb is None else ram
-    swap = args.simulate_swap_gb if args.simulate_swap_gb is not None else float(memory["swap_gb"] or 0.0)
+    if args.simulate_swap_gb is not None:
+        swap = args.simulate_swap_gb
+    else:
+        host_swap = float(memory["swap_gb"] or 0.0)
+        cgroup_swap = memory["cgroup_swap_gb"]
+        swap = min(host_swap, float(cgroup_swap)) if cgroup_swap is not None else host_swap
     if args.simulate_disk_gb is not None:
         disk_free = args.simulate_disk_gb
     profile = compute_profile(cpus, ram, avail_ram, swap, disk_free, args.full_lto_tier, args.license)
     report: dict[str, Any] = {
-        "physical_cpus": detect_cpus()[0],
-        "affinity_cpus": detect_cpus()[1],
-        "cgroup_quota_cpus": detect_cpus()[2],
+        "physical_cpus": physical_cpus,
+        "affinity_cpus": affinity_cpus,
+        "cgroup_quota_cpus": quota_cpus,
         "host_ram_gb": memory["host_ram_gb"],
         "cgroup_ram_gb": memory["cgroup_ram_gb"],
         "swap_gb": swap,

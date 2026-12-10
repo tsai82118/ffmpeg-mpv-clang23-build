@@ -12,18 +12,52 @@ C_ENV_PREFIX = "env FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto"
 RUST_ENV_PREFIX = "env CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1"
 
 PACKAGE_ALIASES = {
-    "opus": ("opus",), "lame": ("lame",), "soxr": ("soxr",), "libsoxr": ("soxr",),
-    "zimg": ("zimg",), "libzimg": ("zimg",), "vmaf": ("vmaf",), "libass": ("libass",),
-    "libplacebo": ("libplacebo",), "fdk-aac": ("fdk-aac",), "fdk-xhe-aac": ("fdk-xhe-aac",),
-    "libfdk-aac": ("fdk-aac",), "libfdk-xhe-aac": ("fdk-xhe-aac",), "x264": ("x264",),
-    "dav1d": ("dav1d",), "x265": ("x265",), "mpv": ("mpv",), "kvazaar": ("kvazaar",),
-    "openh264": ("openh264",), "liblc3": ("liblc3",), "libvidstab": ("vidstab",), "vidstab": ("vidstab",),
-    "rubberband": ("rubberband",), "svtav1": ("svtav1",), "aom": ("aom",), "vpx": ("libvpx",),
-    "libvpx": ("libvpx",), "vvenc": ("vvenc",), "vvdec": ("vvdec",), "libjxl": ("libjxl",),
-    "xeve": ("xeve",), "xevd": ("xevd",), "openapv": ("openapv",), "svtjpegxs": ("svtjpegxs",),
-    "whisper": ("whisper",), "libwebp": ("libwebp",), "openjpeg": ("openjpeg",), "lcms2": ("lcms2",),
-    "freetype2": ("freetype",), "harfbuzz": ("harfbuzz",), "ffmpeg": ("ffmpeg",),
-    "libdovi": ("libdovi",), "rav1e": ("rav1e",), "librsvg": ("librsvg",), "mpeghdec": ("mpeghdec",),
+    "opus": ("opus",),
+    "lame": ("lame",),
+    "soxr": ("libsoxr", "soxr"),
+    "libsoxr": ("libsoxr", "soxr"),
+    "zimg": ("libzimg", "zimg"),
+    "libzimg": ("libzimg", "zimg"),
+    "vmaf": ("vmaf",),
+    "libass": ("libass",),
+    "libplacebo": ("libplacebo",),
+    "fdk-aac": ("fdk-aac",),
+    "fdk-xhe-aac": ("fdk-xhe-aac",),
+    "libfdk-aac": ("fdk-aac",),
+    "libfdk-xhe-aac": ("fdk-xhe-aac",),
+    "x264": ("x264",),
+    "dav1d": ("dav1d",),
+    "x265": ("x265",),
+    "mpv": ("mpv",),
+    "kvazaar": ("kvazaar",),
+    "openh264": ("openh264",),
+    "liblc3": ("liblc3",),
+    "libvidstab": ("vidstab", "libvidstab"),
+    "vidstab": ("vidstab", "libvidstab"),
+    "rubberband": ("rubberband",),
+    "svtav1": ("svtav1", "svt-av1"),
+    "aom": ("aom",),
+    "vpx": ("libvpx", "vpx"),
+    "libvpx": ("libvpx", "vpx"),
+    "vvenc": ("vvenc",),
+    "vvdec": ("vvdec",),
+    "libjxl": ("libjxl",),
+    "xeve": ("xeve",),
+    "xevd": ("xevd",),
+    "openapv": ("openapv",),
+    "svtjpegxs": ("svtjpegxs",),
+    "whisper": ("whisper",),
+    "libwebp": ("libwebp",),
+    "openjpeg": ("openjpeg",),
+    "lcms2": ("lcms2",),
+    "freetype2": ("freetype2", "freetype"),
+    "freetype": ("freetype2", "freetype"),
+    "harfbuzz": ("harfbuzz",),
+    "ffmpeg": ("ffmpeg",),
+    "libdovi": ("libdovi",),
+    "rav1e": ("rav1e",),
+    "librsvg": ("librsvg",),
+    "mpeghdec": ("mpeghdec",),
 }
 GPL_FORBIDDEN = {"fdk-aac", "fdk-xhe-aac", "libfdk-aac", "libfdk-xhe-aac", "mpeghdec"}
 RE_CMD_TARGET = re.compile(
@@ -62,12 +96,6 @@ def mark_commands(text: str, prefix: str) -> str:
     for line in lines:
         match = RE_CMD_TARGET.search(line)
         if not match:
-            out.append(line)
-            continue
-        indent_match = re.match(r"^[ \t]*", line)
-        indent = indent_match.group(0) if indent_match else ""
-        command = match.group(2)
-        if line.startswith(indent + prefix + " "):
             out.append(line)
             continue
         insert_at = match.start(2)

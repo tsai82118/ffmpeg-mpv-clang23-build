@@ -66,13 +66,13 @@ def classify_import(name: str, allow_opencl: bool = False, is_delay: bool = Fals
         return "windows_inbox"
     if lower == "winspool.drv":
         return "windows_inbox"
+    if not re.match(r"^[a-z0-9_.-]+\.dll$", lower):
+        return None
     stem = Path(lower).stem
-    if lower.endswith(".dll") and stem in GRAPHICS_LOADER_DLLS:
+    if stem in GRAPHICS_LOADER_DLLS:
         return "graphics_loader"
     if allow_opencl and stem in OPENCL_LOADER_DLLS:
         return "opencl_loader"
-    if not re.match(r"^[a-z0-9_.-]+\.dll$", lower):
-        return None
     if is_delay and stem in OPTIONAL_DELAY_LOAD_DLLS:
         return "optional_delay_load"
     return "windows_inbox" if stem in WINDOWS_INBOX_DLLS else None

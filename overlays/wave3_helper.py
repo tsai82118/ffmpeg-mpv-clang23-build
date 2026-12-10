@@ -750,6 +750,19 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_whisper_version(cm_txt: str) -> str:
+    vm = re.search(r"project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)*)", cm_txt)
+    if vm:
+        return vm.group(1)
+    parts: list[str] = []
+    for part in ("MAJOR", "MINOR", "PATCH"):
+        match = re.search(rf"set\(\s*WHISPER_VERSION_{part}\s+\"?(\d+)\"?\s*\)", cm_txt)
+        if not match:
+            return "1.8.0"
+        parts.append(match.group(1))
+    return ".".join(parts)
+
+
 def cmd_build_whisper(args: argparse.Namespace) -> int:
     lib_dir = args.prefix / "lib"
     has_vulkan_target = (
@@ -853,12 +866,7 @@ set(CMAKE_EXE_LINKER_FLAGS "" CACHE STRING "" FORCE)
     strip_shared_artifacts(args.prefix, ["*whisper*.dll*", "*ggml*.dll*"])
 
     cm_txt = (args.src / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
-    vm = re.search(r'project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)*)', cm_txt)
-    if vm:
-        ver = vm.group(1)
-    else:
-        version_parts = [os.environ.get(f"WHISPER_VERSION_{part}", "").strip() for part in ("MAJOR", "MINOR", "PATCH")]
-        ver = ".".join(version_parts) if all(re.fullmatch(r"\d+", part) for part in version_parts) else "1.8.0"
+    ver = _extract_whisper_version(cm_txt)
 
     for raw_ggml in sorted(lib_dir.glob("ggml*.a")):
         if not raw_ggml.name.startswith("lib"):

@@ -421,6 +421,7 @@ class OfflineSuiteTests(unittest.TestCase):
                 if cargo is not None:
                     self.assertEqual(profile["AUTO_CARGO_BUILD_JOBS"], cargo)
                 self.assertEqual(profile["AUTO_FULL_LTO_TIER"], full_tier)
+                self.assertEqual(profile["AUTO_USE_MIMALLOC"], 0 if tier == "TIGHT_FREE" else 1)
                 self.assertEqual(profile["AUTO_FULL_LTO_PARTITIONS"], 1)
                 self.assertEqual(profile["AUTO_LLD_LTO_ALL_THREADS"], "OFF")
                 self.assertEqual(profile["AUTO_RUST_LTO"], "thin")
@@ -439,6 +440,50 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertEqual(off["AUTO_FULL_LTO_C_PKGS"], ())
         self.assertEqual(off["AUTO_FULL_LTO_RUST_PKGS"], ())
         self.assertEqual(off["AUTO_FULL_LTO_PARTITIONS"], 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_work_dir = Path(tmp) / "not-created" / "nested"
+            total_gb, free_gb = vm.detect_disk(missing_work_dir)
+            self.assertGreater(total_gb, 0)
+            self.assertGreater(free_gb, 0)
+
+            memory = {
+                "host_ram_gb": 16.0,
+                "cgroup_ram_gb": 16.0,
+                "eff_ram_gb": 16.0,
+                "avail_ram_gb": 12.0,
+                "swap_gb": 8.0,
+                "cgroup_swap_gb": 2.0,
+            }
+            output = io.StringIO()
+            with mock.patch.object(vm, "detect_cpus", return_value=(8, 8, 4.0, 4)) as detect_cpus, \
+                    mock.patch.object(vm, "detect_memory", return_value=memory), \
+                    mock.patch("sys.stdout", output):
+                rc = vm.main(["--work-dir", str(missing_work_dir), "--json"])
+            self.assertEqual(rc, 0)
+            detect_cpus.assert_called_once()
+            self.assertEqual(json.loads(output.getvalue())["swap_gb"], 2.0)
+            output = io.StringIO()
+            with mock.patch("sys.stdout", output):
+                rc = vm.main([
+                    "--work-dir", str(missing_work_dir), "--full-lto-tier", "disabled",
+                    "--simulate-cpus", "2", "--simulate-ram-gb", "12.7",
+                    "--simulate-swap-gb", "0", "--simulate-disk-gb", "40", "--json",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(output.getvalue())["profile"]["AUTO_FULL_LTO_TIER"], "off")
+
+    def test_extract_whisper_version_fallbacks(self) -> None:
+        helper = load_script_module(REPO_ROOT / "overlays" / "wave3_helper.py", "test_wave3_whisper_version")
+        self.assertEqual(helper._extract_whisper_version("project(whisper.cpp VERSION 1.7.6)"), "1.7.6")
+        self.assertEqual(
+            helper._extract_whisper_version(
+                "set(WHISPER_VERSION_MAJOR 1)\n"
+                "set(WHISPER_VERSION_MINOR 9)\n"
+                "set(WHISPER_VERSION_PATCH 2)\n"
+            ),
+            "1.9.2",
+        )
+        self.assertEqual(helper._extract_whisper_version(""), "1.8.0")
 
     def test_apply_full_lto_tiers_idempotency_and_gpl_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -448,14 +493,17 @@ class OfflineSuiteTests(unittest.TestCase):
             recipes = {
                 "x264.cmake": "ExternalProject_Add(x264\n    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -S <SOURCE_DIR>\n    BUILD_COMMAND ${EXEC} ninja\n    INSTALL_COMMAND ${EXEC} ninja install\n)\n",
                 "rav1e.cmake": "ExternalProject_Add(rav1e\n    INSTALL_COMMAND python3 helper.py --build-rav1e <SOURCE_DIR> ${MINGW_INSTALL_PREFIX}\n)\n",
-                "librsvg.cmake": "ExternalProject_Add(librsvg\n    BUILD_COMMAND ${EXEC} cargo-cbuild --release\n)\n",
+                "librsvg.cmake": "ExternalProject_Add(librsvg\n    BUILD_COMMAND ${EXEC} LD_PRELOAD= python3 helper.py build_librsvg\n)\n",
                 "fdk-aac.cmake": "ExternalProject_Add(fdk-aac\n    BUILD_COMMAND ${EXEC} make\n)\n",
+                "libsoxr.cmake": "ExternalProject_Add(libsoxr\n    BUILD_COMMAND ${EXEC} make\n)\n",
+                "libzimg.cmake": "ExternalProject_Add(libzimg\n    BUILD_COMMAND ${EXEC} make\n)\n",
+                "freetype2.cmake": "ExternalProject_Add(freetype2\n    BUILD_COMMAND ${EXEC} make\n)\n",
             }
             for name, text in recipes.items():
                 (packages / name).write_text(text, encoding="utf-8", newline="\n")
             cmd = [
                 sys.executable, str(REPO_ROOT / "overlays" / "apply_full_lto_tiers.py"),
-                "--repo", str(repo), "--license", "gpl", "--c-pkgs", "x264,fdk-aac",
+                "--repo", str(repo), "--license", "gpl", "--c-pkgs", "x264,soxr,zimg,freetype2,fdk-aac",
                 "--rust-pkgs", "rav1e,librsvg",
             ]
             first = subprocess.run(cmd, capture_output=True, text=True)
@@ -465,13 +513,41 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual(first_bytes, {p.name: p.read_bytes() for p in packages.glob("*.cmake")})
             self.assertIn(b"FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto", (packages / "x264.cmake").read_bytes())
+            for package_file in ("libsoxr.cmake", "libzimg.cmake", "freetype2.cmake"):
+                self.assertIn(
+                    b"FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto",
+                    (packages / package_file).read_bytes(),
+                    f"missing C Full LTO marker in actual upstream stem {package_file}",
+                )
             self.assertIn(b"CARGO_PROFILE_RELEASE_LTO=fat", (packages / "rav1e.cmake").read_bytes())
+            self.assertIn(b"CARGO_PROFILE_RELEASE_LTO=fat", (packages / "librsvg.cmake").read_bytes())
             self.assertNotIn(b"FULL_LTO_PROMOTE=1", (packages / "fdk-aac.cmake").read_bytes())
             reset = subprocess.run(cmd + ["--reset-only"], capture_output=True, text=True)
             self.assertEqual(reset.returncode, 0, reset.stdout + reset.stderr)
             for p in packages.glob("*.cmake"):
                 self.assertNotIn(b"FULL_LTO_PROMOTE=1", p.read_bytes())
                 self.assertNotIn(b"CARGO_PROFILE_RELEASE_LTO=fat", p.read_bytes())
+
+    def test_verify_toolchain_symlink_and_hardlink_auditing(self) -> None:
+        verifier = load_script_module(REPO_ROOT / "scripts" / "verify_toolchain_release.py", "test_toolchain_link_audit")
+        self.assertEqual(
+            verifier.audit_verbose_listing(
+                ["lrwxrwxrwx user/group 0 2026-12-10 12:00 bin/cc -> clang"], 120000
+            ),
+            1,
+        )
+        with self.assertRaisesRegex(ValueError, "bin/cc.*absolute target"):
+            verifier.audit_verbose_listing(
+                ["lrwxrwxrwx user/group 0 2026-12-10 12:00 bin/cc -> /usr/bin/clang"], 120000
+            )
+        with self.assertRaisesRegex(ValueError, "bin/evil.*escapes extraction root"):
+            verifier.audit_verbose_listing(
+                ["lrwxrwxrwx user/group 0 2026-12-10 12:00 bin/evil -> ../../etc/passwd"], 120000
+            )
+        with self.assertRaisesRegex(ValueError, "traversal"):
+            verifier.audit_verbose_listing(
+                ["hrw-r--r-- user/group 0 2026-12-10 12:00 a link to ../b"], 120000
+            )
 
     def test_verify_toolchain_release_manifest_and_safe_extract(self) -> None:
         verifier = load_script_module(REPO_ROOT / "scripts" / "verify_toolchain_release.py", "test_verify_toolchain_release")
@@ -567,8 +643,6 @@ class OfflineSuiteTests(unittest.TestCase):
                 info.create_system = 3
                 info.external_attr = (stat.S_IFLNK | 0o777) << 16
                 zf.writestr(info, "../target.dll")
-            sys.path.insert(0, str(REPO_ROOT / "scripts"))
-            import verify_build  # type: ignore
             with self.assertRaisesRegex(ValueError, "symlink or special-file"):
                 verify_build.resolve_stage_dir(symlink_zip, package="mpv")
 
@@ -582,6 +656,7 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(verify_build.classify_import("kernel32.dll"), "windows_inbox")
             self.assertEqual(verify_build.classify_import("vulkan-1.dll"), "graphics_loader")
             self.assertEqual(verify_build.classify_import("opencl.dll", allow_opencl=True), "opencl_loader")
+            self.assertIsNone(verify_build.classify_import("opencl.exe", allow_opencl=True))
             self.assertEqual(verify_build.classify_import("vapoursynth.dll", is_delay=True), "optional_delay_load")
             self.assertIsNone(verify_build.classify_import("vapoursynth.dll"))
 
@@ -595,10 +670,37 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn("detect_vm_resources.py", build_ci)
         self.assertIn("apply_full_lto_tiers.py", build_ci)
         wave3 = (REPO_ROOT / "overlays" / "apply_wave3_parity.py").read_text(encoding="utf-8")
-        self.assertIn("CPPFLAGS='-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0'", wave3)
+        self.assertIn('"CPPFLAGS=\'-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0\'"', wave3)
         self.assertNotIn("BUILD_COMMAND ${MAKE} CFLAGS=", wave3)
         self.assertIn("--exclude-all-symbols", wave3)
         self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_ci)
+        self.assertIn('FULL_LTO_TIER="$AUTO_FULL_LTO_TIER"', build_ci)
+        self.assertIn('THINLTO_CACHE_DIR="$BUILD_DIR/thinlto-cache"', build_ci)
+        self.assertIn('BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"', build_ci)
+        self.assertIn("cleanup_thinlto_cache()", build_ci)
+        self.assertIn('"${AUTO_AUTO_PRUNE_BUILD:-0}" == "1"', build_ci)
+        build_done_pos = build_ci.index('if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv')
+        prune_pos = build_ci.index("cleanup_thinlto_cache\nCCACHE_CONFIGPATH", build_done_pos)
+        success_prune_pos = build_ci.index("fi\nstop_ci_heartbeat\ncleanup_thinlto_cache", build_done_pos)
+        stage_pos = build_ci.index("# Stage TWO independent archives", build_done_pos)
+        self.assertLess(build_done_pos, prune_pos)
+        self.assertLess(success_prune_pos, stage_pos)
+        self.assertLess(prune_pos, stage_pos)
+        for flag in (
+            "--top-jobs", "--lto-jobs", "--cargo-jobs", "--no-fast-opt",
+            "--auto-fetch-toolchain", "--toolchain-sums-sha256", "preflight_hybrid_full_lto",
+            "-Xlink=-opt:lldlto=3", "-DLLD_LTO_ALL_THREADS=OFF", '-j "$TOP_NINJA_JOBS"',
+        ):
+            self.assertIn(flag, build_ci)
+        fetch_toolchain = (REPO_ROOT / "scripts" / "fetch-toolchain.sh").read_text(encoding="utf-8")
+        for needle in (
+            "--expected-sums-sha256", "verify_toolchain_release.py", "verify-manifest", "safe-extract",
+            "--proto '=https' --proto-redir '=https' --tlsv1.2",
+        ):
+            self.assertIn(needle, fetch_toolchain)
+        curl_lines = [line.strip() for line in fetch_toolchain.splitlines() if re.match(r"^\s*curl\b", line)]
+        self.assertTrue(curl_lines)
+        self.assertTrue(all("--proto '=https' --proto-redir '=https' --tlsv1.2" in line for line in curl_lines))
         vmaf = (REPO_ROOT / "overlays" / "apply_vmaf_overlay.py").read_text(encoding="utf-8")
         self.assertIn("COMMAND python3 @WAVE3_HELPER@ fix vmaf", vmaf)
         self.assertNotIn("COMMAND bash -c", vmaf)
@@ -608,6 +710,8 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertNotIn("curl -fsSL https://github.com/lu-zero/cargo-c/releases/latest/download", wave3_helper)
         extra_codecs = (REPO_ROOT / "overlays" / "apply_extra_codecs.py").read_text(encoding="utf-8")
         self.assertIn('env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")', extra_codecs)
+        windows_verify = (REPO_ROOT / "scripts" / "Verify-WindowsBuild.ps1").read_bytes().decode("utf-8-sig")
+        self.assertIn("sine=f=440:d=3.0", windows_verify)
 
     def test_encoding_eol_and_py_compile(self) -> None:
         ps1_files = [
@@ -1045,6 +1149,25 @@ class OfflineSuiteTests(unittest.TestCase):
                 "${{ inputs.full_lto_tier || 'auto' }}",
             )
             self.assertIn('--full-lto-tier "$FULL_LTO_TIER"', build_step["run"])
+
+            build_job = db_data["jobs"]["build"]
+            self.assertGreaterEqual(build_job.get("timeout-minutes", 0), 300)
+            build_steps = build_job["steps"]
+            free_disk_idx = next(i for i, step in enumerate(build_steps) if step.get("name") == "Free runner disk space")
+            swap_idx = next(i for i, step in enumerate(build_steps) if step.get("name") == "Configure 6 GB swapfile")
+            build_idx = next(
+                i for i, step in enumerate(build_steps)
+                if step.get("name", "").startswith("Build dual GPLv3 archives")
+            )
+            self.assertLess(free_disk_idx, swap_idx)
+            self.assertLess(swap_idx, build_idx)
+            free_disk_run = build_steps[free_disk_idx]["run"]
+            for path in ("/usr/share/dotnet", "/opt/ghc", "/usr/local/lib/android", "/usr/local/.ghcup"):
+                self.assertIn(path, free_disk_run)
+            swap_run = build_steps[swap_idx]["run"]
+            self.assertIn("fallocate -l 6G /swapfile-ci", swap_run)
+            self.assertIn("count=6144", swap_run)
+            self.assertIn("docker pull", build_steps[build_idx]["run"])
 
             release_steps = db_data["jobs"]["release"]["steps"]
             publish_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Publish dated release as Latest")

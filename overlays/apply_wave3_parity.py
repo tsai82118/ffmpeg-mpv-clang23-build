@@ -1222,11 +1222,12 @@ ExternalProject_Add(libsodium
     SOURCE_DIR ${SOURCE_LOCATION}
     GIT_CLONE_FLAGS "--filter=tree:0"
     UPDATE_COMMAND ""
-    CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/autogen.sh -s -b && CPPFLAGS='-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' CONF=1 <SOURCE_DIR>/configure
+    CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/autogen.sh -s -b && CONF=1 <SOURCE_DIR>/configure
         --host=${TARGET_ARCH}
         --prefix=${MINGW_INSTALL_PREFIX}
         --enable-static
         --disable-shared
+        "CPPFLAGS='-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0'"
     BUILD_COMMAND ${MAKE}
     INSTALL_COMMAND ${MAKE} install
     BUILD_IN_SOURCE 1

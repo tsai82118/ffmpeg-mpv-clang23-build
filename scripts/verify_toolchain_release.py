@@ -171,14 +171,14 @@ def audit_verbose_listing(lines: list[str], max_files: int) -> int:
             member_path = _safe_member_path(member_name)
             target_path = PurePosixPath(target.replace("\\", "/"))
             if target_path.is_absolute() or re.match(r"^[A-Za-z]:", target):
-                raise ValueError(f"archive symlink has an absolute target: {target!r}")
+                raise ValueError(f"archive symlink {member_name!r} has an absolute target: {target!r}")
             resolved_parts: list[str] = list(member_path.parent.parts)
             for part in target_path.parts:
                 if part in {"", "."}:
                     continue
                 if part == "..":
                     if not resolved_parts:
-                        raise ValueError(f"archive symlink escapes extraction root: {target!r}")
+                        raise ValueError(f"archive symlink {member_name!r} escapes extraction root: {target!r}")
                     resolved_parts.pop()
                 else:
                     resolved_parts.append(part)
