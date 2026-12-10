@@ -1951,6 +1951,20 @@ MOCK_C_EOF
             self.assertIn(needle, contributors_txt, f"Missing Codex contributor credit in CONTRIBUTORS.md: {needle}")
         self.assertIn("Gemini (Google)", readme_txt)
         self.assertIn("Gemini (Google)", contributors_txt)
+        self.assertIn("Neon (AI Studio)", readme_txt)
+        self.assertIn("Neon (AI Studio)", contributors_txt)
+        self.assertIn("Meta Muse Ember 1.1", readme_txt)
+        self.assertIn("Meta Muse Ember 1.1", contributors_txt)
+        self.assertIn("OpenCode", readme_txt)
+        self.assertIn("OpenCode", contributors_txt)
+        self.assertIn(
+            "Co-authored-by: opencode-agent[bot] <219766164+opencode-agent[bot]@users.noreply.github.com>",
+            contributors_txt,
+        )
+        self.assertIn(
+            "Co-authored-by: Meta Muse Ember 1.1 <noreply@meta.ai>",
+            contributors_txt,
+        )
         self.assertIn('CCACHE_DISABLE=1 "$compiler" --version 2>&1', toolchain_yml)
         self.assertIn("preview", toolchain_yml)
         self.assertIn("id: repackage", toolchain_yml)
