@@ -19,6 +19,7 @@ WHISPER_CPU_ONLY="${WHISPER_CPU_ONLY:-0}"
 TOOLCHAIN_DIR="${CLANG_TOOLCHAIN_DIR:-/opt/toolchain}"
 WORK_DIR="${WORK_DIR:-/work}"
 CCACHE_DIR="${CCACHE_DIR:-/ccache}"
+export CCACHE_DIR
 OUT_DIR="${OUT_DIR:-/out}"
 STAMP="${STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
 USER_JOBS_OVERRIDE="${JOBS:-}"
@@ -796,6 +797,59 @@ full_lto_wrappers_installed() {
     return 0
 }
 
+verify_ccache_setup() {
+    local effective_cache_dir="" resolved_link resolved_ccache canonical_effective
+    log "Verifying ccache setup (CCACHE_DIR=$CCACHE_DIR)"
+    if ! command -v ccache >/dev/null 2>&1; then
+        echo "WARNING: ccache binary not found; ccache persistence unavailable." >&2
+        return 0
+    fi
+    if [[ ! -d "$CCACHE_DIR" || ! -w "$CCACHE_DIR" ]]; then
+        echo "WARNING: ccache directory $CCACHE_DIR does not exist or is not writable; cache persistence may fail." >&2
+    fi
+    resolved_ccache="$(realpath -m "$CCACHE_DIR")"
+    if [[ -d "$MINGW_PREFIX/ccache" ]]; then
+        resolved_link="$(realpath -e "$MINGW_PREFIX/ccache" || true)"
+        if [[ -n "$resolved_link" && "$resolved_link" != "$resolved_ccache" ]]; then
+            echo "WARNING: $MINGW_PREFIX/ccache resolves to $resolved_link, expected $resolved_ccache." >&2
+        fi
+    else
+        echo "WARNING: $MINGW_PREFIX/ccache symlink is missing; cache persistence may fail." >&2
+    fi
+    if [[ ! -f "$MINGW_PREFIX/ccache/ccache.conf" ]]; then
+        echo "WARNING: ccache config not found: $MINGW_PREFIX/ccache/ccache.conf" >&2
+    fi
+    effective_cache_dir="$(CCACHE_DIR="$CCACHE_DIR" ccache --get-config=cache_dir || true)"
+    if [[ -z "$effective_cache_dir" ]]; then
+        effective_cache_dir="$(CCACHE_DIR="$CCACHE_DIR" ccache --show-config | sed -n 's/^.*cache_dir[[:space:]]*=[[:space:]]*//p' || true)"
+    fi
+    CCACHE_DIR="$CCACHE_DIR" ccache --show-config || echo "WARNING: ccache --show-config failed." >&2
+    if [[ -z "$effective_cache_dir" ]]; then
+        echo "WARNING: Could not determine effective ccache cache_dir (expected $resolved_ccache)." >&2
+    else
+        canonical_effective="$(realpath -m "$effective_cache_dir")"
+        if [[ "$canonical_effective" != "$resolved_ccache" ]]; then
+            echo "WARNING: Effective ccache cache_dir $effective_cache_dir (canonical $canonical_effective) differs from CCACHE_DIR $resolved_ccache." >&2
+        fi
+    fi
+    return 0
+}
+
+report_ccache_stats() {
+    local effective_cache_dir=""
+    if ! command -v ccache >/dev/null 2>&1; then
+        echo "WARNING: ccache binary not found; cannot report cache statistics." >&2
+        return 0
+    fi
+    effective_cache_dir="$(CCACHE_DIR="$CCACHE_DIR" ccache --get-config=cache_dir || true)"
+    echo "ccache cache_dir: ${effective_cache_dir:-<unknown>} (CCACHE_DIR=$CCACHE_DIR)"
+    if ! CCACHE_DIR="$CCACHE_DIR" ccache --show-stats --verbose; then
+        echo "WARNING: ccache --show-stats --verbose failed; falling back to ccache -s." >&2
+        CCACHE_DIR="$CCACHE_DIR" ccache -s || true
+    fi
+    return 0
+}
+
 main() {
 set -euo pipefail
 parse_args "$@"
@@ -805,6 +859,7 @@ mkdir -p "$WORK_DIR" "$WORK_DIR/src" "$WORK_DIR/build64-clang-${GCC_ARCH}" "$WOR
 
 WORK_DIR="$(realpath -m "$WORK_DIR")"
 CCACHE_DIR="$(realpath -m "$CCACHE_DIR")"
+export CCACHE_DIR
 OUT_DIR="$(realpath -m "$OUT_DIR")"
 TOOLCHAIN_DIR="$(realpath -m "$TOOLCHAIN_DIR")"
 
@@ -1119,6 +1174,12 @@ cmake -G Ninja \
     -DCCACHE_DIR="$CCACHE_DIR" \
     "${CMAKE_EXTRA[@]}"
 
+# ccache 4.9.1 treats quotes literally in cache_dir (ccache --show-config showed cache_dir = "/ccache"
+# and --get-config=cache_dir returned "/ccache" including quotes), breaking CONFIGPATH readers; strip them.
+if [[ -f "$MINGW_PREFIX/ccache/ccache.conf" ]]; then
+    sed -i -E 's|^([[:space:]]*cache_dir[[:space:]]*=[[:space:]]*)"(.*)"[[:space:]]*$|\1\2|' "$MINGW_PREFIX/ccache/ccache.conf"
+fi
+
 if ! ninja -C "$BUILD_DIR" -t query llvm-wrapper >/dev/null 2>&1; then
     echo "ERROR: Required 'llvm-wrapper' ninja target not found in $BUILD_DIR; refusing to build with stale prebuilt cross-compiler wrappers." >&2
     exit 1
@@ -1137,6 +1198,8 @@ if [[ -f "$CROSS_CLANG" ]] && grep -q '^#!' "$CROSS_CLANG"; then
         exit 1
     fi
 fi
+
+verify_ccache_setup
 
 for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
     if [[ ! -x "$compiler" ]]; then
@@ -1201,14 +1264,14 @@ BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
 if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     stop_ci_heartbeat
     cleanup_thinlto_cache
-    CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
+    report_ccache_stats || true
     dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
     exit 1
 fi
 BUILD_INCREMENTAL_OK=1
 stop_ci_heartbeat
 cleanup_thinlto_cache
-CCACHE_CONFIGPATH="$MINGW_PREFIX/ccache/ccache.conf" ccache -s 2>/dev/null || CCACHE_DIR="$CCACHE_DIR" ccache -s 2>/dev/null || true
+report_ccache_stats || true
 
 ACTUAL_FFMPEG_HEAD=""
 FFMPEG_SRC_DIR=""
