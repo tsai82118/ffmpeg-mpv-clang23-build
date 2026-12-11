@@ -1998,6 +1998,76 @@ MOCK_C_EOF
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("SHA256SUMS-toolchain-2026-12-09.txt", readme)
 
+    def test_patch_mpv_com_cfg_inserts_link_flags_idempotently(self) -> None:
+        meson_text = """mpv = executable('mpv', main_fn_source, objects: libmpv.extract_all_objects(recursive: true), dependencies: dependencies,
+                     win_subsystem: get_option('win32-subsystem'), install: true)
+
+if win32
+    if get_option('win32-subsystem') != 'console'
+        wrapper_sources = 'osdep/win32-console-wrapper.c'
+        executable('mpv', wrapper_sources, c_args: ['-municode', '-fno-asynchronous-unwind-tables', '-fno-stack-protector', '-Os'],
+                   link_args: ['-municode', '-nostartfiles', '-nodefaultlibs'],
+                   override_options: ['b_sanitize=none'],
+                   name_suffix: 'com', install: true)
+    endif
+endif
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "mpv-src"
+            src_dir.mkdir()
+            meson_path = src_dir / "meson.build"
+            meson_path.write_text(meson_text, encoding="utf-8", newline="\n")
+            cmd = [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--patch-mpv-com-cfg", str(src_dir)]
+
+            first = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            after_first = meson_path.read_bytes()
+            patched = after_first.decode("utf-8")
+            self.assertIn(
+                "link_args: ['-municode', '-nostartfiles', '-nodefaultlibs', '-Wl,-u,_load_config_used', '-lmingwex']",
+                patched,
+            )
+            self.assertEqual(patched.count("-Wl,-u,_load_config_used"), 1)
+            self.assertEqual(patched.count("-lmingwex"), 1)
+            exe_segment = patched.split("executable('mpv', wrapper_sources")[0]
+            self.assertNotIn("_load_config_used", exe_segment)
+            self.assertNotIn("-lmingwex", exe_segment)
+
+            second = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(meson_path.read_bytes(), after_first, "--patch-mpv-com-cfg must be idempotent")
+
+            missing_link_args = root / "mpv-bad-link-args"
+            missing_link_args.mkdir()
+            (missing_link_args / "meson.build").write_text(
+                "executable('mpv', wrapper_sources, name_suffix: 'com', install: true)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--patch-mpv-com-cfg", str(missing_link_args)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("link_args", bad.stderr)
+
+            missing_target = root / "mpv-bad-no-target"
+            missing_target.mkdir()
+            (missing_target / "meson.build").write_text(
+                "executable('mpv', main_fn_source, install: true)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad_target = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_overlay.py"), "--patch-mpv-com-cfg", str(missing_target)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_target.returncode, 0)
+            self.assertIn("mpv.com", bad_target.stderr)
+
     def test_overlays_gpl_and_nonfree_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gpl_repo = Path(tmp) / "repo-gpl"
@@ -2054,6 +2124,17 @@ MOCK_C_EOF
                         1,
                         f"iter {iteration}: expected exact count 1 for {gme_flag} in:\n{gme_txt}",
                     )
+                mpv_cmake_txt = (gpl_repo / "packages" / "mpv.cmake").read_text(encoding="utf-8")
+                self.assertIn(
+                    "--patch-mpv-com-cfg <SOURCE_DIR>",
+                    mpv_cmake_txt,
+                    f"iter {iteration}: mpv.com CFG patch wiring missing from mpv.cmake",
+                )
+                self.assertEqual(
+                    mpv_cmake_txt.count("--patch-mpv-com-cfg <SOURCE_DIR>"),
+                    1,
+                    f"iter {iteration}: mpv.com CFG patch wiring must be idempotent in mpv.cmake:\n{mpv_cmake_txt}",
+                )
 
             gme_prefix = Path(tmp) / "gme-prefix"
             (gme_prefix / "lib" / "pkgconfig").mkdir(parents=True)

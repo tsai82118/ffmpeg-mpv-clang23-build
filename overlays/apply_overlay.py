@@ -10,6 +10,8 @@ import sys
 
 FFMPEG_REF_RE = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
 
+OVERLAY_SCRIPT = Path(__file__).resolve().as_posix()
+
 
 def validate_ffmpeg_ref(ref: str) -> str:
     """Strictly validate an FFmpeg git ref/commit against unsafe characters or leading option flags."""
@@ -293,6 +295,77 @@ def patch_ffmpeg_cmake(
     write_text_lf(path, text)
 
 
+def _find_matching_paren(text: str, open_index: int) -> int:
+    depth = 0
+    in_single = False
+    in_double = False
+    i = open_index
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        elif ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def patch_mpv_com_cfg(mpv_src_dir: Path) -> None:
+    """Force-include libmingwex's _load_config_used in mpv.com so LLD emits a Load Config CFG table.
+
+    mpv.com links with -nostartfiles -nodefaultlibs, so nothing references
+    _load_config_used (defined in libmingwex.a:lib64_libmingwex_a-loadcfg.o) and
+    LLD drops the Load Config despite --guard-cf. See verify_build.py CFG gates.
+    """
+    path = mpv_src_dir / "meson.build"
+    if not path.is_file():
+        raise RuntimeError(f"mpv meson.build not found: {path}")
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    suffix_match = re.search(r"name_suffix\s*:\s*['\"]com['\"]", text)
+    if not suffix_match:
+        raise RuntimeError(f"mpv.com target (name_suffix 'com') not found in {path}")
+    exec_start = text.rfind("executable(", 0, suffix_match.start())
+    if exec_start < 0:
+        raise RuntimeError(f"mpv.com executable() target not found in {path}")
+    open_index = exec_start + len("executable")
+    block_end = _find_matching_paren(text, open_index)
+    if block_end < 0:
+        raise RuntimeError(f"Unterminated mpv.com executable() target in {path}")
+    block = text[exec_start : block_end + 1]
+
+    if "-Wl,-u,_load_config_used" in block:
+        return
+
+    link_match = re.search(r"link_args\s*:\s*\[([^\]]*)\]", block, flags=re.S)
+    if not link_match:
+        raise RuntimeError(f"mpv.com link_args not found in {path}")
+    list_inner = link_match.group(1)
+    token = re.search(r"(['\"])-nodefaultlibs\1", list_inner)
+    if not token:
+        raise RuntimeError(f"'-nodefaultlibs' not found in mpv.com link_args in {path}")
+    quote = token.group(1)
+    insertion = f"{token.group(0)}, {quote}-Wl,-u,_load_config_used{quote}, {quote}-lmingwex{quote}"
+    new_inner = list_inner[: token.start()] + insertion + list_inner[token.end() :]
+    new_block = block[: link_match.start(1)] + new_inner + block[link_match.end(1) :]
+    write_text_lf(path, text[:exec_start] + new_block + text[block_end + 1 :])
+
+
 def patch_mpv_cmake(path: Path) -> None:
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     if "-Dpdf-build=enabled" in text:
@@ -302,6 +375,48 @@ def patch_mpv_cmake(path: Path) -> None:
 
     # Remove manual.pdf copy step since PDF build is disabled
     text = re.sub(r"^\s*COMMAND\s+\$\{CMAKE_COMMAND\}\s+-E\s+copy\s+<BINARY_DIR>/mpv\.pdf[^\n]*\n", "", text, flags=re.M)
+
+    # Wire the mpv.com Load Config CFG fix into the PATCH step (all upstream layouts, idempotent).
+    if "--patch-mpv-com-cfg" not in text:
+        overlay_cmd = f"python3 {OVERLAY_SCRIPT} --patch-mpv-com-cfg <SOURCE_DIR>"
+        empty_patch_re = re.compile(r"^([ \t]*)PATCH_COMMAND[ \t]+(\"\"|'')[ \t]*$", flags=re.M)
+        if empty_patch_re.search(text):
+            text = empty_patch_re.sub(lambda m: f"{m.group(1)}PATCH_COMMAND {overlay_cmd}", text, count=1)
+        elif re.search(r"^[ \t]*PATCH_COMMAND\b", text, flags=re.M):
+            lines = text.splitlines(keepends=True)
+            patch_idx = next(i for i, ln in enumerate(lines) if re.match(r"^[ \t]*PATCH_COMMAND\b", ln))
+            patch_indent = re.match(r"^([ \t]*)PATCH_COMMAND\b", lines[patch_idx]).group(1)  # type: ignore[union-attr]
+            property_re = re.compile(
+                r"^[ \t]*(?:PREFIX|TMP_DIR|STAMP_DIR|LOG_DIR|DOWNLOAD_DIR|SOURCE_DIR|BINARY_DIR|INSTALL_DIR|"
+                r"DOWNLOAD_COMMAND|URL|URL_HASH|DOWNLOAD_NAME|DOWNLOAD_NO_EXTRACT|"
+                r"GIT_REPOSITORY|GIT_TAG|GIT_RESET|GIT_SUBMODULES|GIT_SHALLOW|GIT_PROGRESS|GIT_CONFIG|GIT_CLONE_FLAGS|"
+                r"UPDATE_COMMAND|PATCH_COMMAND|CONFIGURE_COMMAND|BUILD_COMMAND|TEST_COMMAND|INSTALL_COMMAND|"
+                r"BUILD_IN_SOURCE|BUILD_ALWAYS|BUILD_BYPRODUCTS|TEST_BEFORE_INSTALL|TEST_AFTER_INSTALL|"
+                r"TEST_EXCLUDE_FROM_MAIN|CMAKE_ARGS|CMAKE_CACHE_ARGS|CMAKE_CACHE_DEFAULT_ARGS|LIST_SEPARATOR|"
+                r"DEPENDS|LOG_[A-Z_]+|USES_TERMINAL_[A-Z_]+|JOB_SERVER_AWARE)\b"
+            )
+            insert_idx = None
+            for j in range(patch_idx + 1, len(lines)):
+                stripped = lines[j].strip()
+                if not stripped:
+                    continue
+                if stripped == ")" or property_re.match(lines[j]):
+                    insert_idx = j
+                    break
+            if insert_idx is None:
+                raise RuntimeError(f"Could not locate end of existing PATCH_COMMAND in {path}")
+            lines.insert(insert_idx, f"{patch_indent}    COMMAND {overlay_cmd}\n")
+            text = "".join(lines)
+        else:
+            text, n_subs = re.subn(
+                r"^([ \t]*)CONFIGURE_COMMAND\b",
+                lambda m: f"{m.group(1)}PATCH_COMMAND {overlay_cmd}\n{m.group(1)}CONFIGURE_COMMAND",
+                text,
+                count=1,
+                flags=re.M,
+            )
+            if n_subs != 1:
+                raise RuntimeError(f"Expected CONFIGURE_COMMAND anchor not found in {path}")
     write_text_lf(path, text)
 
 
@@ -319,7 +434,8 @@ def patch_x265_cmake(path: Path, enable_12bit: bool) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Patch shinchiro/mpv-winbuild-cmake with standalone + optional non-free codec suite.")
-    parser.add_argument("--repo", required=True, type=Path, help="Path to mpv-winbuild-cmake clone")
+    parser.add_argument("--repo", type=Path, default=None, help="Path to mpv-winbuild-cmake clone")
+    parser.add_argument("--patch-mpv-com-cfg", type=Path, default=None, metavar="MPV_SRC_DIR", help="Only patch mpv.com link_args in <MPV_SRC_DIR>/meson.build and exit")
     parser.add_argument("--license", choices=["gpl", "nonfree"], default="gpl", help="License mode: gpl (redistributable) or nonfree (includes fdk-aac/mpeghdec)")
     parser.add_argument("--ffmpeg-ref", default="master", help="FFmpeg git branch, tag, or commit (default: master)")
     parser.add_argument("--ffmpeg-commit", default="", help="Pin FFmpeg to a resolved full 40-character commit SHA")
@@ -327,6 +443,16 @@ def main() -> int:
     parser.add_argument("--no-vvc", action="store_true", help="Omit vvenc/vvdec (H.266/VVC)")
     parser.add_argument("--no-mpeghdec", action="store_true", help="Omit Fraunhofer mpeghdec")
     args = parser.parse_args()
+    if args.patch_mpv_com_cfg is not None:
+        try:
+            patch_mpv_com_cfg(args.patch_mpv_com_cfg)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"mpv.com CFG Load Config fix applied (or already present) in {args.patch_mpv_com_cfg}")
+        return 0
+    if args.repo is None:
+        parser.error("--repo is required unless --patch-mpv-com-cfg is given")
     try:
         validate_ffmpeg_ref(args.ffmpeg_ref)
         if args.ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", args.ffmpeg_commit):
