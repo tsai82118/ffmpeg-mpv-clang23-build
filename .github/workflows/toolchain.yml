@@ -341,6 +341,7 @@ jobs:
           name: toolchain-lock-updated
           path: /tmp/toolchain-lock-updated.json
           if-no-files-found: error
+          retention-days: 14
 
       - name: Package redistributable toolchain .tar.zst archives
         env:

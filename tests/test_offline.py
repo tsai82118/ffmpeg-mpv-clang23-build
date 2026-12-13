@@ -1615,7 +1615,7 @@ MOCK_C_EOF
             self.assertEqual(db_data["jobs"]["check-updates"]["permissions"], {"contents": "read", "packages": "read"})
             self.assertEqual(db_data["jobs"]["build"]["permissions"], {"contents": "read", "packages": "read"})
             self.assertEqual(db_data["jobs"]["verify-windows"]["permissions"], {"contents": "read"})
-            self.assertEqual(db_data["jobs"]["release"]["permissions"], {"contents": "write"})
+            self.assertEqual(db_data["jobs"]["release"]["permissions"], {"contents": "write", "actions": "write"})
             self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
 
             eval_step = next(
@@ -1806,7 +1806,7 @@ MOCK_C_EOF
         self.assertIn('--target "main"', toolchain_yml)
         self.assertNotIn('--target "${{ github.sha }}"', daily_yml)
         self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
-        self.assertIn("    permissions:\n      contents: write\n", daily_yml)
+        self.assertIn("    permissions:\n      contents: write\n      actions: write\n", daily_yml)
         self.assertIn("    permissions:\n      contents: write\n      packages: write\n", toolchain_yml)
         self.assertIn("gh release download -R", daily_yml)
         self.assertNotIn("gh release download latest", daily_yml)
@@ -1996,6 +1996,75 @@ MOCK_C_EOF
         self.assertIn('- "off"', daily_yml)
         self.assertNotRegex(daily_yml, r"(?m)^\s+- off$")
         self.assertNotRegex(readme_txt, r"\|\s*`(GPL-3\.0|LGPL-3\.0)`\s*\|")
+
+    def test_workflows_artifact_retention_and_cleanup_contracts(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        daily_yml = (wf_dir / "daily-build.yml").read_text(encoding="utf-8")
+        toolchain_yml = (wf_dir / "toolchain.yml").read_text(encoding="utf-8")
+
+        # Top-level permissions stay read-only; actions: write is granted only to the release job.
+        top_permissions = re.search(r"(?m)^permissions:\n((?:  [^\n]*\n)+)", daily_yml)
+        self.assertIsNotNone(top_permissions, "daily-build.yml top-level permissions block not found")
+        self.assertIn("contents: read", top_permissions.group(1))  # type: ignore[union-attr]
+        self.assertNotIn("actions: write", top_permissions.group(1))  # type: ignore[union-attr]
+        self.assertEqual(daily_yml.count("actions: write"), 1)
+
+        # Build job artifact upload retains for 1 day only.
+        build_segment = daily_yml.split("Upload build artifacts", 1)[1].split("verify-windows:", 1)[0]
+        self.assertIn("retention-days: 1", build_segment)
+        self.assertNotIn("retention-days: 5", daily_yml)
+
+        # Release job permissions and the superseded-artifact cleanup step (after Publish + Prune).
+        release_segment = daily_yml.split("\n  release:\n", 1)[1]
+        self.assertIn("permissions:\n      contents: write\n      actions: write\n", release_segment)
+        publish_pos = release_segment.index("- name: Publish dated release as Latest")
+        prune_pos = release_segment.index("- name: Prune dated releases beyond newest 14")
+        delete_pos = release_segment.index("- name: Delete superseded build artifacts")
+        self.assertLess(publish_pos, prune_pos)
+        self.assertLess(prune_pos, delete_pos)
+        delete_segment = release_segment[delete_pos:]
+        self.assertIn('.name == "build-x86-64-v3"', delete_segment)
+        self.assertIn('.name == "build-x86-64"', delete_segment)
+        self.assertIn("actions/artifacts?per_page=100", delete_segment)
+        self.assertIn("actions/artifacts/${art_id}", delete_segment)
+        self.assertIn('art_branch" == "$GH_REF_NAME"', delete_segment)
+        self.assertIn("art_run_id < GH_RUN_ID", delete_segment)
+        self.assertNotIn("toolchain-lock-updated", delete_segment)
+
+        # Toolchain lockfile artifact explicitly retains for 14 days.
+        lock_segment = toolchain_yml.split("Upload updated toolchain lockfile", 1)[1]
+        self.assertIn("retention-days: 14", lock_segment.split("- name:", 1)[0])
+
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            db_data = yaml.safe_load(daily_yml)
+            tc_data = yaml.safe_load(toolchain_yml)
+            self.assertEqual(db_data["permissions"], {"contents": "read"})
+            self.assertEqual(
+                db_data["jobs"]["release"]["permissions"],
+                {"contents": "write", "actions": "write"},
+            )
+            upload_step = next(
+                step
+                for step in db_data["jobs"]["build"]["steps"]
+                if str(step.get("name", "")).startswith("Upload build artifacts")
+            )
+            self.assertEqual(upload_step["with"]["retention-days"], 1)
+            release_step_names = [step.get("name", "") for step in db_data["jobs"]["release"]["steps"]]
+            self.assertIn("Delete superseded build artifacts", release_step_names)
+            self.assertLess(
+                release_step_names.index("Publish dated release as Latest"),
+                release_step_names.index("Delete superseded build artifacts"),
+            )
+            lock_step = next(
+                step
+                for step in tc_data["jobs"]["build-toolchain"]["steps"]
+                if step.get("name") == "Upload updated toolchain lockfile"
+            )
+            self.assertEqual(lock_step["with"]["retention-days"], 14)
 
     def test_toolchain_2026_12_09_checksum_snapshot(self) -> None:
         expected = (

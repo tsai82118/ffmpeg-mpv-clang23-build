@@ -404,7 +404,7 @@ jobs:
           name: build-${{ matrix.arch }}
           path: /tmp/out/*
           if-no-files-found: error
-          retention-days: 5
+          retention-days: 1
 
   verify-windows:
     name: Windows Verify (${{ matrix.arch }})
@@ -456,6 +456,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -589,3 +590,31 @@ jobs:
             echo "Pruning old release: $old"
             gh release delete "$old" -R "$GH_REPOSITORY" --cleanup-tag -y || true
           done
+
+      - name: Delete superseded build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          ARTIFACTS_TSV="$(gh api --paginate "repos/${GH_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false and (.name == "build-x86-64-v3" or .name == "build-x86-64")) | [.id, .name, (.workflow_run.id // 0), (.workflow_run.head_branch // "")] | @tsv' || true)"
+          deleted=0
+          while IFS=$'\t' read -r art_id art_name art_run_id art_branch; do
+            [[ -n "$art_id" ]] || continue
+            if [[ "$art_run_id" == "$GH_RUN_ID" ]] || {
+              [[ "$art_branch" == "$GH_REF_NAME" ]] \
+              && [[ "$art_run_id" =~ ^[0-9]+$ ]] \
+              && [[ "$GH_RUN_ID" =~ ^[0-9]+$ ]] \
+              && (( art_run_id < GH_RUN_ID ));
+            }; then
+              echo "Deleting superseded build artifact: ${art_name} (id=${art_id}, run=${art_run_id})"
+              if gh api --method DELETE "repos/${GH_REPOSITORY}/actions/artifacts/${art_id}"; then
+                deleted=$((deleted + 1))
+              else
+                echo "WARNING: Failed to delete artifact ${art_id} (${art_name}); continuing." >&2
+              fi
+            fi
+          done <<< "$ARTIFACTS_TSV"
+          echo "Deleted ${deleted} superseded build artifact(s)."
