@@ -37,6 +37,15 @@ on:
           - "1"
           - "2"
           - "3"
+      pgo_mode:
+        description: "GPLv3 pre-trained PGO .profdata generation (auto = refresh every 7 days or toolchain change)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - always
+          - skip
 
 permissions:
   contents: read
@@ -62,6 +71,9 @@ jobs:
       ffmpeg_commit: ${{ steps.eval.outputs.ffmpeg_commit }}
       recipe_commit: ${{ steps.eval.outputs.recipe_commit }}
       toolchain_digest: ${{ steps.eval.outputs.toolchain_digest }}
+      should_pgo: ${{ steps.eval.outputs.should_pgo }}
+      pgo_reason: ${{ steps.eval.outputs.pgo_reason }}
+      clang_version: ${{ steps.eval.outputs.clang_version }}
     steps:
       - name: Validate workflow inputs
         env:
@@ -69,6 +81,7 @@ jobs:
           INPUT_ARCHS: ${{ inputs.archs }}
           INPUT_FORCE_BUILD: ${{ inputs.force_build }}
           INPUT_TOOLCHAIN_REF: ${{ inputs.toolchain_ref }}
+          INPUT_PGO_MODE: ${{ inputs.pgo_mode }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 - <<'PY_VAL'
@@ -100,7 +113,12 @@ jobs:
               print("ERROR: toolchain_ref must be empty, 'latest', or sha256:<64 lowercase hex>", file=sys.stderr)
               sys.exit(2)
 
-          print(f"Validated inputs: ffmpeg_ref={ref}, archs={archs or 'both'}, event={os.environ.get('EVENT_NAME', '')}")
+          pgo_mode = os.environ.get("INPUT_PGO_MODE", "")
+          if pgo_mode not in ("", "auto", "always", "skip"):
+              print(f"ERROR: Invalid pgo_mode input: {pgo_mode!r}", file=sys.stderr)
+              sys.exit(2)
+
+          print(f"Validated inputs: ffmpeg_ref={ref}, archs={archs or 'both'}, pgo_mode={pgo_mode or 'auto'}, event={os.environ.get('EVENT_NAME', '')}")
           PY_VAL
 
       - name: Checkout repository
@@ -159,8 +177,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
         run: |
-          mkdir -p /tmp/prev
+          mkdir -p /tmp/prev /tmp/prev-pgo
           gh release download -R "$GH_REPOSITORY" -p "revisions.json" -D /tmp/prev || true
+          gh release download pgo-latest -R "$GH_REPOSITORY" -p "pgo-metadata.json" -D /tmp/prev-pgo || true
 
       - name: Evaluate upstream deltas and matrix
         id: eval
@@ -169,6 +188,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
           INPUT_ARCHS: ${{ inputs.archs }}
+          INPUT_PGO_MODE: ${{ inputs.pgo_mode }}
           GH_SHA: ${{ github.sha }}
           TOOLCHAIN_DIGEST: ${{ steps.toolchain.outputs.toolchain_digest }}
         run: |
@@ -219,6 +239,32 @@ jobs:
             SHOULD_BUILD="$DELTA_BUILD"
           fi
 
+          CLANG_VER="$(python3 -c 'import json; print(json.load(open("toolchain.lock.json", encoding="utf-8"))["clang_version"])')"
+          if [[ ! "$CLANG_VER" =~ ^[0-9]{1,3}$ ]]; then
+            echo "ERROR: Invalid clang_version in toolchain.lock.json: $CLANG_VER" >&2
+            exit 2
+          fi
+          if [[ -z "$INPUT_ARCHS" || "$INPUT_ARCHS" == "both" ]]; then
+            EXPECTED_PGO_ARCHS="x86-64-v3,x86-64"
+          else
+            EXPECTED_PGO_ARCHS="$INPUT_ARCHS"
+          fi
+          if [[ "$SHOULD_BUILD" == "true" ]]; then
+            python3 scripts/pgo_release.py decide \
+              --mode "${INPUT_PGO_MODE:-auto}" \
+              --prev-metadata /tmp/prev-pgo/pgo-metadata.json \
+              --clang-version "$CLANG_VER" \
+              --toolchain-digest "$TOOLCHAIN_DIGEST" \
+              --max-age-days 7 \
+              --expected-archs "$EXPECTED_PGO_ARCHS" \
+              --json-out /tmp/pgo-decision.json
+            SHOULD_PGO="$(python3 -c 'import json; print("true" if json.load(open("/tmp/pgo-decision.json", encoding="utf-8"))["should_pgo"] else "false")')"
+            PGO_REASON="$(python3 -c 'import json; print(json.load(open("/tmp/pgo-decision.json", encoding="utf-8")).get("reason", "unknown").replace("\n", "; "))')"
+          else
+            SHOULD_PGO="false"
+            PGO_REASON="skipped (daily build not triggered)"
+          fi
+
           EXPORT_SHOULD_BUILD="$SHOULD_BUILD" \
           EXPORT_STAMP="$STAMP" \
           EXPORT_MATRIX="$MATRIX_JSON" \
@@ -226,6 +272,9 @@ jobs:
           EXPORT_FFMPEG_COMMIT="$(python3 -c 'import json; print(json.load(open("/tmp/check.json", encoding="utf-8")).get("ffmpeg_commit", ""))')" \
           EXPORT_RECIPE_COMMIT="$RECIPE_COMMIT" \
           EXPORT_TOOLCHAIN_DIGEST="$TOOLCHAIN_DIGEST" \
+          EXPORT_SHOULD_PGO="$SHOULD_PGO" \
+          EXPORT_CLANG_VERSION="$CLANG_VER" \
+          EXPORT_PGO_REASON="$PGO_REASON" \
           EXPORT_SUMMARY="$SUMMARY" \
           python3 - <<'PY_OUT'
           import os, re, secrets, sys
@@ -233,6 +282,9 @@ jobs:
           out_path = os.environ["GITHUB_OUTPUT"]
           if os.environ["EXPORT_SHOULD_BUILD"] == "true" and not re.fullmatch(r"[0-9a-f]{40}", os.environ["EXPORT_FFMPEG_COMMIT"]):
               print("ERROR: should_build=true requires a full resolved ffmpeg_commit SHA", file=sys.stderr)
+              sys.exit(2)
+          if not re.fullmatch(r"[0-9]{1,3}", os.environ["EXPORT_CLANG_VERSION"]):
+              print("ERROR: Invalid clang_version output", file=sys.stderr)
               sys.exit(2)
           single_fields = {
               "should_build": os.environ["EXPORT_SHOULD_BUILD"],
@@ -242,6 +294,8 @@ jobs:
               "ffmpeg_commit": os.environ["EXPORT_FFMPEG_COMMIT"],
               "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
               "toolchain_digest": os.environ["EXPORT_TOOLCHAIN_DIGEST"],
+              "should_pgo": os.environ["EXPORT_SHOULD_PGO"],
+              "clang_version": os.environ["EXPORT_CLANG_VERSION"],
           }
           for k, v in single_fields.items():
               if "\n" in v or "\r" in v:
@@ -249,16 +303,18 @@ jobs:
                   sys.exit(2)
 
           summary = os.environ["EXPORT_SUMMARY"].replace("\r", " ")
+          pgo_reason = os.environ["EXPORT_PGO_REASON"].replace("\r", " ")
           delim = f"EOF_{secrets.token_hex(16)}"
-          while delim in summary:
+          while delim in summary or delim in pgo_reason:
               delim = f"EOF_{secrets.token_hex(16)}"
 
           with open(out_path, "a", encoding="utf-8") as fh:
               for k, v in single_fields.items():
                   fh.write(f"{k}={v}\n")
               fh.write(f"summary<<{delim}\n{summary}\n{delim}\n")
+              fh.write(f"pgo_reason<<{delim}\n{pgo_reason}\n{delim}\n")
           PY_OUT
-          echo "Evaluation: should_build=${SHOULD_BUILD}, recipe=${RECIPE_COMMIT}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
+          echo "Evaluation: should_build=${SHOULD_BUILD}, should_pgo=${SHOULD_PGO} (${PGO_REASON}), recipe=${RECIPE_COMMIT}, matrix=${MATRIX_JSON}, summary=${SUMMARY}"
 
   build:
     name: Build (${{ matrix.arch }})
@@ -339,6 +395,7 @@ jobs:
           RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
+          SHOULD_PGO: ${{ needs.check-updates.outputs.should_pgo }}
           GH_WORKSPACE: ${{ github.workspace }}
           INPUT_FULL_LTO_TIER: ${{ inputs.full_lto_tier || 'auto' }}
         run: |
@@ -355,8 +412,12 @@ jobs:
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
           docker pull "$IMAGE"
-          mkdir -p /tmp/work /tmp/ccache /tmp/out
-          chmod 777 /tmp/work /tmp/ccache /tmp/out
+          mkdir -p /tmp/work /tmp/ccache /tmp/out /tmp/pgo-out
+          chmod 777 /tmp/work /tmp/ccache /tmp/out /tmp/pgo-out
+          PGO_FLAGS=()
+          if [[ "$SHOULD_PGO" == "true" ]]; then
+            PGO_FLAGS=(--emit-pgo-profdata --pgo-out-dir /pgo-out)
+          fi
           docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e HOST_UID="$(id -u)" \
@@ -366,6 +427,7 @@ jobs:
             -v "/tmp/work:/work" \
             -v "/tmp/ccache:/ccache" \
             -v "/tmp/out:/out" \
+            -v "/tmp/pgo-out:/pgo-out" \
             "$IMAGE" \
             bash /repo/scripts/build-ci.sh \
               --arch "$MATRIX_ARCH" \
@@ -378,8 +440,12 @@ jobs:
               --full-lto-tier "$FULL_LTO_TIER" \
               --stamp "$BUILD_STAMP" \
               --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \
-              --repo-sha "$GH_SHA"
+              --repo-sha "$GH_SHA" \
+              "${PGO_FLAGS[@]}"
           ls -lh /tmp/out
+          if [[ "$SHOULD_PGO" == "true" ]]; then
+            ls -lh /tmp/pgo-out || true
+          fi
 
       - name: Check ccache contents (${{ matrix.arch }})
         id: ccache-check
@@ -404,6 +470,15 @@ jobs:
           name: build-${{ matrix.arch }}
           path: /tmp/out/*
           if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload PGO profile artifacts (${{ matrix.arch }})
+        if: needs.check-updates.outputs.should_pgo == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pgo-${{ matrix.arch }}
+          path: /tmp/pgo-out/*
+          if-no-files-found: ignore
           retention-days: 1
 
   verify-windows:
@@ -447,6 +522,152 @@ jobs:
           Write-Host "=== Verifying mpv archive: $($mpvZip.Name) ==="
           & ./scripts/Verify-WindowsBuild.ps1 -Target $mpvZip.FullName -License gpl -Package mpv -ExpectCuratedShaders -NoReport
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish-pgo:
+    name: Publish Pre-Trained PGO Profiles (pgo-latest)
+    needs: [check-updates, build]
+    if: needs.check-updates.outputs.should_build == 'true' && needs.check-updates.outputs.should_pgo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download PGO profile artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pgo-*
+          path: /tmp/pgo-dist
+
+      - name: Assemble and verify PGO release assets
+        id: assemble
+        env:
+          BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
+          CLANG_VER: ${{ needs.check-updates.outputs.clang_version }}
+          TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
+          RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
+          PGO_REASON: ${{ needs.check-updates.outputs.pgo_reason }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          DIST="/tmp/pgo-assets"
+          rm -rf "$DIST"
+          mkdir -p "$DIST"
+          DATE_TAG="${BUILD_STAMP%%-*}"
+          BUILT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          set +e
+          python3 scripts/pgo_release.py assemble \
+            --in-dir /tmp/pgo-dist \
+            --out-dir "$DIST" \
+            --repository "$GH_REPOSITORY" \
+            --clang-version "$CLANG_VER" \
+            --toolchain-digest "$TOOLCHAIN_DIGEST" \
+            --recipe-commit "$RECIPE_COMMIT" \
+            --builder-commit "$GH_SHA" \
+            --date-tag "$DATE_TAG" \
+            --built-utc "$BUILT_UTC" \
+            --result-json /tmp/pgo-assemble.json
+          ASSEMBLE_RC=$?
+          set -e
+
+          if [[ "$ASSEMBLE_RC" -eq 3 ]]; then
+            echo "WARNING: Zero valid .profdata profiles assembled; leaving existing pgo-latest release untouched." >&2
+            {
+              printf '### Pre-Trained PGO Profiles (`pgo-latest`)\n'
+              printf '%s\n' '- **Status:** Skipped `pgo-latest` update (0 valid profiles produced; existing release left untouched).'
+            } >> "$GITHUB_STEP_SUMMARY"
+            printf 'has_profiles=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [[ "$ASSEMBLE_RC" -ne 0 ]]; then
+            echo "ERROR: PGO profile assembly failed with exit code $ASSEMBLE_RC" >&2
+            exit "$ASSEMBLE_RC"
+          fi
+
+          python3 scripts/pgo_release.py verify-manifest \
+            --dir "$DIST" \
+            --sums-file "$DIST/SHA256SUMS-pgo.txt" \
+            --metadata-file "$DIST/pgo-metadata.json" \
+            --repo "$GH_REPOSITORY" \
+            --expected-clang-ver "$CLANG_VER" \
+            --expected-toolchain-digest "$TOOLCHAIN_DIGEST"
+          (cd "$DIST" && sha256sum -c SHA256SUMS-pgo.txt)
+
+          {
+            printf '%s\n' "## GPLv3 Pre-Trained LLVM/Clang ${CLANG_VER} PGO Profiles (\`pgo-latest\`)"
+            printf '\n'
+            printf '%s\n' '### 繁體中文簡明說明 (zh-TW)'
+            printf '%s\n' '- **用途：** 由本倉庫每日純 GPLv3 建置（`-mguard=cf` + `-ffp-contract=on` + 合成 `lavfi` 訊號訓練）附帶產出的預訓練 LLVM PGO `.profdata`，供 Google Colab `--pgo-reuse` 直接跳過 Pass 1 插樁重編與 Wine64 訓練。'
+            printf '%s\n' '- **涵蓋熱點與授權：** 僅包含 `x265`、`vmaf`、`libplacebo`、`ffmpeg`、`mpv` 之基本區塊計數統計（純 GPLv3、不含任何 non-free 元件或外部影音素材）。'
+            printf '\n'
+            printf '%s\n' '---'
+            printf '\n'
+            printf -- '- **Build Stamp (UTC):** `%s`\n' "$BUILD_STAMP"
+            printf -- '- **Built UTC:** `%s`\n' "$BUILT_UTC"
+            printf -- '- **Clang Version:** `LLVM/Clang %s`\n' "$CLANG_VER"
+            printf -- '- **Toolchain Image Digest:** `%s`\n' "$TOOLCHAIN_DIGEST"
+            printf -- '- **Upstream Recipe Commit:** `%s`\n' "$RECIPE_COMMIT"
+            printf -- '- **Builder Commit:** `%s`\n' "$GH_SHA"
+            printf -- '- **Cadence Reason:** %s\n' "$PGO_REASON"
+            printf '%s\n' '- **Compatibility Flags:** `-mguard=cf` / `--guard-cf`, `-ffp-contract=on`, hot targets `x265, vmaf, libplacebo, ffmpeg, mpv`'
+            printf '%s\n' '- **License & Workload:** Pure GNU GPLv3 synthetic `lavfi` (`testsrc2` / `sine`) training only (`gplv3-synthetic-lavfi`); zero non-free codecs (`libfdk-aac`, `libmpeghdec`) or external copyrighted media.'
+            printf '\n'
+            printf '%s\n' '### SHA-256 Checksums'
+            printf '%s\n' '```text'
+            cat "$DIST/SHA256SUMS-pgo.txt"
+            printf '%s\n' '```'
+          } > /tmp/pgo-release-notes.md
+
+          printf 'has_profiles=true\n' >> "$GITHUB_OUTPUT"
+          printf 'date_tag=%s\n' "$DATE_TAG" >> "$GITHUB_OUTPUT"
+          ls -lh "$DIST"
+
+      - name: Publish rolling PGO release (pgo-latest)
+        if: steps.assemble.outputs.has_profiles == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          CLANG_VER: ${{ needs.check-updates.outputs.clang_version }}
+          DATE_TAG: ${{ steps.assemble.outputs.date_tag }}
+        run: |
+          DIST="/tmp/pgo-assets"
+          PROFILES=("$DIST"/*.profdata)
+          if [[ -f "$DIST/revisions-pgo.json" ]]; then
+            PROFILES+=("$DIST/revisions-pgo.json")
+          fi
+          FINAL_ASSETS=("$DIST/pgo-metadata.json" "$DIST/SHA256SUMS-pgo.txt")
+          EXPECTED_ASSETS="$(find "$DIST" -maxdepth 1 -type f -printf '%f\n' | sort)"
+
+          if gh release view pgo-latest -R "$GH_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload pgo-latest "${PROFILES[@]}" -R "$GH_REPOSITORY" --clobber
+            gh release upload pgo-latest "${FINAL_ASSETS[@]}" -R "$GH_REPOSITORY" --clobber
+            gh release edit pgo-latest -R "$GH_REPOSITORY" \
+              --title "Pre-Trained LLVM/Clang ${CLANG_VER} GPLv3 PGO Profiles (${DATE_TAG})" \
+              --notes-file /tmp/pgo-release-notes.md --latest=false
+            ACTUAL_ASSETS="$(gh release view pgo-latest -R "$GH_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
+            while IFS= read -r expected; do
+              if ! grep -Fxq "$expected" <<<"$ACTUAL_ASSETS"; then
+                echo "ERROR: Expected pgo-latest release asset is missing: $expected" >&2
+                exit 1
+              fi
+            done <<<"$EXPECTED_ASSETS"
+          else
+            gh release create pgo-latest -R "$GH_REPOSITORY" \
+              --target "main" --draft --latest=false \
+              --title "Pre-Trained LLVM/Clang ${CLANG_VER} GPLv3 PGO Profiles (${DATE_TAG})" \
+              --notes-file /tmp/pgo-release-notes.md
+            gh release upload pgo-latest "${PROFILES[@]}" -R "$GH_REPOSITORY" --clobber
+            gh release upload pgo-latest "${FINAL_ASSETS[@]}" -R "$GH_REPOSITORY" --clobber
+            ACTUAL_ASSETS="$(gh release view pgo-latest -R "$GH_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
+            if [[ "$EXPECTED_ASSETS" != "$ACTUAL_ASSETS" ]]; then
+              echo "ERROR: Uploaded pgo-latest asset names do not match local assets." >&2
+              diff -u <(printf '%s\n' "$EXPECTED_ASSETS") <(printf '%s\n' "$ACTUAL_ASSETS") || true
+              exit 1
+            fi
+            gh release edit pgo-latest -R "$GH_REPOSITORY" --draft=false --latest=false
+          fi
 
   release:
     name: Publish GitHub Release

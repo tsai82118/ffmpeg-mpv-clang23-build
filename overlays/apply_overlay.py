@@ -373,6 +373,19 @@ def patch_mpv_cmake(path: Path) -> None:
     elif "-Dpdf-build=disabled" not in text:
         raise RuntimeError(f"Expected -Dpdf-build option not found in {path}")
 
+    # Limit concurrent heavy LTO link jobs inside Meson's ninja sub-build on 16 GiB CI runners.
+    if "-Dbackend_max_links=" not in text:
+        new_text, count = re.subn(
+            r"^([ \t]*)-Dpdf-build=disabled([ \t]*)$",
+            r"\1-Dpdf-build=disabled\2\n\1-Dbackend_max_links=1",
+            text,
+            count=1,
+            flags=re.M,
+        )
+        if count == 0:
+            new_text = text.replace("-Dpdf-build=disabled", "-Dpdf-build=disabled -Dbackend_max_links=1", 1)
+        text = new_text
+
     # Remove manual.pdf copy step since PDF build is disabled
     text = re.sub(r"^\s*COMMAND\s+\$\{CMAKE_COMMAND\}\s+-E\s+copy\s+<BINARY_DIR>/mpv\.pdf[^\n]*\n", "", text, flags=re.M)
 

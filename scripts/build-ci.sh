@@ -42,6 +42,12 @@ HOST_GID="${HOST_GID:-}"
 BUILD_INCREMENTAL_OK=0
 HEARTBEAT_INTERVAL="${CI_HEARTBEAT_INTERVAL:-90}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
+THINLTO_CACHE_POLICY="${THINLTO_CACHE_POLICY:-cache_size_bytes=8g:prune_interval=1h}"
+SERIALIZE_LLD_LINKS="${SERIALIZE_LLD_LINKS:-1}"
+EMIT_PGO_PROFDATA="${EMIT_PGO_PROFDATA:-0}"
+PGO_OUT_DIR="${PGO_OUT_DIR:-}"
+PGO_STEP_TIMEOUT="${PGO_STEP_TIMEOUT:-0}"
+PGO_STRICT="${PGO_STRICT:-0}"
 
 show_help() {
 cat <<'EOF'
@@ -84,6 +90,10 @@ Options:
   --recipe-commit <sha40>     Pin shinchiro/mpv-winbuild-cmake commit [HEAD]
   --heartbeat <sec>           VM/sub-build monitor interval seconds [90]
   --skip-smoke                Skip Wine smoke tests during verify_build.py
+  --emit-pgo-profdata         Run isolated post-build PGO Pass 1 training
+  --pgo-out-dir <dir>         Output directory for .profdata & metadata
+  --pgo-step-timeout <sec>    Override Wine64 per-workload PGO timeout [auto]
+  --pgo-strict                Fail build if optional PGO generation fails
   -h, --help                  Show this help and exit
 EOF
 }
@@ -138,6 +148,10 @@ parse_args() {
             --toolchain-digest) TOOLCHAIN_DIGEST="$2"; shift 2 ;;
             --heartbeat) HEARTBEAT_INTERVAL="$2"; shift 2 ;;
             --skip-smoke) SKIP_SMOKE=1; shift ;;
+            --emit-pgo-profdata) EMIT_PGO_PROFDATA=1; shift ;;
+            --pgo-out-dir) PGO_OUT_DIR="$2"; shift 2 ;;
+            --pgo-step-timeout) PGO_STEP_TIMEOUT="$2"; shift 2 ;;
+            --pgo-strict) PGO_STRICT=1; shift ;;
             -h|--help) show_help; exit 0 ;;
             *) echo "Unknown arg: $1" >&2; exit 2 ;;
         esac
@@ -184,6 +198,16 @@ parse_args() {
         echo "ERROR: Invalid --toolchain-digest (expected sha256:<64 lowercase hex characters>)" >&2
         return 2
     fi
+
+    if [[ "$EMIT_PGO_PROFDATA" -eq 1 && "$LICENSE" != "gpl" ]]; then
+        echo "ERROR: --emit-pgo-profdata is only permitted with --license gpl." >&2
+        return 2
+    fi
+
+    if [[ ! "$PGO_STEP_TIMEOUT" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --pgo-step-timeout must be a non-negative integer (got '$PGO_STEP_TIMEOUT')." >&2
+        return 2
+    fi
 }
 
 if [[ -f "$SCRIPT_DIR/ci_heartbeat.sh" ]]; then
@@ -196,8 +220,8 @@ fi
 fix_host_ownership() {
     [[ "$(id -u)" -eq 0 ]] || return 0
     local dir target_uid target_gid stat_uid stat_gid
-    for dir in "$OUT_DIR" "$CCACHE_DIR"; do
-        [[ -d "$dir" ]] || continue
+    for dir in "$OUT_DIR" "$CCACHE_DIR" "${PGO_OUT_DIR:-}"; do
+        [[ -n "$dir" && -d "$dir" ]] || continue
         target_uid=""
         target_gid=""
         if [[ "$HOST_UID" =~ ^[0-9]+$ && "$HOST_GID" =~ ^[0-9]+$ ]] \
@@ -850,6 +874,589 @@ report_ccache_stats() {
     return 0
 }
 
+rewrite_llvm_ld_wrapper() {
+    local target_file="$1"
+    local mode="$2"
+    [[ -f "$target_file" && ! -L "$target_file" ]] || return 0
+    python3 - "$target_file" "$THINLTO_CACHE_DIR" "$THINLTO_CACHE_POLICY" "$mode" "${LLD_LINK_LOCK_FILE:-}" <<'REWRITE_LLVMLD'
+import os
+import re
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+cache_dir = sys.argv[2]
+policy = sys.argv[3]
+mode = sys.argv[4]
+lock_file = sys.argv[5] if len(sys.argv) > 5 else ""
+
+orig_mode = p.stat().st_mode
+orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+txt = orig
+
+txt = re.sub(
+    r'(?ms)^[ \t]*# CI_LLD_SERIALIZE_BEGIN\n.*?^[ \t]*# CI_LLD_SERIALIZE_END\n',
+    "",
+    txt,
+)
+
+if re.search(r'(?m)^POLICY="[^"]*"$', txt):
+    txt = re.sub(r'(?m)^POLICY="[^"]*"$', f'POLICY="{policy}"', txt, count=1)
+elif "--thinlto-cache-policy=" in txt:
+    txt = re.sub(r'--thinlto-cache-policy=[^\s"]+', f'--thinlto-cache-policy={policy}', txt)
+
+parts = list(re.finditer(r'--thinlto-cache-dir=[^\s"]+', txt))
+if parts and cache_dir:
+    first = parts[0]
+    out = txt[: first.start()] + f"--thinlto-cache-dir={cache_dir}"
+    pos = first.end()
+    for dup in parts[1:]:
+        gap = txt[pos : dup.start()]
+        if gap.endswith(" "):
+            gap = gap[:-1]
+        out += gap
+        pos = dup.end()
+    out += txt[pos:]
+    txt = out
+
+if lock_file:
+    m_prog = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
+    if m_prog:
+        indent = m_prog.group(1)
+        cmd_body = m_prog.group(2)
+        guard_block = (
+            f"{indent}# CI_LLD_SERIALIZE_BEGIN\n"
+            f'{indent}_CI_LLD_LOCK="${{CI_LLD_LOCK_FILE-{lock_file}}}"\n'
+            f'{indent}if [ "${{CONF:-0}}" != "1" ] && [ -n "$_CI_LLD_LOCK" ] && command -v flock >/dev/null 2>&1; then\n'
+            f'{indent}    exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
+            f"{indent}fi\n"
+            f"{indent}# CI_LLD_SERIALIZE_END\n"
+        )
+        txt = txt[: m_prog.start()] + guard_block + txt[m_prog.start() :]
+
+if txt != orig:
+    p.write_text(txt, encoding="utf-8", newline="\n")
+    if mode == "wrapper":
+        os.chmod(p, orig_mode | 0o755)
+    print(f"  [lld-cache] Updated {p} (policy={policy}, dir={cache_dir}, lock={lock_file or 'off'})")
+REWRITE_LLVMLD
+}
+
+patch_llvm_ld_template() {
+    rewrite_llvm_ld_wrapper "$REPO_DIR/toolchain/llvm/llvm-ld.in" "template"
+}
+
+sanitize_llvm_ld_wrapper() {
+    rewrite_llvm_ld_wrapper "$CLANG_ROOT/bin/x86_64-w64-mingw32-ld" "wrapper"
+}
+
+patch_llvm_compiler_template() {
+    local tmpl="$REPO_DIR/toolchain/llvm/llvm-compiler.in"
+    [[ -f "$tmpl" && ! -L "$tmpl" ]] || return 0
+    python3 - "$tmpl" <<'PATCH_COMPILER_IN'
+import re
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+marker = "# CI_NO_PROFILE_OPT_GUARD"
+if marker in orig:
+    sys.exit(0)
+
+anchor = re.search(r'(?m)^([ \t]*\$CCACHE[ \t]+"\$PROG"[^\n]+)$', orig)
+if not anchor:
+    sys.exit(0)
+
+guard = (
+    f"{marker}\n"
+    'case " @CLANG_FLAGS@ " in\n'
+    '    *" -fprofile-generate "*)\n'
+    '        for _ci_arg in "$@"; do\n'
+    '            case "$_ci_arg" in\n'
+    '                -fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib)\n'
+    '                    SKIP_OPT="$SKIP_OPT -fno-profile-generate"\n'
+    '                    break\n'
+    '                    ;;\n'
+    '            esac\n'
+    '        done\n'
+    '        ;;\n'
+    'esac\n'
+)
+p.write_text(orig[: anchor.start()] + guard + orig[anchor.start() :], encoding="utf-8", newline="\n")
+print(f"  [ci-pgo] Guarded @CLANG_FLAGS@ -fprofile-generate override in {p}")
+PATCH_COMPILER_IN
+}
+
+PGO_RESET_TARGETS=(
+    x265-10bit-lib
+    x265-12bit-lib
+    x265-8+10+12bit
+    x265-8+10bit
+    x265-10bit
+    vmaf
+    libplacebo
+    ffmpeg
+    mpv
+)
+
+reset_hot_targets_for_pgo() {
+    local pkg pfx
+    if [[ -z "${BUILD_DIR:-}" ]]; then
+        echo "ERROR: reset_hot_targets_for_pgo requires BUILD_DIR" >&2
+        return 2
+    fi
+    for pkg in "${PGO_RESET_TARGETS[@]}"; do
+        pfx="$BUILD_DIR/packages/${pkg}-prefix"
+        [[ -d "$pfx" ]] || continue
+        rm -rf "$pfx/src/${pkg}-build"
+        if [[ -d "$pfx/src/${pkg}-stamp" ]]; then
+            find "$pfx/src/${pkg}-stamp" -maxdepth 1 -type f \
+                \( -name "${pkg}-configure" -o -name "${pkg}-build" -o -name "${pkg}-install" -o -name "${pkg}-done" \
+                   -o -name "${pkg}-strip" -o -name "${pkg}-strip-binary" -o -name "${pkg}-copy-binary" \
+                   -o -name "${pkg}-copy-package-dir" -o -name "${pkg}-delete-dir" \) \
+                -delete 2>/dev/null || true
+        fi
+    done
+    if [[ -d "$BUILD_DIR/packages/x265-prefix/src/x265-build" ]]; then
+        rm -f "$BUILD_DIR/packages/x265-prefix/src/x265-build"/libx265*.a 2>/dev/null || true
+    fi
+    if [[ -n "${MINGW_PREFIX:-}" && -d "$MINGW_PREFIX/lib" ]]; then
+        rm -f "$MINGW_PREFIX/lib"/libx265*.a 2>/dev/null || true
+    fi
+    rm -rf "$BUILD_DIR"/mpv-* "$BUILD_DIR/packages/mpv-package" "$BUILD_DIR/packages/mpv-debug" "$BUILD_DIR/packages/mpv-dev" 2>/dev/null || true
+}
+
+patch_mpv_com_no_profile() {
+    local meson_build="$1"
+    python3 - "$meson_build" <<'PATCH_MPV_COM_PGO'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(f"ERROR: mpv meson.build not found: {path}")
+
+text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+def find_matching_paren(src: str, open_idx: int) -> int:
+    depth = 0
+    in_s = False
+    in_d = False
+    i = open_idx
+    while i < len(src):
+        ch = src[i]
+        if in_d:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+        elif in_s:
+            if ch == "'":
+                in_s = False
+        elif ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+suffix_m = re.search(r"name_suffix\s*:\s*['\"]com['\"]", text)
+if not suffix_m:
+    raise SystemExit(f"ERROR: mpv.com target (name_suffix 'com') not found in {path}")
+exec_start = text.rfind("executable(", 0, suffix_m.start())
+if exec_start < 0:
+    raise SystemExit(f"ERROR: mpv.com executable() block not found in {path}")
+block_end = find_matching_paren(text, exec_start + len("executable"))
+if block_end < 0:
+    raise SystemExit(f"ERROR: Unterminated mpv.com executable() block in {path}")
+
+block = text[exec_start : block_end + 1]
+if "-fno-profile-generate" in block:
+    sys.exit(0)
+
+cargs_m = re.search(r"c_args\s*:\s*\[([^\]]*)\]", block, flags=re.S)
+if cargs_m:
+    inner = cargs_m.group(1)
+    stripped = inner.rstrip()
+    trail = inner[len(stripped):]
+    sep = "" if not stripped else (", " if not stripped.endswith(",") else " ")
+    new_inner = stripped + f"{sep}'-fno-profile-generate'" + trail
+    new_block = block[: cargs_m.start(1)] + new_inner + block[cargs_m.end(1) :]
+else:
+    new_block = block[: suffix_m.start() - exec_start] + "c_args: ['-fno-profile-generate'], " + block[suffix_m.start() - exec_start :]
+
+path.write_text(text[:exec_start] + new_block + text[block_end + 1 :], encoding="utf-8", newline="\n")
+print(f"  [ci-pgo] Injected -fno-profile-generate into mpv.com c_args in {path}")
+PATCH_MPV_COM_PGO
+}
+
+ensure_pgo_profile_runtime_and_preflight() {
+    local profdata_bin res_dir rt_dir rt_lib crt_src crt_build built_rt llvm_pin pf_dir pf_link_ok wine_bin wine_pf pf_raw
+    profdata_bin="$CLANG_ROOT/bin/llvm-profdata"
+    [[ -x "$profdata_bin" ]] || profdata_bin="$(command -v llvm-profdata || true)"
+    if [[ -z "$profdata_bin" || ! -x "$profdata_bin" ]]; then
+        echo "ERROR: PGO requires llvm-profdata, which was not found." >&2
+        return 1
+    fi
+    wine_bin="$(command -v wine64 || command -v wine || true)"
+    if [[ -z "$wine_bin" ]]; then
+        echo "ERROR: PGO requires wine64/wine for synthetic training." >&2
+        return 1
+    fi
+
+    res_dir="$(CCACHE_DISABLE=1 "$CLANG_ROOT/bin/clang" --print-resource-dir 2>/dev/null || true)"
+    rt_dir="${res_dir}/lib/windows"
+    rt_lib="${rt_dir}/libclang_rt.profile-x86_64.a"
+    PGO_PROFILE_RT_LIB="$(find "$CLANG_ROOT" "$WORK_DIR/pgo-rt" -type f -name 'libclang_rt.profile*.a' 2>/dev/null | head -n1 || true)"
+
+    if [[ -z "$PGO_PROFILE_RT_LIB" ]]; then
+        log "PGO: libclang_rt.profile-x86_64.a missing from prebuilt toolchain; building tiny compiler-rt profile runtime"
+        crt_src="$SRC_DIR/llvm-pgo-rt"
+        crt_build="$WORK_DIR/build-crt-profile-${GCC_ARCH}"
+        rm -rf "$crt_src" "$crt_build"
+        mkdir -p "$WORK_DIR/pgo-rt"
+        llvm_pin=""
+        if [[ -f "$TOOLCHAIN_DIR/llvm-commit.txt" ]]; then
+            llvm_pin="$(tr -d '[:space:]' < "$TOOLCHAIN_DIR/llvm-commit.txt" | tr '[:upper:]' '[:lower:]')"
+        fi
+        if [[ "$llvm_pin" =~ ^[0-9a-f]{40}$ ]]; then
+            git clone --depth 1 --filter=blob:none --sparse \
+                https://github.com/llvm/llvm-project.git "$crt_src" || return 1
+            git -C "$crt_src" fetch --depth 1 origin "$llvm_pin" || return 1
+            git -C "$crt_src" checkout --detach "$llvm_pin" || return 1
+        else
+            git clone --depth 1 --branch "release/${CLANG_VER}.x" --filter=blob:none --sparse \
+                https://github.com/llvm/llvm-project.git "$crt_src" || return 1
+        fi
+        git -C "$crt_src" sparse-checkout set cmake llvm/cmake compiler-rt || return 1
+
+        if CCACHE_DISABLE=1 LTO=0 FULL_LTO_PROMOTE=0 cmake -S "$crt_src/compiler-rt" -B "$crt_build" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER="$CROSS_CLANG" \
+            -DCMAKE_CXX_COMPILER="${CROSS_CLANG}++" \
+            -DCMAKE_AR="$CLANG_ROOT/bin/llvm-ar" \
+            -DCMAKE_RANLIB="$CLANG_ROOT/bin/llvm-ranlib" \
+            -DCMAKE_FIND_ROOT_PATH="$MINGW_PREFIX" \
+            -DCMAKE_C_COMPILER_TARGET="x86_64-w64-mingw32" \
+            -DCMAKE_ASM_COMPILER_TARGET="x86_64-w64-mingw32" \
+            -DCMAKE_C_COMPILER_WORKS=1 \
+            -DCMAKE_CXX_COMPILER_WORKS=1 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+            -DCOMPILER_RT_USE_BUILTINS_LIBRARY=ON \
+            -DCOMPILER_RT_BUILD_BUILTINS=OFF \
+            -DCOMPILER_RT_BUILD_SANITIZERS=OFF \
+            -DCOMPILER_RT_BUILD_XRAY=OFF \
+            -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
+            -DCOMPILER_RT_BUILD_MEMPROF=OFF \
+            -DCOMPILER_RT_BUILD_ORC=OFF \
+            -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
+            -DCOMPILER_RT_BUILD_PROFILE=ON \
+            && CCACHE_DISABLE=1 LTO=0 FULL_LTO_PROMOTE=0 ninja -C "$crt_build" -j "$SUB_MAKEJOBS" profile; then
+            built_rt="$(find "$crt_build" -type f -name 'libclang_rt.profile*.a' | head -n1 || true)"
+            if [[ -n "$built_rt" ]]; then
+                cp -f "$built_rt" "$WORK_DIR/pgo-rt/libclang_rt.profile-x86_64.a"
+                PGO_PROFILE_RT_LIB="$WORK_DIR/pgo-rt/libclang_rt.profile-x86_64.a"
+                if [[ -n "$res_dir" && -w "$res_dir" ]]; then
+                    mkdir -p "$rt_dir"
+                    cp -f "$built_rt" "$rt_lib" || true
+                fi
+                log "PGO: Built profile runtime archive: $PGO_PROFILE_RT_LIB"
+            fi
+        fi
+        rm -rf "$crt_src" "$crt_build"
+    fi
+
+    if [[ -z "$PGO_PROFILE_RT_LIB" || ! -f "$PGO_PROFILE_RT_LIB" ]]; then
+        echo "ERROR: libclang_rt.profile archive missing after compiler-rt build." >&2
+        return 1
+    fi
+
+    pf_dir="$WORK_DIR/pgo-preflight-${GCC_ARCH}"
+    rm -rf "$pf_dir"
+    mkdir -p "$pf_dir"
+    cat > "$pf_dir/t.c" <<'PGOTEST'
+#include <stdio.h>
+int main(void) { volatile int s = 0; for (int i = 0; i < 100; ++i) s += i; return s == 4950 ? 0 : 1; }
+PGOTEST
+    pf_link_ok=0
+    if FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O2 -mguard=cf -ffp-contract=on -fprofile-generate -c "$pf_dir/t.c" -o "$pf_dir/t.o" \
+        && FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 "$CROSS_CLANG" "$pf_dir/t.o" -Wl,--guard-cf -Wl,"$PGO_PROFILE_RT_LIB" -o "$pf_dir/t.exe"; then
+        pf_link_ok=1
+    fi
+    if [[ "$pf_link_ok" -ne 1 ]]; then
+        echo "ERROR: PGO preflight compile/link failed with $PGO_PROFILE_RT_LIB" >&2
+        rm -rf "$pf_dir"
+        return 1
+    fi
+
+    wine_pf="Z:$(echo "$pf_dir" | sed 's|/|\\|g')\\pf-%p.profraw"
+    WINEARCH=win64 WINEPREFIX="$pf_dir/wp" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d" \
+        DISPLAY="" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy LLVM_PROFILE_FILE="$wine_pf" \
+        timeout 30 "$wine_bin" "$pf_dir/t.exe" </dev/null >/dev/null 2>&1 || true
+    if command -v wineserver >/dev/null 2>&1; then
+        WINEARCH=win64 WINEPREFIX="$pf_dir/wp" wineserver -k >/dev/null 2>&1 || true
+    fi
+    pf_raw="$(find "$pf_dir" -maxdepth 1 -type f -name 'pf-*.profraw' -size +0c | head -n1 || true)"
+    if [[ -z "$pf_raw" ]] || ! "$profdata_bin" merge -sparse "$pf_raw" -o "$pf_dir/pf.profdata"; then
+        echo "ERROR: PGO preflight Wine64 .profraw capture/merge failed" >&2
+        rm -rf "$pf_dir"
+        return 1
+    fi
+    rm -rf "$pf_dir"
+    LLVM_PROFDATA_BIN="$profdata_bin"
+    log "PGO preflight PASSED (libclang_rt.profile + CFG + Wine64 + llvm-profdata verified)"
+    return 0
+}
+
+run_pgo_pass1_export() {
+    local pgo_dir pgo_inst_bin pgo_prof_out pgo_arch_json pgo_stamp mpv_meson
+    local pgo_clang_flags pgo_lld_flags pgo_ninja_log cand_bin
+    local clang_full_ver llvm_commit_meta built_utc pgo_train_args=()
+
+    if [[ "$LICENSE" != "gpl" ]]; then
+        echo "ERROR: Refusing PGO emission in non-gpl license mode ($LICENSE)." >&2
+        return 2
+    fi
+    if [[ "$GCC_ARCH" == "x86-64-v3" ]] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+        echo "ERROR: Host /proc/cpuinfo lacks AVX2 flag required to run x86-64-v3 PGO training in Wine64." >&2
+        return 1
+    fi
+
+    PGO_OUT_DIR="${PGO_OUT_DIR:-$OUT_DIR/pgo}"
+    mkdir -p "$PGO_OUT_DIR"
+    pgo_dir="$WORK_DIR/pgo-${GCC_ARCH}"
+    pgo_inst_bin="$pgo_dir/inst-bin"
+    pgo_prof_out="$PGO_OUT_DIR/pgo-clang${CLANG_VER}-${GCC_ARCH}.profdata"
+    pgo_arch_json="$PGO_OUT_DIR/pgo-arch-${GCC_ARCH}.json"
+    rm -rf "$pgo_dir"
+    mkdir -p "$pgo_dir" "$THINLTO_CACHE_DIR"
+
+    ensure_pgo_profile_runtime_and_preflight || return 1
+
+    mpv_meson=""
+    for cand_meson in "$SRC_DIR/mpv/meson.build" "$BUILD_DIR/packages/mpv-prefix/src/mpv/meson.build"; do
+        if [[ -f "$cand_meson" ]]; then
+            mpv_meson="$cand_meson"
+            break
+        fi
+    done
+    if [[ -z "$mpv_meson" ]]; then
+        echo "ERROR: Could not locate mpv meson.build to protect -nodefaultlibs mpv.com during PGO Pass 1." >&2
+        return 1
+    fi
+    patch_mpv_com_no_profile "$mpv_meson" || return 1
+
+    patch_llvm_ld_template
+    patch_llvm_compiler_template
+    restore_full_lto_clang_wrappers
+
+    pgo_clang_flags="$CLANG_FLAGS -fprofile-generate"
+    pgo_lld_flags="$LLD_FLAGS $PGO_PROFILE_RT_LIB"
+    log "Reconfiguring CMake for PGO Pass 1 (-fprofile-generate, CFG kept ON, CCACHE_DISABLE=1)"
+    CCACHE_DISABLE=1 cmake -B "$BUILD_DIR" -S "$REPO_DIR" -G Ninja \
+        -DTARGET_ARCH=x86_64-w64-mingw32 \
+        -DCOMPILER_TOOLCHAIN=clang \
+        -DGCC_ARCH="$GCC_ARCH" \
+        -DMAKEJOBS="$SUB_MAKEJOBS" \
+        -DCMAKE_INSTALL_PREFIX="$CLANG_ROOT" \
+        -DMINGW_INSTALL_PREFIX="$MINGW_PREFIX" \
+        -DSINGLE_SOURCE_LOCATION="$SRC_DIR" \
+        -DRUSTUP_LOCATION="$RUSTUP_DIR" \
+        -DENABLE_CCACHE=ON \
+        -DCCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+        -DCCACHE_DIR="$CCACHE_DIR" \
+        "${CMAKE_EXTRA[@]}" \
+        "-DCLANG_FLAGS=$pgo_clang_flags" \
+        "-DLLD_FLAGS=$pgo_lld_flags" || return 1
+
+    if [[ -f "$MINGW_PREFIX/ccache/ccache.conf" ]]; then
+        sed -i -E 's|^([[:space:]]*cache_dir[[:space:]]*=[[:space:]]*)"(.*)"[[:space:]]*$|\1\2|' "$MINGW_PREFIX/ccache/ccache.conf"
+    fi
+
+    CCACHE_DISABLE=1 ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper || return 1
+    relocate_clang_symlinks "$CLANG_ROOT/bin"
+    sanitize_llvm_ld_wrapper
+
+    if [[ "$FULL_LTO_TIER" != "off" && -n "${ACTIVE_FULL_LTO_C_PKGS:-}" ]]; then
+        if ! install_full_lto_clang_wrappers; then
+            echo "WARNING: Full LTO wrapper re-install failed in PGO Pass 1; continuing with ThinLTO." >&2
+            restore_full_lto_clang_wrappers
+            python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
+                --c-pkgs "" --rust-pkgs "${ACTIVE_FULL_LTO_RUST_PKGS:-}" || true
+            CCACHE_DISABLE=1 cmake -B "$BUILD_DIR" -S "$REPO_DIR" || return 1
+        fi
+    fi
+
+    reset_hot_targets_for_pgo || return 1
+
+    pgo_ninja_log="$WORK_DIR/ninja-${GCC_ARCH}-pgo-gen.log"
+    rm -f "$pgo_ninja_log"
+    pgo_stamp="$BUILD_DIR/.pgo-start-stamp"
+    touch "$pgo_stamp"
+    log "Building PGO Pass 1 instrumented hot targets (${PGO_RESET_TARGETS[*]}) with CCACHE_DISABLE=1"
+    start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:pgo:${GCC_ARCH}"
+    if ! CCACHE_DISABLE=1 ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
+        stop_ci_heartbeat
+        restore_full_lto_clang_wrappers
+        dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log"
+        return 1
+    fi
+    stop_ci_heartbeat
+    restore_full_lto_clang_wrappers
+
+    rm -rf "$pgo_inst_bin"
+    mkdir -p "$pgo_inst_bin"
+    for exe in ffmpeg.exe ffprobe.exe; do
+        cand_bin=""
+        for d in "$MINGW_PREFIX/bin" "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build"; do
+            if [[ -f "$d/$exe" && "$d/$exe" -nt "$pgo_stamp" ]]; then
+                cand_bin="$d/$exe"
+                break
+            fi
+        done
+        if [[ -z "$cand_bin" ]]; then
+            echo "ERROR: Missing freshly built Pass-1 instrumented $exe" >&2
+            return 1
+        fi
+        cp -f "$cand_bin" "$pgo_inst_bin/$exe"
+    done
+    cand_bin=""
+    for d in "$BUILD_DIR"/mpv-x86_64* "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"; do
+        [[ -d "$d" ]] || continue
+        if [[ -f "$d/mpv.exe" && "$d/mpv.exe" -nt "$pgo_stamp" ]]; then
+            cand_bin="$d/mpv.exe"
+            break
+        fi
+    done
+    if [[ -z "$cand_bin" ]]; then
+        echo "ERROR: Missing freshly built Pass-1 instrumented mpv.exe" >&2
+        return 1
+    fi
+    cp -f "$cand_bin" "$pgo_inst_bin/mpv.exe"
+
+    pgo_train_args=(
+        --bin-dir "$pgo_inst_bin"
+        --raw-dir "$pgo_dir/raw"
+        --llvm-profdata "$LLVM_PROFDATA_BIN"
+        --out-profdata "$pgo_prof_out"
+        --cpus "$AUTO_EFF_CPUS"
+    )
+    if [[ "$PGO_STEP_TIMEOUT" -gt 0 ]]; then
+        pgo_train_args+=(--step-timeout "$PGO_STEP_TIMEOUT")
+    fi
+    if [[ "$ENABLE_VMAF" -eq 0 ]]; then
+        pgo_train_args+=(--no-vmaf)
+    fi
+    if [[ "$GCC_ARCH" == "x86-64-v3" ]]; then
+        pgo_train_args+=(--require-avx2)
+    fi
+    log "Running synthetic Wine64 PGO training suite -> $pgo_prof_out"
+    if ! python3 "$REPO_ROOT/scripts/pgo_train.py" "${pgo_train_args[@]}"; then
+        rm -rf "$pgo_inst_bin" "$pgo_dir/raw"
+        return 1
+    fi
+    rm -rf "$pgo_inst_bin" "$pgo_dir/raw"
+
+    clang_full_ver=""
+    if [[ -f "$TOOLCHAIN_DIR/clang-full-version.txt" ]]; then
+        clang_full_ver="$(tr -d '[:space:]' < "$TOOLCHAIN_DIR/clang-full-version.txt")"
+    else
+        clang_full_ver="$(CCACHE_DISABLE=1 "$HOST_CLANG" --version | sed -n 's/.*clang version \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+    fi
+    llvm_commit_meta=""
+    if [[ -f "$TOOLCHAIN_DIR/llvm-commit.txt" ]]; then
+        llvm_commit_meta="$(tr -d '[:space:]' < "$TOOLCHAIN_DIR/llvm-commit.txt" | tr '[:upper:]' '[:lower:]')"
+    else
+        llvm_commit_meta="$(CCACHE_DISABLE=1 "$HOST_CLANG" --version | sed -n 's/.*llvm-project\.git \([0-9a-fA-F]\{40\}\).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')"
+    fi
+    built_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    python3 - "$pgo_prof_out" "$pgo_arch_json" "$GCC_ARCH" "$CLANG_VER" "$clang_full_ver" \
+        "$llvm_commit_meta" "$TOOLCHAIN_DIGEST" "$RECIPE_COMMIT" "$built_utc" "$FULL_LTO_TIER" \
+        "$SRC_DIR" "$BUILD_DIR" <<'WRITE_PGO_DESC'
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+(
+    prof_path_str,
+    desc_path_str,
+    arch,
+    clang_ver,
+    clang_full_ver,
+    llvm_commit,
+    toolchain_digest,
+    recipe_commit,
+    built_utc,
+    full_lto_tier,
+    src_dir_str,
+    build_dir_str,
+) = sys.argv[1:13]
+
+prof_path = Path(prof_path_str)
+src_dir = Path(src_dir_str)
+build_dir = Path(build_dir_str)
+
+def git_head(pkg: str) -> str:
+    for cand in (src_dir / pkg, build_dir / "packages" / f"{pkg}-prefix" / "src" / pkg):
+        if cand.is_dir():
+            r = subprocess.run(["git", "-C", str(cand), "rev-parse", "HEAD"], capture_output=True, text=True)
+            sha = r.stdout.strip().lower() if r.returncode == 0 else ""
+            if re.fullmatch(r"[0-9a-f]{40}", sha):
+                return sha
+    raise SystemExit(f"ERROR: Could not resolve 40-char git HEAD for PGO target checkout {pkg}")
+
+h = hashlib.sha256()
+with prof_path.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        h.update(chunk)
+
+desc = {
+    "arch": arch,
+    "filename": prof_path.name,
+    "sha256": h.hexdigest(),
+    "size_bytes": prof_path.stat().st_size,
+    "clang_version": clang_ver,
+    "clang_full_version": clang_full_ver,
+    "llvm_commit": llvm_commit,
+    "toolchain_digest": toolchain_digest,
+    "fp_contract_mode": "on",
+    "cfg_enabled": True,
+    "full_lto_tier": full_lto_tier,
+    "license": "gplv3-synthetic-lavfi",
+    "hot_targets": ["x265", "vmaf", "libplacebo", "ffmpeg", "mpv"],
+    "built_utc": built_utc,
+    "upstream_commits": {
+        "mpv_winbuild_cmake": recipe_commit,
+        "ffmpeg": git_head("ffmpeg"),
+        "mpv": git_head("mpv"),
+        "x265": git_head("x265"),
+        "vmaf": git_head("vmaf"),
+        "libplacebo": git_head("libplacebo"),
+    },
+}
+out_p = Path(desc_path_str)
+out_p.parent.mkdir(parents=True, exist_ok=True)
+out_p.write_text(json.dumps(desc, indent=2) + "\n", encoding="utf-8", newline="\n")
+print(f"  [ci-pgo] Wrote descriptor: {out_p} (size={desc['size_bytes']} bytes, sha256={desc['sha256'][:12]}...)")
+WRITE_PGO_DESC
+    cp -f "$REVISIONS_JSON" "$PGO_OUT_DIR/revisions.json"
+    return 0
+}
+
 main() {
 set -euo pipefail
 parse_args "$@"
@@ -1139,8 +1746,18 @@ if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
     CLANG_FLAGS="-mguard=cf -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math -ffp-contract=on -Wno-unused-command-line-argument"
     LLD_FLAGS="--guard-cf --gc-sections --icf=safe -Xlink=-opt:lldlto=3 -Xlink=-opt:lldltocgo=3"
     if ! grep -rnq 'thinlto-jobs' "$REPO_DIR/CMakeLists.txt" "$REPO_DIR/toolchain"; then
-        LLD_FLAGS+=" --thinlto-jobs=$THINLTO_JOBS --thinlto-cache-dir=$THINLTO_CACHE_DIR"
+        LLD_FLAGS+=" --thinlto-jobs=$THINLTO_JOBS"
     fi
+    if ! grep -rnq 'thinlto-cache-dir' "$REPO_DIR/CMakeLists.txt" "$REPO_DIR/toolchain"; then
+        LLD_FLAGS+=" --thinlto-cache-dir=$THINLTO_CACHE_DIR"
+    fi
+fi
+LLD_LINK_LOCK_FILE=""
+if [[ "$SERIALIZE_LLD_LINKS" -eq 1 ]]; then
+    LLD_LINK_LOCK_FILE="$WORK_DIR/.lld-link.lock"
+    export CI_LLD_LOCK_FILE="$LLD_LINK_LOCK_FILE"
+else
+    export CI_LLD_LOCK_FILE=""
 fi
 if [[ "$FULL_LTO_TIER" != "off" && "$FULL_LTO_PARTITIONS" == "1" ]]; then
     # MinGW-w64 UCRT's vsprintf must not be split across LLD COFF Full LTO partitions.
@@ -1157,6 +1774,8 @@ if [[ "$AUTO_USE_MIMALLOC" -eq 1 ]]; then
 fi
 CMAKE_EXTRA+=("-DCLANG_FLAGS=$CLANG_FLAGS" "-DLLD_FLAGS=$LLD_FLAGS")
 
+patch_llvm_ld_template
+patch_llvm_compiler_template
 log "Configuring CMake (arch=$GCC_ARCH, ccache=$CCACHE_DIR, jobs=$SUB_MAKEJOBS, top_jobs=$TOP_NINJA_JOBS)"
 cmake -G Ninja \
     -B "$BUILD_DIR" \
@@ -1188,6 +1807,7 @@ discard_stale_full_lto_backups
 log "Building llvm-wrapper target to generate live cross-compiler wrappers"
 ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
 relocate_clang_symlinks "$CLANG_ROOT/bin"
+sanitize_llvm_ld_wrapper
 if [[ -f "$CROSS_CLANG" ]] && grep -q '^#!' "$CROSS_CLANG"; then
     if ! grep -Fq -- "-march=$GCC_ARCH" "$CROSS_CLANG"; then
         echo "ERROR: Regenerated cross-compiler wrapper $CROSS_CLANG does not reference -march=$GCC_ARCH; refusing to build with stale wrappers." >&2
@@ -1531,6 +2151,29 @@ cp -f "$MPV_STAGE/build-report.json" "$OUT_DIR/build-report-mpv-${GCC_ARCH}.json
 
 log "Completed! Outputs in $OUT_DIR:"
 ls -lh "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip" "$OUT_DIR/SHA256SUMS-${GCC_ARCH}.txt"
+
+if [[ "$EMIT_PGO_PROFDATA" -eq 1 ]]; then
+    log "Running isolated post-packaging PGO Pass 1 training (${GCC_ARCH})"
+    if ! run_pgo_pass1_export; then
+        if [[ "$PGO_STRICT" -eq 1 ]]; then
+            echo "ERROR: PGO Pass 1 generation failed under --pgo-strict." >&2
+            exit 1
+        fi
+        PGO_OUT_DIR="${PGO_OUT_DIR:-$OUT_DIR/pgo}"
+        mkdir -p "$PGO_OUT_DIR"
+        rm -f "$PGO_OUT_DIR/pgo-arch-${GCC_ARCH}.json" "$PGO_OUT_DIR/pgo-clang${CLANG_VER}-${GCC_ARCH}.profdata"
+        python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" <<'PGO_FAIL_STATUS'
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(
+    json.dumps({"arch": sys.argv[2], "status": "failed"}, indent=2) + "\n",
+    encoding="utf-8",
+    newline="\n",
+)
+PGO_FAIL_STATUS
+        echo "WARNING: Optional PGO Pass 1 generation failed for ${GCC_ARCH}; Pass-0 GPLv3 archives remain valid and unaffected." >&2
+    fi
+fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

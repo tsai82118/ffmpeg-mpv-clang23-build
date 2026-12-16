@@ -1615,8 +1615,9 @@ MOCK_C_EOF
             self.assertEqual(db_data["jobs"]["check-updates"]["permissions"], {"contents": "read", "packages": "read"})
             self.assertEqual(db_data["jobs"]["build"]["permissions"], {"contents": "read", "packages": "read"})
             self.assertEqual(db_data["jobs"]["verify-windows"]["permissions"], {"contents": "read"})
+            self.assertEqual(db_data["jobs"]["publish-pgo"]["permissions"], {"contents": "write"})
             self.assertEqual(db_data["jobs"]["release"]["permissions"], {"contents": "write", "actions": "write"})
-            self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "release"})
+            self.assertEqual(set(db_data["jobs"].keys()), {"check-updates", "build", "verify-windows", "publish-pgo", "release"})
 
             eval_step = next(
                 step for step in db_data["jobs"]["check-updates"]["steps"]
@@ -3328,6 +3329,594 @@ endif
             for sub in ("clang_root_23", "sysroot-x86-64-v3", "sysroot-x86-64", "rustup"):
                 self.assertTrue((tc / sub / "LICENSES-toolchain" / "TOOLCHAIN_LICENSES.md").is_file(), f"Missing embedded manifest in {sub}")
                 self.assertTrue((tc / sub / "LICENSES-toolchain" / "llvm-LICENSE.txt").is_file(), f"Missing embedded llvm license in {sub}")
+
+    def test_pgo_train_workloads_and_acceptance_gate(self) -> None:
+        pgo_train = load_script_module(REPO_ROOT / "scripts" / "pgo_train.py", "test_pgo_train_module")
+        self.assertEqual(pgo_train.compute_step_timeout(1), 480)
+        self.assertEqual(pgo_train.compute_step_timeout(2), 480)
+        self.assertEqual(pgo_train.compute_step_timeout(3), 300)
+        self.assertEqual(pgo_train.compute_step_timeout(4), 300)
+        self.assertEqual(pgo_train.compute_step_timeout(8), 180)
+        wine_path = pgo_train.posix_to_wine_path(Path("/tmp/pgo/raw"))
+        self.assertTrue(wine_path.startswith("Z:"))
+        self.assertIn("raw", wine_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpuinfo_avx2 = root / "cpuinfo_avx2"
+            cpuinfo_avx2.write_text("processor\t: 0\nflags\t\t: fpu sse4_2 avx avx2 fma\n", encoding="utf-8")
+            cpuinfo_no_avx2 = root / "cpuinfo_base"
+            cpuinfo_no_avx2.write_text("processor\t: 0\nflags\t\t: fpu sse4_2 avx512_dummy\n", encoding="utf-8")
+            self.assertTrue(pgo_train.host_supports_avx2(cpuinfo_avx2))
+            self.assertFalse(pgo_train.host_supports_avx2(cpuinfo_no_avx2))
+
+            work = root / "work"
+            work.mkdir()
+            steps_vmaf = pgo_train.build_training_steps(work, has_vmaf=True)
+            steps_no_vmaf = pgo_train.build_training_steps(work, has_vmaf=False)
+            self.assertEqual(len(steps_vmaf), len(steps_no_vmaf) + 1)
+            self.assertTrue((work / "subs.ass").is_file())
+            self.assertTrue(any("libvmaf" in lbl for lbl, _, _ in steps_vmaf))
+            self.assertFalse(any("libvmaf" in lbl for lbl, _, _ in steps_no_vmaf))
+            joined_args = " ".join(" ".join(args) for _, _, args in steps_vmaf)
+            self.assertIn("testsrc2=", joined_args)
+            self.assertIn("sine=", joined_args)
+            self.assertNotIn("fdk", joined_args.lower())
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for exe_name in ("ffmpeg.exe", "ffprobe.exe", "mpv.exe"):
+                (bin_dir / exe_name).write_bytes(b"MZ")
+            raw_dir = root / "raw"
+            llvm_profdata = root / "llvm-profdata"
+            llvm_profdata.write_text("#!/bin/sh\n", encoding="utf-8")
+            out_profdata = root / "out" / "merged.profdata"
+
+            with mock.patch.object(pgo_train, "host_supports_avx2", return_value=False):
+                rc_avx2 = pgo_train.main([
+                    "--bin-dir", str(bin_dir),
+                    "--raw-dir", str(raw_dir),
+                    "--llvm-profdata", str(llvm_profdata),
+                    "--out-profdata", str(out_profdata),
+                    "--require-avx2",
+                ])
+                self.assertEqual(rc_avx2, 1)
+
+            seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
+
+            def make_fake_run(*, fail_x265: bool = False, fail_all: bool = False):
+                def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    seen_cmds.append(list(cmd))
+                    if "env" in kwargs and kwargs["env"]:
+                        seen_envs.append(dict(kwargs["env"]))
+                    exe_str = cmd[0]
+                    if exe_str.endswith("llvm-profdata"):
+                        out_idx = cmd.index("-o") + 1
+                        Path(cmd[out_idx]).write_bytes(b"PROFDATA-OK")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if "wineserver" in exe_str:
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if fail_all:
+                        return subprocess.CompletedProcess(cmd, 1, "boom", "")
+                    if fail_x265 and "libx265" in cmd:
+                        return subprocess.CompletedProcess(cmd, 1, "x265 failed", "")
+                    (raw_dir / f"pgo-{len(seen_cmds)}.profraw").write_bytes(b"RAW")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                return _fake_run
+
+            def fake_which(name: str) -> str | None:
+                if name in ("wine64", "wineserver"):
+                    return f"/usr/bin/{name}"
+                return None
+
+            with mock.patch.object(pgo_train, "host_supports_avx2", return_value=True), \
+                 mock.patch.object(pgo_train.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(pgo_train.subprocess, "run", side_effect=make_fake_run()):
+                rc_ok = pgo_train.main([
+                    "--bin-dir", str(bin_dir),
+                    "--raw-dir", str(raw_dir),
+                    "--llvm-profdata", str(llvm_profdata),
+                    "--out-profdata", str(out_profdata),
+                    "--cpus", "4",
+                    "--require-avx2",
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_profdata.read_bytes(), b"PROFDATA-OK")
+            self.assertTrue(any("wineserver" in cmd[0] and "-k" in cmd for cmd in seen_cmds))
+            merge_cmd = next(cmd for cmd in seen_cmds if cmd[0].endswith("llvm-profdata"))
+            self.assertEqual(merge_cmd[1:4], ["merge", "-sparse", "-o"])
+            wine_env = next(e for e in seen_envs if "WINEDLLOVERRIDES" in e)
+            self.assertEqual(wine_env["WINEDLLOVERRIDES"], "mscoree,mshtml=;winemenubuilder.exe=d")
+            self.assertEqual(wine_env["SDL_VIDEODRIVER"], "dummy")
+            self.assertEqual(wine_env["SDL_AUDIODRIVER"], "dummy")
+
+            seen_cmds.clear()
+            out_fail = root / "out" / "fail.profdata"
+            with mock.patch.object(pgo_train.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(pgo_train.subprocess, "run", side_effect=make_fake_run(fail_x265=True)):
+                rc_missing_core = pgo_train.main([
+                    "--bin-dir", str(bin_dir),
+                    "--raw-dir", str(raw_dir),
+                    "--llvm-profdata", str(llvm_profdata),
+                    "--out-profdata", str(out_fail),
+                    "--cpus", "4",
+                ])
+            self.assertEqual(rc_missing_core, 1, "Failing core x265 workload must fail acceptance gate")
+            self.assertFalse(out_fail.exists())
+            self.assertTrue(any("wineserver" in cmd[0] and "-k" in cmd for cmd in seen_cmds))
+
+            seen_cmds.clear()
+            with mock.patch.object(pgo_train.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(pgo_train.subprocess, "run", side_effect=make_fake_run(fail_all=True)):
+                rc_low_pass = pgo_train.main([
+                    "--bin-dir", str(bin_dir),
+                    "--raw-dir", str(raw_dir),
+                    "--llvm-profdata", str(llvm_profdata),
+                    "--out-profdata", str(out_fail),
+                    "--cpus", "4",
+                ])
+            self.assertEqual(rc_low_pass, 1)
+            self.assertTrue(any("wineserver" in cmd[0] and "-k" in cmd for cmd in seen_cmds))
+
+    def test_pgo_release_decide_assemble_and_verify(self) -> None:
+        pgo_rel = load_script_module(REPO_ROOT / "scripts" / "pgo_release.py", "test_pgo_release_module")
+        digest_a = "sha256:" + "a" * 64
+        digest_b = "sha256:" + "b" * 64
+        recipe_sha = "1" * 40
+        builder_sha = "2" * 40
+        commits = {
+            "mpv_winbuild_cmake": recipe_sha,
+            "ffmpeg": "3" * 40,
+            "mpv": "4" * 40,
+            "x265": "5" * 40,
+            "vmaf": "6" * 40,
+            "libplacebo": "7" * 40,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prev_meta = root / "prev" / "pgo-metadata.json"
+            missing_dec = pgo_rel.decide_pgo(
+                mode="auto",
+                prev_metadata=prev_meta,
+                clang_version="23",
+                toolchain_digest=digest_a,
+                now_utc="2026-12-16T12:00:00Z",
+            )
+            self.assertTrue(missing_dec["should_pgo"])
+
+            self.assertFalse(
+                pgo_rel.decide_pgo(
+                    mode="skip",
+                    prev_metadata=prev_meta,
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                )["should_pgo"]
+            )
+            self.assertTrue(
+                pgo_rel.decide_pgo(
+                    mode="always",
+                    prev_metadata=prev_meta,
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                )["should_pgo"]
+            )
+
+            prev_meta.parent.mkdir(parents=True)
+            base_prev = {
+                "schema_version": 1,
+                "repository": "tsai82118/ffmpeg-mpv-clang23-build",
+                "built_utc": "2026-12-10T00:00:00Z",
+                "clang_version": "23",
+                "toolchain_digest": digest_a,
+                "fp_contract_mode": "on",
+                "cfg_enabled": True,
+                "license": "gplv3-synthetic-lavfi",
+                "archives": {
+                    "pgo-clang23-x86-64-v3.profdata": {"sha256": "c" * 64, "size_bytes": 100},
+                    "pgo-clang23-x86-64.profdata": {"sha256": "d" * 64, "size_bytes": 100},
+                },
+            }
+            prev_meta.write_text(json.dumps(base_prev), encoding="utf-8")
+
+            fresh = pgo_rel.decide_pgo(
+                mode="auto",
+                prev_metadata=prev_meta,
+                clang_version="23",
+                toolchain_digest=digest_a,
+                max_age_days=7,
+                expected_archs=["x86-64-v3", "x86-64"],
+                now_utc="2026-12-16T12:00:00Z",
+            )
+            self.assertFalse(fresh["should_pgo"], fresh)
+            self.assertAlmostEqual(fresh["age_days"], 6.5)
+
+            stale = pgo_rel.decide_pgo(
+                mode="auto",
+                prev_metadata=prev_meta,
+                clang_version="23",
+                toolchain_digest=digest_a,
+                max_age_days=7,
+                expected_archs=["x86-64-v3", "x86-64"],
+                now_utc="2026-12-17T02:24:00Z",
+            )
+            self.assertTrue(stale["should_pgo"])
+
+            self.assertTrue(
+                pgo_rel.decide_pgo(
+                    mode="auto",
+                    prev_metadata=prev_meta,
+                    clang_version="23",
+                    toolchain_digest=digest_b,
+                    now_utc="2026-12-16T12:00:00Z",
+                )["should_pgo"]
+            )
+            self.assertTrue(
+                pgo_rel.decide_pgo(
+                    mode="auto",
+                    prev_metadata=prev_meta,
+                    clang_version="24",
+                    toolchain_digest=digest_a,
+                    now_utc="2026-12-16T12:00:00Z",
+                )["should_pgo"]
+            )
+
+            partial_prev = {**base_prev, "archives": {"pgo-clang23-x86-64-v3.profdata": {"sha256": "c" * 64, "size_bytes": 100}}}
+            prev_meta.write_text(json.dumps(partial_prev), encoding="utf-8")
+            self.assertTrue(
+                pgo_rel.decide_pgo(
+                    mode="auto",
+                    prev_metadata=prev_meta,
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                    expected_archs=["x86-64-v3", "x86-64"],
+                    now_utc="2026-12-16T12:00:00Z",
+                )["should_pgo"]
+            )
+
+            empty_in = root / "empty-in"
+            empty_in.mkdir()
+            (empty_in / "pgo-status-x86-64.json").write_text('{"arch":"x86-64","status":"failed"}\n', encoding="utf-8")
+            empty_result_json = root / "empty-result.json"
+            empty_rc = pgo_rel.main([
+                "assemble",
+                "--in-dir", str(empty_in),
+                "--out-dir", str(root / "empty-out"),
+                "--repository", "tsai82118/ffmpeg-mpv-clang23-build",
+                "--clang-version", "23",
+                "--toolchain-digest", digest_a,
+                "--recipe-commit", recipe_sha,
+                "--builder-commit", builder_sha,
+                "--date-tag", "20261216",
+                "--built-utc", "2026-12-16T12:00:00Z",
+                "--result-json", str(empty_result_json),
+            ])
+            self.assertEqual(empty_rc, 3)
+            self.assertEqual(json.loads(empty_result_json.read_text(encoding="utf-8"))["count"], 0)
+
+            in_dir = root / "pgo-dist"
+            out_dir = root / "pgo-out"
+
+            def write_arch_artifact(arch: str, payload: bytes, *, override: dict[str, Any] | None = None) -> Path:
+                adir = in_dir / f"pgo-{arch}"
+                adir.mkdir(parents=True, exist_ok=True)
+                fname = f"pgo-clang23-{arch}.profdata"
+                prof = adir / fname
+                prof.write_bytes(payload)
+                desc: dict[str, Any] = {
+                    "arch": arch,
+                    "filename": fname,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size_bytes": len(payload),
+                    "clang_version": "23",
+                    "clang_full_version": "23.1.8",
+                    "llvm_commit": "0" * 40,
+                    "toolchain_digest": digest_a,
+                    "fp_contract_mode": "on",
+                    "cfg_enabled": True,
+                    "license": "gplv3-synthetic-lavfi",
+                    "hot_targets": ["x265", "vmaf", "libplacebo", "ffmpeg", "mpv"],
+                    "built_utc": "2026-12-16T11:55:00Z",
+                    "upstream_commits": dict(commits),
+                }
+                if override:
+                    desc.update(override)
+                (adir / f"pgo-arch-{arch}.json").write_text(json.dumps(desc), encoding="utf-8")
+                return adir
+
+            v3_dir = write_arch_artifact("x86-64-v3", b"PROF-V3")
+            x64_dir = write_arch_artifact("x86-64", b"PROF-X64")
+            (v3_dir / "revisions.json").write_text('{"revisions":{"ffmpeg":"333333333333"}}\n', encoding="utf-8")
+
+            res_json = root / "assemble-ok.json"
+            ok_rc = pgo_rel.main([
+                "assemble",
+                "--in-dir", str(in_dir),
+                "--out-dir", str(out_dir),
+                "--repository", "tsai82118/ffmpeg-mpv-clang23-build",
+                "--clang-version", "23",
+                "--toolchain-digest", digest_a,
+                "--recipe-commit", recipe_sha,
+                "--builder-commit", builder_sha,
+                "--date-tag", "20261216",
+                "--built-utc", "2026-12-16T12:00:00Z",
+                "--result-json", str(res_json),
+            ])
+            self.assertEqual(ok_rc, 0)
+            self.assertEqual(json.loads(res_json.read_text(encoding="utf-8"))["count"], 2)
+            self.assertTrue((out_dir / "revisions-pgo.json").is_file())
+            self.assertTrue((out_dir / "SHA256SUMS-pgo.txt").is_file())
+            self.assertTrue((out_dir / "pgo-metadata.json").is_file())
+            meta = json.loads((out_dir / "pgo-metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["upstream_commits"], commits)
+            self.assertEqual(meta["license"], "gplv3-synthetic-lavfi")
+
+            verify_rc = pgo_rel.main([
+                "verify-manifest",
+                "--dir", str(out_dir),
+                "--sums-file", str(out_dir / "SHA256SUMS-pgo.txt"),
+                "--metadata-file", str(out_dir / "pgo-metadata.json"),
+                "--repo", "tsai82118/ffmpeg-mpv-clang23-build",
+                "--expected-clang-ver", "23",
+                "--expected-toolchain-digest", digest_a,
+            ])
+            self.assertEqual(verify_rc, 0)
+
+            # Negative: cross-arch commit mismatch
+            write_arch_artifact(
+                "x86-64",
+                b"PROF-X64",
+                override={"upstream_commits": {**commits, "ffmpeg": "f" * 40}},
+            )
+            self.assertEqual(
+                pgo_rel.main([
+                    "assemble",
+                    "--in-dir", str(in_dir),
+                    "--out-dir", str(out_dir),
+                    "--repository", "tsai82118/ffmpeg-mpv-clang23-build",
+                    "--clang-version", "23",
+                    "--toolchain-digest", digest_a,
+                    "--recipe-commit", recipe_sha,
+                    "--builder-commit", builder_sha,
+                    "--date-tag", "20261216",
+                    "--built-utc", "2026-12-16T12:00:00Z",
+                ]),
+                2,
+            )
+
+            # Negative: non-gpl license rejected
+            write_arch_artifact("x86-64", b"PROF-X64", override={"license": "nonfree"})
+            with self.assertRaisesRegex(ValueError, "license"):
+                pgo_rel.assemble_pgo_release(
+                    in_dir=in_dir,
+                    out_dir=out_dir,
+                    repository="tsai82118/ffmpeg-mpv-clang23-build",
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                    recipe_commit=recipe_sha,
+                    builder_commit=builder_sha,
+                    date_tag="20261216",
+                    built_utc="2026-12-16T12:00:00Z",
+                )
+
+            # Negative: bad 12-char commit SHA rejected
+            write_arch_artifact(
+                "x86-64",
+                b"PROF-X64",
+                override={"upstream_commits": {**commits, "x265": "5" * 12}},
+            )
+            with self.assertRaisesRegex(ValueError, "40-character"):
+                pgo_rel.assemble_pgo_release(
+                    in_dir=in_dir,
+                    out_dir=out_dir,
+                    repository="tsai82118/ffmpeg-mpv-clang23-build",
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                    recipe_commit=recipe_sha,
+                    builder_commit=builder_sha,
+                    date_tag="20261216",
+                    built_utc="2026-12-16T12:00:00Z",
+                )
+
+            # Negative: sha256 tamper rejected on assemble & verify
+            (x64_dir / "pgo-arch-x86-64.json").unlink()
+            (x64_dir / "pgo-clang23-x86-64.profdata").unlink()
+            (v3_dir / "pgo-clang23-x86-64-v3.profdata").write_bytes(b"TAMPERED")
+            with self.assertRaisesRegex(ValueError, "size_bytes|sha256"):
+                pgo_rel.assemble_pgo_release(
+                    in_dir=in_dir,
+                    out_dir=out_dir,
+                    repository="tsai82118/ffmpeg-mpv-clang23-build",
+                    clang_version="23",
+                    toolchain_digest=digest_a,
+                    recipe_commit=recipe_sha,
+                    builder_commit=builder_sha,
+                    date_tag="20261216",
+                    built_utc="2026-12-16T12:00:00Z",
+                )
+
+            # Negative: verify_pgo_manifest rejects tampered archive in out_dir (same-len hash mismatch & size mismatch)
+            (out_dir / "pgo-clang23-x86-64-v3.profdata").write_bytes(b"TAMPER7")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                pgo_rel.verify_pgo_manifest(
+                    stage_dir=out_dir,
+                    sums_file=out_dir / "SHA256SUMS-pgo.txt",
+                    metadata_file=out_dir / "pgo-metadata.json",
+                    repo="tsai82118/ffmpeg-mpv-clang23-build",
+                    expected_clang_ver="23",
+                    expected_toolchain_digest=digest_a,
+                )
+            (out_dir / "pgo-clang23-x86-64-v3.profdata").write_bytes(b"TAMPER-SIZE-CHANGED")
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                pgo_rel.verify_pgo_manifest(
+                    stage_dir=out_dir,
+                    sums_file=out_dir / "SHA256SUMS-pgo.txt",
+                    metadata_file=out_dir / "pgo-metadata.json",
+                    repo="tsai82118/ffmpeg-mpv-clang23-build",
+                    expected_clang_ver="23",
+                    expected_toolchain_digest=digest_a,
+                )
+
+    def test_build_ci_lld_wrapper_and_pgo_contracts(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "overlays"))
+        import apply_overlay  # type: ignore
+
+        build_ci = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        daily_yml = (REPO_ROOT / ".github" / "workflows" / "daily-build.yml").read_text(encoding="utf-8")
+
+        def extract_heredoc(marker_line: str, end_marker: str) -> str:
+            start = build_ci.index(marker_line) + len(marker_line)
+            end = build_ci.index(f"\n{end_marker}\n", start)
+            return build_ci[start:end]
+
+        lld_py = extract_heredoc("<<'REWRITE_LLVMLD'\n", "REWRITE_LLVMLD")
+        compiler_py = extract_heredoc("<<'PATCH_COMPILER_IN'\n", "PATCH_COMPILER_IN")
+        mpv_pgo_py = extract_heredoc("<<'PATCH_MPV_COM_PGO'\n", "PATCH_MPV_COM_PGO")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_repo = root / "repo"
+            create_mock_upstream_repo(mock_repo)
+            for _ in range(2):
+                apply_overlay.patch_mpv_cmake(mock_repo / "packages" / "mpv.cmake")
+            mpv_cm = (mock_repo / "packages" / "mpv.cmake").read_text(encoding="utf-8")
+            self.assertEqual(mpv_cm.count("-Dbackend_max_links=1"), 1)
+            self.assertIn("-Dpdf-build=disabled\n", mpv_cm)
+
+            lld_script = root / "rewrite_lld.py"
+            lld_script.write_text(lld_py, encoding="utf-8", newline="\n")
+            mock_ld = root / "llvm-ld.in"
+            mock_ld.write_text(
+                '#!/bin/bash\n'
+                'PROG=@CMAKE_INSTALL_PREFIX@/bin/ld.lld\n'
+                'POLICY="cache_size_bytes=1g:prune_interval=1m"\n'
+                'FLAGS="$FLAGS --thinlto-cache-dir=/a --thinlto-cache-policy=$POLICY --thinlto-cache-dir=/b"\n'
+                '"$PROG" "$@" $FLAGS\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            for _ in range(2):
+                res = subprocess.run(
+                    [sys.executable, str(lld_script), str(mock_ld), "/work/thinlto-cache", "cache_size_bytes=8g:prune_interval=1h", "wrapper", "/work/.lld-link.lock"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            ld_txt = mock_ld.read_text(encoding="utf-8")
+            self.assertEqual(ld_txt.count("--thinlto-cache-dir="), 1)
+            self.assertIn("--thinlto-cache-dir=/work/thinlto-cache", ld_txt)
+            self.assertIn('POLICY="cache_size_bytes=8g:prune_interval=1h"', ld_txt)
+            self.assertEqual(ld_txt.count("# CI_LLD_SERIALIZE_BEGIN"), 1)
+            self.assertIn('exec flock -x -o -- "$_CI_LLD_LOCK" "$PROG" "$@" $FLAGS', ld_txt)
+
+            comp_script = root / "patch_comp.py"
+            comp_script.write_text(compiler_py, encoding="utf-8", newline="\n")
+            mock_comp = root / "llvm-compiler.in"
+            mock_comp.write_text(
+                '#!/bin/bash\n'
+                'PROG=@CMAKE_INSTALL_PREFIX@/bin/clang\n'
+                '$CCACHE "$PROG" $LTO_FLAGS $ARCH_FLAGS "$@" $FLAGS $CLANG_GC @CLANG_FLAGS@ @linker@ $SKIP_OPT\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            for _ in range(2):
+                res = subprocess.run([sys.executable, str(comp_script), str(mock_comp)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            comp_txt = mock_comp.read_text(encoding="utf-8")
+            self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 1)
+            self.assertIn("-fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib", comp_txt)
+
+            mpv_pgo_script = root / "patch_mpv_pgo.py"
+            mpv_pgo_script.write_text(mpv_pgo_py, encoding="utf-8", newline="\n")
+            meson_path = root / "meson.build"
+            meson_path.write_text(
+                "mpv = executable('mpv', main_fn_source, install: true)\n"
+                "executable('mpv', wrapper_sources, c_args: ['-municode', '-Os'],\n"
+                "           link_args: ['-municode', '-nostartfiles', '-nodefaultlibs', '-Wl,-u,_load_config_used', '-lmingwex'],\n"
+                "           name_suffix: 'com', install: true)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for _ in range(2):
+                res = subprocess.run([sys.executable, str(mpv_pgo_script), str(meson_path)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            meson_txt = meson_path.read_text(encoding="utf-8")
+            self.assertEqual(meson_txt.count("-fno-profile-generate"), 1)
+            self.assertIn("c_args: ['-municode', '-Os', '-fno-profile-generate']", meson_txt)
+            self.assertIn("link_args: ['-municode', '-nostartfiles', '-nodefaultlibs', '-Wl,-u,_load_config_used', '-lmingwex']", meson_txt)
+            self.assertNotIn("-fno-profile-generate", meson_txt.split("wrapper_sources")[0])
+
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        if bash_bin is not None:
+            try:
+                bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                bash_probe = None
+            if bash_probe is not None and bash_probe.returncode == 0:
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    bdir = root / "build"
+                    prefix = root / "prefix"
+                    (prefix / "lib").mkdir(parents=True)
+                    (prefix / "lib" / "libx265.a").write_bytes(b"!<arch>\n")
+                    (bdir / "packages" / "x265-prefix" / "src" / "x265-build").mkdir(parents=True)
+                    (bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").write_bytes(b"pass0")
+                    for pkg in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv", "zlib"):
+                        sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
+                        sdir.mkdir(parents=True)
+                        (sdir / f"{pkg}-build").write_text("ok\n", encoding="utf-8")
+                        (sdir / f"{pkg}-done").write_text("ok\n", encoding="utf-8")
+                    bash_test = """
+                      if command -v cygpath >/dev/null 2>&1; then
+                        TEST_REPO="$(cygpath -u "$TEST_REPO")"
+                        TEST_BUILD="$(cygpath -u "$TEST_BUILD")"
+                        TEST_PREFIX="$(cygpath -u "$TEST_PREFIX")"
+                      fi
+                      source "$TEST_REPO/scripts/build-ci.sh"
+                      if (parse_args --license nonfree --emit-pgo-profdata); then
+                        echo "NONFREE_PGO_UNEXPECTED_OK"; exit 9
+                      fi
+                      (parse_args --license gpl --emit-pgo-profdata) || exit 10
+                      BUILD_DIR="$TEST_BUILD"
+                      MINGW_PREFIX="$TEST_PREFIX"
+                      reset_hot_targets_for_pgo || exit 11
+                    """
+                    res = subprocess.run(
+                        [bash_bin, "-c", bash_test],
+                        capture_output=True,
+                        text=True,
+                        env={**os.environ, "TEST_REPO": str(REPO_ROOT), "TEST_BUILD": str(bdir), "TEST_PREFIX": str(prefix)},
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertNotIn("NONFREE_PGO_UNEXPECTED_OK", res.stdout)
+                    for hot in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv"):
+                        self.assertFalse((bdir / "packages" / f"{hot}-prefix" / "src" / f"{hot}-stamp" / f"{hot}-done").exists(), hot)
+                    self.assertTrue((bdir / "packages" / "zlib-prefix" / "src" / "zlib-stamp" / "zlib-done").is_file())
+                    self.assertTrue((bdir / "packages" / "x265-prefix" / "src" / "x265-build").is_dir())
+                    self.assertFalse((bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").exists())
+                    self.assertFalse((prefix / "lib" / "libx265.a").exists())
+
+        self.assertIn("pgo_mode:", daily_yml)
+        self.assertIn("scripts/pgo_release.py decide", daily_yml)
+        self.assertIn("scripts/pgo_release.py assemble", daily_yml)
+        self.assertIn("scripts/pgo_release.py verify-manifest", daily_yml)
+        self.assertNotIn("gh release delete pgo-latest", daily_yml)
+        self.assertIn("--emit-pgo-profdata --pgo-out-dir /pgo-out", daily_yml)
+        self.assertIn("name: pgo-${{ matrix.arch }}", daily_yml)
+        self.assertIn("if-no-files-found: ignore", daily_yml)
+        pgo_pub_seg = daily_yml.split("\n  publish-pgo:\n", 1)[1].split("\n  release:\n", 1)[0]
+        self.assertIn("    permissions:\n      contents: write\n", pgo_pub_seg)
+        self.assertNotIn("actions: write", pgo_pub_seg)
+        self.assertIn("--latest=false", pgo_pub_seg)
+        self.assertLess(
+            pgo_pub_seg.index('gh release upload pgo-latest "${PROFILES[@]}"'),
+            pgo_pub_seg.index('gh release upload pgo-latest "${FINAL_ASSETS[@]}"'),
+        )
 
 
 if __name__ == "__main__":
