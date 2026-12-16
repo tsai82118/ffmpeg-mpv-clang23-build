@@ -12,9 +12,13 @@ on:
         type: boolean
         default: false
       track_upstream:
-        description: "Update LLVM/toolchain sources from upstream instead of the lockfile"
+        description: "Track latest upstream LLVM/recipe/Rust sources (set false to rebuild from toolchain.lock.json)"
         type: boolean
-        default: false
+        default: true
+      update_lockfile:
+        description: "Commit updated toolchain.lock.json back to the target branch after a successful rebuild"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -89,10 +93,10 @@ jobs:
             --out-dir /tmp/toolchain-out \
             --work-dir /tmp/toolchain-work
           )
-          if [[ "$TRACK_UPSTREAM" == "true" ]]; then
-            BUILD_ARGS+=(--track-upstream)
-          else
+          if [[ "$TRACK_UPSTREAM" == "false" ]]; then
             BUILD_ARGS+=(--use-lock "$GITHUB_WORKSPACE/toolchain.lock.json")
+          else
+            BUILD_ARGS+=(--track-upstream)
           fi
           bash scripts/build-toolchain.sh "${BUILD_ARGS[@]}"
           df -h /
@@ -557,3 +561,91 @@ jobs:
             fi
             gh release edit toolchain-latest -R "$GH_REPOSITORY" --draft=false --latest=false
           fi
+
+      - name: Commit updated toolchain.lock.json to repository
+        if: ${{ inputs.repackage_only != true && inputs.update_lockfile != false }}
+        env:
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          IMAGE_DIGEST: ${{ steps.image-push.outputs.digest }}
+          CLANG_FULL_VERSION: ${{ steps.meta.outputs.clang_full_version }}
+          DATE_TAG: ${{ steps.meta.outputs.date_tag }}
+        run: |
+          if [[ "$GH_REF_TYPE" != "branch" || -z "$GH_REF_NAME" ]]; then
+            echo "ERROR: update_lockfile requires a branch ref (got ref_type='${GH_REF_TYPE}', ref_name='${GH_REF_NAME}')." >&2
+            exit 1
+          fi
+          TARGET_BRANCH="$GH_REF_NAME"
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid image digest for lockfile update: $IMAGE_DIGEST" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY_LOCK_VERIFY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          lock_path = Path("/tmp/toolchain-lock-updated.json")
+          if not lock_path.is_file() or lock_path.stat().st_size == 0:
+              raise SystemExit("ERROR: /tmp/toolchain-lock-updated.json is missing or empty")
+          raw = lock_path.read_bytes()
+          if raw.startswith(b"\xef\xbb\xbf"):
+              raise SystemExit("ERROR: Updated lockfile must not contain a UTF-8 BOM")
+          if b"\r\n" in raw:
+              raise SystemExit("ERROR: Updated lockfile must use LF line endings")
+          data = json.loads(raw.decode("utf-8"))
+          if not isinstance(data, dict):
+              raise SystemExit("ERROR: Updated lockfile root must be a JSON object")
+          required_keys = (
+              "image_repo",
+              "image_digest",
+              "clang_version",
+              "clang_full_version",
+              "llvm_commit",
+              "rust_toolchain",
+              "recipe_commit",
+              "rust_release_version",
+              "mingw_version",
+              "cargo_c_version",
+              "definition_sha256",
+          )
+          missing = [key for key in required_keys if not data.get(key)]
+          if missing:
+              raise SystemExit(f"ERROR: Updated lockfile missing required keys: {', '.join(missing)}")
+          expected_digest = os.environ["IMAGE_DIGEST"]
+          if data["image_digest"] != expected_digest:
+              raise SystemExit(
+                  f"ERROR: Updated lockfile image_digest {data['image_digest']} != {expected_digest}"
+              )
+          PY_LOCK_VERIFY
+
+          pushed=false
+          for attempt in 1 2 3; do
+            git fetch origin "$TARGET_BRANCH" --depth=1
+            git checkout -B "$TARGET_BRANCH" FETCH_HEAD
+            cp -f /tmp/toolchain-lock-updated.json toolchain.lock.json
+            if git diff --quiet -- toolchain.lock.json; then
+              echo "toolchain.lock.json already matches updated lockfile; nothing to commit."
+              pushed=true
+              break
+            fi
+            git add -- toolchain.lock.json
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "chore(toolchain): update toolchain.lock.json (Clang ${CLANG_FULL_VERSION}, ${DATE_TAG})"
+            if git push origin "HEAD:refs/heads/${TARGET_BRANCH}"; then
+              pushed=true
+              break
+            fi
+            echo "WARNING: git push attempt ${attempt}/3 failed; retrying in 3s..." >&2
+            sleep 3
+          done
+          if [[ "$pushed" != "true" ]]; then
+            echo "ERROR: Failed to push updated toolchain.lock.json to ${TARGET_BRANCH} after 3 attempts." >&2
+            exit 1
+          fi
+          {
+            printf '### Repository Lockfile Update\n'
+            printf -- '- Committed and pushed updated `toolchain.lock.json` to branch `%s` (`%s`).\n' "$TARGET_BRANCH" "$IMAGE_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"

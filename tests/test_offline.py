@@ -1592,6 +1592,9 @@ MOCK_C_EOF
             db_on = db_data.get("on", db_data.get(True))
             watch_on = watch_data.get("on", watch_data.get(True))
             self.assertEqual(set(tc_on), {"workflow_dispatch"})
+            tc_inputs = tc_on["workflow_dispatch"]["inputs"]
+            self.assertIs(tc_inputs["track_upstream"]["default"], True)
+            self.assertIs(tc_inputs["update_lockfile"]["default"], True)
             full_lto_input = db_on["workflow_dispatch"]["inputs"]["full_lto_tier"]
             self.assertEqual(full_lto_input["default"], "auto")
             # PyYAML (YAML 1.1) parses the unquoted choice option `off` as boolean False.
@@ -1706,6 +1709,39 @@ MOCK_C_EOF
             self.assertLess(manifest_verify_pos, min(archive_uploads))
             for archive in ("host", "sysroot-x86-64-v3", "sysroot-x86-64", "rustup", "licenses"):
                 self.assertIn(f'--require-archive "toolchain-llvm${{CLANG_VER}}-{archive}.tar.zst"', tc_release_run)
+
+            tc_steps = tc_data["jobs"]["build-toolchain"]["steps"]
+            tc_build_idx = next(
+                i for i, step in enumerate(tc_steps)
+                if str(step.get("name", "")).startswith("Build Clang + dual MinGW-w64 sysroots")
+            )
+            tc_release_idx = next(
+                i for i, step in enumerate(tc_steps)
+                if step.get("name") == "Publish prebuilt toolchain release (toolchain-latest)"
+            )
+            tc_commit_idx = next(
+                i for i, step in enumerate(tc_steps)
+                if step.get("name") == "Commit updated toolchain.lock.json to repository"
+            )
+            self.assertLess(tc_release_idx, tc_commit_idx)
+            tc_build_run = tc_steps[tc_build_idx]["run"]
+            self.assertIn('if [[ "$TRACK_UPSTREAM" == "false" ]]', tc_build_run)
+            self.assertIn('BUILD_ARGS+=(--use-lock "$GITHUB_WORKSPACE/toolchain.lock.json")', tc_build_run)
+            self.assertIn("BUILD_ARGS+=(--track-upstream)", tc_build_run)
+            tc_commit_step = tc_steps[tc_commit_idx]
+            self.assertEqual(
+                tc_commit_step["if"],
+                "${{ inputs.repackage_only != true && inputs.update_lockfile != false }}",
+            )
+            tc_commit_run = tc_commit_step["run"]
+            self.assertIn('GH_REF_TYPE" != "branch"', tc_commit_run)
+            self.assertIn('\\xef\\xbb\\xbf', tc_commit_run)
+            self.assertIn('b"\\r\\n" in raw', tc_commit_run)
+            self.assertIn('data["image_digest"] != expected_digest', tc_commit_run)
+            self.assertIn("git add -- toolchain.lock.json", tc_commit_run)
+            self.assertIn("41898282+github-actions[bot]@users.noreply.github.com", tc_commit_run)
+            self.assertIn('git push origin "HEAD:refs/heads/${TARGET_BRANCH}"', tc_commit_run)
+            self.assertIn("for attempt in 1 2 3; do", tc_commit_run)
         else:
             self.assertIn("workflow_dispatch:", toolchain_yml)
             self.assertNotIn("  schedule:", toolchain_yml)
@@ -1873,6 +1909,11 @@ MOCK_C_EOF
         self.assertIn("--track-upstream", toolchain_yml)
         self.assertIn("--use-lock", toolchain_yml)
         self.assertIn("toolchain.lock.json", toolchain_yml)
+        self.assertIn('if [[ "$TRACK_UPSTREAM" == "false" ]]', toolchain_yml)
+        self.assertIn("update_lockfile:", toolchain_yml)
+        self.assertIn("Commit updated toolchain.lock.json to repository", toolchain_yml)
+        self.assertIn("git add -- toolchain.lock.json", toolchain_yml)
+        self.assertIn('git push origin "HEAD:refs/heads/${TARGET_BRANCH}"', toolchain_yml)
         self.assertIn("$GITHUB_STEP_SUMMARY", toolchain_yml)
         self.assertIn("@${TOOLCHAIN_DIGEST}", daily_yml)
         self.assertIn("if \"\\n\" in v or \"\\r\" in v", daily_yml)

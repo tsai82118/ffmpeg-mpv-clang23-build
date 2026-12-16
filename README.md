@@ -145,7 +145,7 @@
 
 從零編譯整套 **LLVM/Clang 23 + 雙架構 MinGW-w64 sysroot + Rust** 需耗時約 **1 小時 20 分鐘** 並消耗大量記憶體／swap，極易在 **Google Colab 免費版（約 12.7 GB RAM）** 或一般免費雲端 VM 觸發 LLVM OOM。因此 `toolchain.yml` 會同步把編譯好的工具鏈打包為 `.tar.zst` 散佈於 GitHub Releases（統一以滾動標籤 `toolchain-latest` 發佈並設為 non-latest 以免覆蓋 FFmpeg/mpv 的 `Latest` 標籤；各日期快照保留於 GHCR `:llvm23-YYYYMMDD`）。
 
-Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.json` 使用不可變 GHCR digest；手動執行時 `toolchain_ref` 可留空使用鎖定版本、設為 `latest` 解析一次當下 digest，或提供 `sha256:<64 位小寫十六進位>`。`ffmpeg_ref` 可指定經驗證的 FFmpeg 分支、標籤或提交，`pgo_mode` 可選 `auto`（預設：每 7 天或工具鏈更新時於 Pass 0 驗證打包後附掛產出純 GPLv3 `.profdata`）、`always` 或 `skip`。`toolchain.yml` 僅能手動執行；手動設 `track_upstream=true` 可追蹤上游。每週 `toolchain-watch.yml` 會檢查主要與重大工具鏈更新，並以去重 GitHub Issue 通知維護者及附上手動啟動命令。工具鏈成功推送新映像後，workflow 會提供完整 `toolchain.lock.json` 摘要及 `toolchain-lock-updated` artifact。
+Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.json` 使用不可變 GHCR digest；手動執行時 `toolchain_ref` 可留空使用鎖定版本、設為 `latest` 解析一次當下 digest，或提供 `sha256:<64 位小寫十六進位>`。`ffmpeg_ref` 可指定經驗證的 FFmpeg 分支、標籤或提交，`pgo_mode` 可選 `auto`（預設：每 7 天或工具鏈更新時於 Pass 0 驗證打包後附掛產出純 GPLv3 `.profdata`）、`always` 或 `skip`。`toolchain.yml` 僅能手動執行，預設 `track_upstream=true`（追蹤上游；設為 `false` 則依 `toolchain.lock.json` 重編）且預設 `update_lockfile=true`（成功推送 GHCR 與 `toolchain-latest` 後自動回寫並推送更新後的 `toolchain.lock.json` 至目標分支，同時保留 `toolchain-lock-updated` artifact 與 Step Summary）。每週 `toolchain-watch.yml` 會檢查主要與重大工具鏈更新，並以去重 GitHub Issue 通知維護者及附上手動啟動命令。
 
 鎖檔記錄 2026-12-09 成功建置的不可變映像 digest，`definition_sha256` 也與目前的 Dockerfile 和建置腳本相符。手動工具鏈建置產生的新鎖檔會記錄實際定義雜湊及最新穩定 Rust、MinGW-w64、cargo-c 標籤。
 
