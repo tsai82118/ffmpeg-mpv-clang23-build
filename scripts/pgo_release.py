@@ -19,6 +19,7 @@ from typing import Any
 CLANG_VER_RE = re.compile(r"^[0-9]{1,3}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DATE_TAG_RE = re.compile(r"^[0-9]{8}$")
 VALID_ARCHES = ("x86-64-v3", "x86-64")
@@ -84,6 +85,12 @@ def _validate_digest(digest: str, label: str = "toolchain_digest") -> str:
 def _validate_sha40(sha: object, label: str) -> str:
     if not isinstance(sha, str) or not SHA40_RE.fullmatch(sha):
         raise ValueError(f"{label} must be a 40-character lowercase hexadecimal SHA (got {sha!r})")
+    return sha
+
+
+def _validate_git_sha(sha: object, label: str) -> str:
+    if not isinstance(sha, str) or not GIT_SHA_RE.fullmatch(sha):
+        raise ValueError(f"{label} must be a 40- or 64-character lowercase hexadecimal Git SHA (got {sha!r})")
     return sha
 
 
@@ -240,7 +247,7 @@ def assemble_pgo_release(
     _validate_clang_ver(clang_version)
     _validate_digest(toolchain_digest)
     _validate_sha40(recipe_commit, "recipe_commit")
-    _validate_sha40(builder_commit, "builder_commit")
+    _validate_git_sha(builder_commit, "builder_commit")
     if not DATE_TAG_RE.fullmatch(date_tag):
         raise ValueError(f"date_tag must be YYYYMMDD (got {date_tag!r})")
     if _parse_utc(built_utc) is None:
@@ -454,6 +461,7 @@ def verify_pgo_manifest(
         raise ValueError(f"pgo-metadata cfg_enabled must be true (got {metadata.get('cfg_enabled')!r})")
     if metadata.get("license") != PGO_LICENSE:
         raise ValueError(f"pgo-metadata license must be {PGO_LICENSE!r} (got {metadata.get('license')!r})")
+    _validate_git_sha(metadata.get("builder_commit"), "builder_commit")
 
     hot_targets = metadata.get("hot_targets")
     if not isinstance(hot_targets, list) or not all(t in hot_targets for t in REQUIRED_HOT_TARGETS):

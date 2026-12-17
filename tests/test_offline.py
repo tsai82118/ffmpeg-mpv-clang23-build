@@ -3705,6 +3705,37 @@ endif
             ])
             self.assertEqual(verify_rc, 0)
 
+            # Git SHA-256 (64-char) builder_commit must also assemble and verify cleanly
+            builder_sha256 = "54bbadd0e012420418eaa1f4567f5aa093abb7f9ab83d6b17b7331371babaad4"
+            out_dir_sha256 = root / "pgo-out-sha256"
+            ok_sha256_rc = pgo_rel.main([
+                "assemble",
+                "--in-dir", str(in_dir),
+                "--out-dir", str(out_dir_sha256),
+                "--repository", "tsai82118/ffmpeg-mpv-clang23-build",
+                "--clang-version", "23",
+                "--toolchain-digest", digest_a,
+                "--recipe-commit", recipe_sha,
+                "--builder-commit", builder_sha256,
+                "--date-tag", "20261217",
+                "--built-utc", "2026-12-17T09:00:00Z",
+            ])
+            self.assertEqual(ok_sha256_rc, 0)
+            meta_sha256 = json.loads((out_dir_sha256 / "pgo-metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta_sha256["builder_commit"], builder_sha256)
+            self.assertEqual(
+                pgo_rel.main([
+                    "verify-manifest",
+                    "--dir", str(out_dir_sha256),
+                    "--sums-file", str(out_dir_sha256 / "SHA256SUMS-pgo.txt"),
+                    "--metadata-file", str(out_dir_sha256 / "pgo-metadata.json"),
+                    "--repo", "tsai82118/ffmpeg-mpv-clang23-build",
+                    "--expected-clang-ver", "23",
+                    "--expected-toolchain-digest", digest_a,
+                ]),
+                0,
+            )
+
             # Negative: cross-arch commit mismatch
             write_arch_artifact(
                 "x86-64",
@@ -3760,6 +3791,22 @@ endif
                     date_tag="20261216",
                     built_utc="2026-12-16T12:00:00Z",
                 )
+
+            # Negative: malformed builder_commit (neither 40- nor 64-char hex) rejected
+            write_arch_artifact("x86-64", b"PROF-X64")
+            for bad_builder_sha in ("5" * 12, "a" * 50, "g" * 64):
+                with self.assertRaisesRegex(ValueError, "40- or 64-character"):
+                    pgo_rel.assemble_pgo_release(
+                        in_dir=in_dir,
+                        out_dir=out_dir,
+                        repository="tsai82118/ffmpeg-mpv-clang23-build",
+                        clang_version="23",
+                        toolchain_digest=digest_a,
+                        recipe_commit=recipe_sha,
+                        builder_commit=bad_builder_sha,
+                        date_tag="20261216",
+                        built_utc="2026-12-16T12:00:00Z",
+                    )
 
             # Negative: sha256 tamper rejected on assemble & verify
             (x64_dir / "pgo-arch-x86-64.json").unlink()
