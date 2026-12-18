@@ -90,10 +90,23 @@ def add_pe_import(path: Path, dll_name: str, delay: bool = False) -> None:
 def create_mock_upstream_repo(repo_dir: Path) -> None:
     """Populate a synthetic shinchiro/mpv-winbuild-cmake layout matching overlay anchors."""
     (repo_dir / "toolchain" / "llvm").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "cmake").mkdir(parents=True, exist_ok=True)
     (repo_dir / "packages").mkdir(parents=True, exist_ok=True)
 
     (repo_dir / "CMakeLists.txt").write_text(
         'cmake_minimum_required(VERSION 3.19.0)\nproject(mpv-cross C)\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "cmake" / "custom_steps.cmake").write_text(
+        """function(force_rebuild_git _name)
+file(WRITE ${stamp_dir}/reset_head.sh
+"#!/bin/bash
+set -e
+if [[ ! -f \\"${stamp_dir}/${_name}-patch\\"  || \\"${stamp_dir}/${_name}-download\\" -nt \\"${stamp_dir}/${_name}-patch\\" || ! -f \\"${stamp_dir}/HEAD\\" || \\"$(cat ${stamp_dir}/HEAD)\\" != \\"$(git -C ${source_dir} rev-parse @{u})\\" ]]; then
+    git -C ${source_dir} reset --hard ${reset} -q
+fi")
+endfunction()
+""",
         encoding="utf-8",
     )
     (repo_dir / "toolchain" / "llvm" / "llvm.cmake").write_text(
@@ -251,6 +264,31 @@ ExternalProject_Add(x265
         ${MAKE} -C <BINARY_DIR> install
         COMMAND ${CMAKE_COMMAND} -E echo install-extra
     LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "xz.cmake").write_text(
+        """ExternalProject_Add(xz
+    GIT_REPOSITORY https://github.com/tukaani-project/xz.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    CONFIGURE_COMMAND ${EXEC} CONF=1 cmake -H<SOURCE_DIR> -B<BINARY_DIR>
+        -G Ninja
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN_FILE}
+        -DCMAKE_INSTALL_PREFIX=${MINGW_INSTALL_PREFIX}
+        -DCMAKE_FIND_ROOT_PATH=${MINGW_INSTALL_PREFIX}
+        -DBUILD_SHARED_LIBS=OFF
+        -DXZ_THREADS=yes
+        -DXZ_TOOL_LZMAINFO=OFF
+        -DXZ_TOOL_LZMADEC=OFF
+        -DXZ_TOOL_XZDEC=OFF
+        -DXZ_TOOL_XZ=OFF
+        -DXZ_TOOL_SCRIPTS=OFF
+        -DXZ_DOC=OFF
+    BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
 )
 """,
         encoding="utf-8",
@@ -2258,6 +2296,27 @@ endif
                     1,
                     f"iter {iteration}: mpv.com CFG patch wiring must be idempotent in mpv.cmake:\n{mpv_cmake_txt}",
                 )
+                xz_txt = (gpl_repo / "packages" / "xz.cmake").read_text(encoding="utf-8")
+                self.assertEqual(xz_txt.count("-DXZ_NLS=OFF"), 1, f"iter {iteration}: missing/duplicate -DXZ_NLS=OFF in:\n{xz_txt}")
+                cs_txt = (gpl_repo / "cmake" / "custom_steps.cmake").read_text(encoding="utf-8")
+                self.assertEqual(cs_txt.count("upstream_rev="), 1, f"iter {iteration}: custom_steps.cmake patch missing/duplicated:\n{cs_txt}")
+                self.assertIn("reset_target=", cs_txt)
+                self.assertNotIn("$(git -C ${source_dir} rev-parse @{u})", cs_txt)
+
+            xz_on = gpl_repo / "packages" / "xz.cmake"
+            xz_on.write_text(
+                "ExternalProject_Add(xz\n    CONFIGURE_COMMAND cmake\n        -DXZ_NLS=ON\n        -DXZ_NLS=ON\n        -DXZ_DOC=OFF\n)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "overlays" / "apply_compat_fixes.py"), str(gpl_repo / "packages"), "--license", "gpl"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            xz_norm_txt = xz_on.read_text(encoding="utf-8")
+            self.assertEqual(xz_norm_txt.count("-DXZ_NLS=OFF"), 1)
+            self.assertNotIn("-DXZ_NLS=ON", xz_norm_txt)
 
             gme_prefix = Path(tmp) / "gme-prefix"
             (gme_prefix / "lib" / "pkgconfig").mkdir(parents=True)
@@ -3862,6 +3921,7 @@ endif
         lld_py = extract_heredoc("<<'REWRITE_LLVMLD'\n", "REWRITE_LLVMLD")
         compiler_py = extract_heredoc("<<'PATCH_COMPILER_IN'\n", "PATCH_COMPILER_IN")
         mpv_pgo_py = extract_heredoc("<<'PATCH_MPV_COM_PGO'\n", "PATCH_MPV_COM_PGO")
+        verify_plan_py = extract_heredoc("<<'VERIFY_PGO_NINJA_PLAN'\n", "VERIFY_PGO_NINJA_PLAN")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3896,6 +3956,8 @@ endif
             self.assertEqual(ld_txt.count("--thinlto-cache-dir="), 1)
             self.assertIn("--thinlto-cache-dir=/work/thinlto-cache", ld_txt)
             self.assertIn('POLICY="cache_size_bytes=8g:prune_interval=1h"', ld_txt)
+            self.assertEqual(ld_txt.count("# CI_PGO_LLD_BEGIN"), 1)
+            self.assertIn("CI_PGO_LLD_FLAGS", ld_txt)
             self.assertEqual(ld_txt.count("# CI_LLD_SERIALIZE_BEGIN"), 1)
             self.assertIn('exec flock -x -o -- "$_CI_LLD_LOCK" "$PROG" "$@" $FLAGS', ld_txt)
 
@@ -3914,7 +3976,64 @@ endif
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             comp_txt = mock_comp.read_text(encoding="utf-8")
             self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 1)
+            self.assertEqual(comp_txt.count("CI_PGO_CLANG_FLAGS"), 2)
+            self.assertEqual(comp_txt.count("$_CI_PGO_C"), 1)
+            self.assertEqual(comp_txt.count("${_CI_PGO_C}"), 1)
+            self.assertIn("@CLANG_FLAGS@ $_CI_PGO_C", comp_txt)
             self.assertIn("-fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib", comp_txt)
+
+            # Verify upgrade path from legacy # CI_NO_PROFILE_OPT_GUARD template (without CI_PGO_CLANG_FLAGS)
+            legacy_comp = root / "legacy-compiler.in"
+            legacy_comp.write_text(
+                '#!/bin/bash\n'
+                'PROG=@CMAKE_INSTALL_PREFIX@/bin/clang\n'
+                '# CI_NO_PROFILE_OPT_GUARD\n'
+                'case " @CLANG_FLAGS@ " in\n'
+                '    *" -fprofile-generate "*) ;;\n'
+                'esac\n'
+                '$CCACHE "$PROG" $LTO_FLAGS $ARCH_FLAGS "$@" $FLAGS $CLANG_GC @CLANG_FLAGS@ @linker@ $SKIP_OPT\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            res = subprocess.run([sys.executable, str(comp_script), str(legacy_comp)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            legacy_txt = legacy_comp.read_text(encoding="utf-8")
+            self.assertEqual(legacy_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 1)
+            self.assertIn("CI_PGO_CLANG_FLAGS", legacy_txt)
+            self.assertIn("@CLANG_FLAGS@ $_CI_PGO_C", legacy_txt)
+
+            plan_script = root / "verify_plan.py"
+            plan_script.write_text(verify_plan_py, encoding="utf-8", newline="\n")
+            hot_targets_args = ["x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "x265-8+10bit", "x265-10bit", "vmaf", "libplacebo", "ffmpeg", "mpv"]
+            good_plan = (
+                "[1/8] cd /work/build64-clang-x86-64-v3/packages/x265-10bit-lib-prefix/src/x265-10bit-lib-build && "
+                "cmake -E copy libx265.a /work/build64-clang-x86-64-v3/packages/x265-prefix/src/x265-build/libx265_main10.a && "
+                "cmake -E touch /work/build64-clang-x86-64-v3/packages/x265-10bit-lib-prefix/src/x265-10bit-lib-stamp/x265-10bit-lib-install\n"
+                "[2/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/x265-12bit-lib-prefix/src/x265-12bit-lib-stamp/x265-12bit-lib-build\n"
+                "[3/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/x265-8+10+12bit-prefix/src/x265-8+10+12bit-stamp/x265-8+10+12bit-done\n"
+                "[4/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/vmaf-prefix/src/vmaf-stamp/vmaf-build\n"
+                "[5/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/libplacebo-prefix/src/libplacebo-stamp/libplacebo-build\n"
+                "[6/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-build\n"
+                "[7/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/mpv-prefix/src/mpv-stamp/mpv-build\n"
+                "[8/8] cmake -E touch /work/build64-clang-x86-64-v3/packages/CMakeFiles/mpv-complete\n"
+            )
+            ok_plan = subprocess.run([sys.executable, str(plan_script), *hot_targets_args], input=good_plan, capture_output=True, text=True)
+            self.assertEqual(ok_plan.returncode, 0, ok_plan.stdout + ok_plan.stderr)
+            self.assertIn("8 step(s)", ok_plan.stdout)
+
+            bad_xz_plan = good_plan + "[9/9] cmake -E touch /work/build/packages/xz-prefix/src/xz-stamp/xz-configure\n"
+            bad_xz = subprocess.run([sys.executable, str(plan_script), *hot_targets_args], input=bad_xz_plan, capture_output=True, text=True)
+            self.assertNotEqual(bad_xz.returncode, 0)
+            self.assertIn("xz", bad_xz.stderr)
+
+            bad_ilbc_plan = good_plan + "[9/9] cmake -E touch /work/build/packages/ilbc-prefix/src/ilbc-stamp/ilbc-download\n"
+            bad_ilbc = subprocess.run([sys.executable, str(plan_script), *hot_targets_args], input=bad_ilbc_plan, capture_output=True, text=True)
+            self.assertNotEqual(bad_ilbc.returncode, 0)
+            self.assertIn("ilbc", bad_ilbc.stderr)
+
+            empty_plan = subprocess.run([sys.executable, str(plan_script), *hot_targets_args], input="ninja: no work to do.\n", capture_output=True, text=True)
+            self.assertNotEqual(empty_plan.returncode, 0)
+            self.assertIn("zero PGO hot targets", empty_plan.stderr)
 
             mpv_pgo_script = root / "patch_mpv_pgo.py"
             mpv_pgo_script.write_text(mpv_pgo_py, encoding="utf-8", newline="\n")
@@ -3954,17 +4073,74 @@ endif
                     (prefix / "lib" / "libx265.a").write_bytes(b"!<arch>\n")
                     (bdir / "packages" / "x265-prefix" / "src" / "x265-build").mkdir(parents=True)
                     (bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").write_bytes(b"pass0")
-                    for pkg in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv", "zlib"):
+                    for pkg in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv", "xz", "ilbc", "zlib"):
+                        pbuild = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
+                        pbuild.mkdir(parents=True)
+                        (pbuild / "stale.o").write_text("stale\n", encoding="utf-8")
                         sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
                         sdir.mkdir(parents=True)
-                        (sdir / f"{pkg}-build").write_text("ok\n", encoding="utf-8")
-                        (sdir / f"{pkg}-done").write_text("ok\n", encoding="utf-8")
+                        for step in (
+                            "mkdir", "download", "update", "write-head",
+                            "patch", "force-meson-configure", "configure",
+                            "build", "install", "postremovebuild", "delete-dir", "done",
+                        ):
+                            (sdir / f"{pkg}-{step}").write_text("ok\n", encoding="utf-8")
+                    # Prepare rendered compiler & lld wrapper scripts to verify env-var gating under bash
+                    fake_prog = root / "echo_prog.sh"
+                    fake_prog.write_text('#!/bin/bash\nprintf "ARGS:%s\\n" "$*"\n', encoding="utf-8", newline="\n")
+                    comp_wrapper = root / "clang-wrapper.sh"
+                    comp_wrapper.write_text(
+                        comp_txt.replace("@CMAKE_INSTALL_PREFIX@/bin/clang", str(fake_prog.name))
+                        .replace("@CLANG_FLAGS@", "-mguard=cf")
+                        .replace("@linker@", ""),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                    ld_wrapper = root / "ld-wrapper.sh"
+                    ld_wrapper.write_text(
+                        ld_txt.replace("@CMAKE_INSTALL_PREFIX@/bin/ld.lld", str(fake_prog.name)),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
                     bash_test = """
+                      set -e
                       if command -v cygpath >/dev/null 2>&1; then
                         TEST_REPO="$(cygpath -u "$TEST_REPO")"
                         TEST_BUILD="$(cygpath -u "$TEST_BUILD")"
                         TEST_PREFIX="$(cygpath -u "$TEST_PREFIX")"
+                        TEST_ROOT="$(cygpath -u "$TEST_ROOT")"
                       fi
+                      chmod +x "$TEST_ROOT/echo_prog.sh" "$TEST_ROOT/clang-wrapper.sh" "$TEST_ROOT/ld-wrapper.sh"
+                      sed -i "s|PROG=echo_prog.sh|PROG=\\"$TEST_ROOT/echo_prog.sh\\"|" "$TEST_ROOT/clang-wrapper.sh" "$TEST_ROOT/ld-wrapper.sh"
+
+                      out_p0="$("$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
+                      echo "P0=$out_p0"
+                      [[ "$out_p0" != *"-fprofile-generate"* && "$out_p0" != *"-fno-profile-generate"* ]]
+
+                      out_p1="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
+                      echo "P1=$out_p1"
+                      [[ "$out_p1" == *"-fprofile-generate"* ]]
+
+                      out_conf="$(CONF=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
+                      echo "CONF=$out_conf"
+                      [[ "$out_conf" != *"-fprofile-generate"* ]]
+
+                      out_mpvcom="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -nostartfiles -nodefaultlibs -c wrapper.c)"
+                      echo "MPVCOM=$out_mpvcom"
+                      [[ "$out_mpvcom" == *"-fno-profile-generate"* && "$out_mpvcom" != *" -fprofile-generate"* ]]
+
+                      out_noprof="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -fno-profile-generate -c wrapper.c)"
+                      echo "NOPROF=$out_noprof"
+                      [[ "$out_noprof" == *"-fno-profile-generate"* && "$out_noprof" != *" -fprofile-generate"* ]]
+
+                      out_ld_p1="$(CONF=0 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" foo.o)"
+                      echo "LDP1=$out_ld_p1"
+                      [[ "$out_ld_p1" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+
+                      out_ld_conf="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" foo.o)"
+                      echo "LDCONF=$out_ld_conf"
+                      [[ "$out_ld_conf" != *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+
                       source "$TEST_REPO/scripts/build-ci.sh"
                       if (parse_args --license nonfree --emit-pgo-profdata); then
                         echo "NONFREE_PGO_UNEXPECTED_OK"; exit 9
@@ -3978,16 +4154,34 @@ endif
                         [bash_bin, "-c", bash_test],
                         capture_output=True,
                         text=True,
-                        env={**os.environ, "TEST_REPO": str(REPO_ROOT), "TEST_BUILD": str(bdir), "TEST_PREFIX": str(prefix)},
+                        env={**os.environ, "TEST_REPO": str(REPO_ROOT), "TEST_BUILD": str(bdir), "TEST_PREFIX": str(prefix), "TEST_ROOT": str(root)},
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     self.assertNotIn("NONFREE_PGO_UNEXPECTED_OK", res.stdout)
                     for hot in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv"):
-                        self.assertFalse((bdir / "packages" / f"{hot}-prefix" / "src" / f"{hot}-stamp" / f"{hot}-done").exists(), hot)
-                    self.assertTrue((bdir / "packages" / "zlib-prefix" / "src" / "zlib-stamp" / "zlib-done").is_file())
+                        sdir = bdir / "packages" / f"{hot}-prefix" / "src" / f"{hot}-stamp"
+                        bsub = bdir / "packages" / f"{hot}-prefix" / "src" / f"{hot}-build"
+                        self.assertTrue(bsub.is_dir(), f"{hot}-build dir must be recreated empty")
+                        self.assertEqual(list(bsub.iterdir()), [], f"{hot}-build dir must be empty")
+                        for deleted_step in ("patch", "force-meson-configure", "configure", "build", "install", "postremovebuild", "delete-dir", "done"):
+                            self.assertFalse((sdir / f"{hot}-{deleted_step}").exists(), f"{hot}-{deleted_step}")
+                        for kept_step in ("mkdir", "download", "update", "write-head"):
+                            self.assertTrue((sdir / f"{hot}-{kept_step}").is_file(), f"{hot}-{kept_step}")
+                    for cold in ("xz", "ilbc", "zlib"):
+                        csdir = bdir / "packages" / f"{cold}-prefix" / "src" / f"{cold}-stamp"
+                        cbsub = bdir / "packages" / f"{cold}-prefix" / "src" / f"{cold}-build"
+                        self.assertTrue((cbsub / "stale.o").is_file(), cold)
+                        self.assertTrue((csdir / f"{cold}-done").is_file(), cold)
+                        self.assertTrue((csdir / f"{cold}-configure").is_file(), cold)
                     self.assertTrue((bdir / "packages" / "x265-prefix" / "src" / "x265-build").is_dir())
                     self.assertFalse((bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").exists())
                     self.assertFalse((prefix / "lib" / "libx265.a").exists())
+
+        pgo_func_seg = build_ci.split("run_pgo_pass1_export() {", 1)[1].split("\nmain() {", 1)[0]
+        self.assertNotIn("cmake -B", pgo_func_seg)
+        self.assertIn("verify_pgo_ninja_plan", pgo_func_seg)
+        self.assertIn('CI_PGO_CLANG_FLAGS="-fprofile-generate"', pgo_func_seg)
+        self.assertIn('CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB"', pgo_func_seg)
 
         self.assertIn("pgo_mode:", daily_yml)
         self.assertIn("scripts/pgo_release.py decide", daily_yml)

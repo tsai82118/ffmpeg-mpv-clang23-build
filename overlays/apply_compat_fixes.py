@@ -273,6 +273,34 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
             gme_cmake.write_text(s, encoding="utf-8", newline="\n")
             print("[compat] Patched game-music-emu.cmake (GitHub mirror + static/LGPL flags + post-install pc fixer)")
 
+    # A1b. xz: force -DXZ_NLS=OFF so sysroot proxy-libintl cannot flip NLS ON during re-configures
+    xz_cmake = pkg_dir / "xz.cmake"
+    if xz_cmake.is_file():
+        xs = xz_cmake.read_text(encoding="utf-8").replace("\r\n", "\n")
+        orig_xs = xs
+        nls_re = re.compile(r"^([ \t]*)-DXZ_NLS=[^\r\n]*(\r?\n)?", flags=re.M)
+        found_nls = False
+
+        def _norm_xz_nls(m: re.Match[str]) -> str:
+            nonlocal found_nls
+            if found_nls:
+                return ""
+            found_nls = True
+            return f"{m.group(1)}-DXZ_NLS=OFF{m.group(2) or ''}"
+
+        xs = nls_re.sub(_norm_xz_nls, xs)
+        if not found_nls:
+            anchor = re.search(r"^([ \t]*)-DXZ_DOC=OFF\r?$", xs, flags=re.M) or re.search(
+                r"^([ \t]*)-DCMAKE_BUILD_TYPE=Release\r?$", xs, flags=re.M
+            )
+            if not anchor:
+                raise SystemExit(f"Could not locate -DXZ_DOC=OFF or -DCMAKE_BUILD_TYPE=Release in {xz_cmake}")
+            indent = anchor.group(1)
+            xs = xs[: anchor.end()] + f"\n{indent}-DXZ_NLS=OFF" + xs[anchor.end() :]
+        if xs != orig_xs:
+            xz_cmake.write_text(xs, encoding="utf-8", newline="\n")
+            print("[compat] Patched xz.cmake (added -DXZ_NLS=OFF)")
+
     # A2. mpeghdec: 預設分支改為 main + Python 修補 mpeghdec.pc
     mpegh_cmake = pkg_dir / "mpeghdec.cmake"
     if mpegh_cmake.is_file():
@@ -392,6 +420,33 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
         if f_changed:
             ffmpeg_cmake.write_text(ft, encoding="utf-8")
             print("[compat] Patched ffmpeg.cmake (v9-libvvdec.patch + quoted --extra-ldflags)")
+
+    # A6. cmake/custom_steps.cmake: detached-HEAD safe reset_head.sh (avoid deleting stamps on pinned repos like ilbc/ffmpeg)
+    custom_steps = pkg_dir.parent / "cmake" / "custom_steps.cmake"
+    if custom_steps.is_file():
+        cs_txt = custom_steps.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if "upstream_rev=" not in cs_txt and "rev-parse @{u}" in cs_txt:
+            old_re = re.compile(
+                r'if \[\[ ! -f \\"\$\{stamp_dir\}/\$\{_name\}-patch\\"\s*\|\|\s*\\"\$\{stamp_dir\}/\$\{_name\}-download\\" -nt \\"\$\{stamp_dir\}/\$\{_name\}-patch\\"\s*\|\|\s*! -f \\"\$\{stamp_dir\}/HEAD\\"\s*\|\|\s*\\"\$\(cat \$\{stamp_dir\}/HEAD\)\\" != \\"\$\(git -C \$\{source_dir\} rev-parse @\{u\}\)\\" \]\]; then\n'
+                r'([ \t]*)git -C \$\{source_dir\} reset --hard \$\{reset\} -q',
+            )
+
+            def _repl_cs(m: re.Match[str]) -> str:
+                ind = m.group(1)
+                return (
+                    'upstream_rev=\\"$(git -C \\"${source_dir}\\" rev-parse --verify -q \'@{u}\' 2>/dev/null || git -C \\"${source_dir}\\" rev-parse HEAD)\\"\n'
+                    'reset_target=\\"${reset}\\"\n'
+                    'if [[ \\"$reset_target\\" == \\"@{u}\\" ]] && ! git -C \\"${source_dir}\\" rev-parse --verify -q \'@{u}\' >/dev/null 2>&1; then\n'
+                    f'{ind}reset_target=\\"HEAD\\"\n'
+                    'fi\n'
+                    'if [[ ! -f \\"${stamp_dir}/${_name}-patch\\" || \\"${stamp_dir}/${_name}-download\\" -nt \\"${stamp_dir}/${_name}-patch\\" || ! -f \\"${stamp_dir}/HEAD\\" || \\"$(cat \\"${stamp_dir}/HEAD\\")\\" != \\"$upstream_rev\\" ]]; then\n'
+                    f'{ind}git -C ${{source_dir}} reset --hard $reset_target -q'
+                )
+
+            cs_new, n = old_re.subn(_repl_cs, cs_txt, count=1)
+            assert n == 1, f"Failed to patch reset_head.sh detached-HEAD check in {custom_steps}"
+            custom_steps.write_text(cs_new, encoding="utf-8", newline="\n")
+            print("[compat] Patched cmake/custom_steps.cmake (detached-HEAD safe reset_head.sh; preserves pinned stamps)")
 
     # B. 將所有 git am --3way <pkg>-*.patch 改為冪等且容錯的 safe_git_patch.sh
     git_am_re = re.compile(

@@ -895,6 +895,12 @@ orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 txt = orig
 
 txt = re.sub(
+    r'(?ms)^[ \t]*# CI_PGO_LLD_BEGIN\n.*?^[ \t]*# CI_PGO_LLD_END\n',
+    "",
+    txt,
+)
+
+txt = re.sub(
     r'(?ms)^[ \t]*# CI_LLD_SERIALIZE_BEGIN\n.*?^[ \t]*# CI_LLD_SERIALIZE_END\n',
     "",
     txt,
@@ -918,6 +924,18 @@ if parts and cache_dir:
         pos = dup.end()
     out += txt[pos:]
     txt = out
+
+m_prog_pgo = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
+if m_prog_pgo:
+    pgo_indent = m_prog_pgo.group(1)
+    pgo_block = (
+        f"{pgo_indent}# CI_PGO_LLD_BEGIN\n"
+        f'{pgo_indent}if [ "${{CONF:-0}}" != "1" ] && [ -n "${{CI_PGO_LLD_FLAGS:-}}" ]; then\n'
+        f'{pgo_indent}    FLAGS="$FLAGS ${{CI_PGO_LLD_FLAGS}}"\n'
+        f"{pgo_indent}fi\n"
+        f"{pgo_indent}# CI_PGO_LLD_END\n"
+    )
+    txt = txt[: m_prog_pgo.start()] + pgo_block + txt[m_prog_pgo.start() :]
 
 if lock_file:
     m_prog = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
@@ -961,20 +979,38 @@ from pathlib import Path
 p = Path(sys.argv[1])
 orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 marker = "# CI_NO_PROFILE_OPT_GUARD"
-if marker in orig:
+if marker in orig and "CI_PGO_CLANG_FLAGS" in orig and "$_CI_PGO_C" in orig:
     sys.exit(0)
 
-anchor = re.search(r'(?m)^([ \t]*\$CCACHE[ \t]+"\$PROG"[^\n]+)$', orig)
+txt = re.sub(
+    r'(?ms)^[ \t]*# CI_NO_PROFILE_OPT_GUARD\n.*?^esac\n',
+    "",
+    orig,
+)
+
+anchor = re.search(r'(?m)^([ \t]*\$CCACHE[ \t]+"\$PROG"[^\n]+)$', txt)
 if not anchor:
     sys.exit(0)
 
+cmd_line = anchor.group(1)
+if "$_CI_PGO_C" not in cmd_line:
+    if "@CLANG_FLAGS@" in cmd_line:
+        cmd_line = cmd_line.replace("@CLANG_FLAGS@", "@CLANG_FLAGS@ $_CI_PGO_C", 1)
+    else:
+        cmd_line = cmd_line + " $_CI_PGO_C"
+
 guard = (
     f"{marker}\n"
-    'case " @CLANG_FLAGS@ " in\n'
+    '_CI_PGO_C=""\n'
+    'if [ "${CONF:-0}" != "1" ] && [ -n "${CI_PGO_CLANG_FLAGS:-}" ]; then\n'
+    '    _CI_PGO_C="${CI_PGO_CLANG_FLAGS}"\n'
+    'fi\n'
+    'case " @CLANG_FLAGS@ ${_CI_PGO_C} " in\n'
     '    *" -fprofile-generate "*)\n'
     '        for _ci_arg in "$@"; do\n'
     '            case "$_ci_arg" in\n'
     '                -fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib)\n'
+    '                    _CI_PGO_C=""\n'
     '                    SKIP_OPT="$SKIP_OPT -fno-profile-generate"\n'
     '                    break\n'
     '                    ;;\n'
@@ -983,8 +1019,10 @@ guard = (
     '        ;;\n'
     'esac\n'
 )
-p.write_text(orig[: anchor.start()] + guard + orig[anchor.start() :], encoding="utf-8", newline="\n")
-print(f"  [ci-pgo] Guarded @CLANG_FLAGS@ -fprofile-generate override in {p}")
+new_txt = txt[: anchor.start()] + guard + cmd_line + txt[anchor.end() :]
+if new_txt != orig:
+    p.write_text(new_txt, encoding="utf-8", newline="\n")
+    print(f"  [ci-pgo] Guarded @CLANG_FLAGS@ and CI_PGO_CLANG_FLAGS in {p}")
 PATCH_COMPILER_IN
 }
 
@@ -1010,11 +1048,14 @@ reset_hot_targets_for_pgo() {
         pfx="$BUILD_DIR/packages/${pkg}-prefix"
         [[ -d "$pfx" ]] || continue
         rm -rf "$pfx/src/${pkg}-build"
+        mkdir -p "$pfx/src/${pkg}-build"
         if [[ -d "$pfx/src/${pkg}-stamp" ]]; then
             find "$pfx/src/${pkg}-stamp" -maxdepth 1 -type f \
-                \( -name "${pkg}-configure" -o -name "${pkg}-build" -o -name "${pkg}-install" -o -name "${pkg}-done" \
+                \( -name "${pkg}-patch" -o -name "${pkg}-force-meson-configure" \
+                   -o -name "${pkg}-configure" -o -name "${pkg}-build" -o -name "${pkg}-install" \
                    -o -name "${pkg}-strip" -o -name "${pkg}-strip-binary" -o -name "${pkg}-copy-binary" \
-                   -o -name "${pkg}-copy-package-dir" -o -name "${pkg}-delete-dir" \) \
+                   -o -name "${pkg}-copy-package-dir" -o -name "${pkg}-delete-dir" \
+                   -o -name "${pkg}-postremovebuild" -o -name "${pkg}-done" \) \
                 -delete 2>/dev/null || true
         fi
     done
@@ -1025,6 +1066,56 @@ reset_hot_targets_for_pgo() {
         rm -f "$MINGW_PREFIX/lib"/libx265*.a 2>/dev/null || true
     fi
     rm -rf "$BUILD_DIR"/mpv-* "$BUILD_DIR/packages/mpv-package" "$BUILD_DIR/packages/mpv-debug" "$BUILD_DIR/packages/mpv-dev" 2>/dev/null || true
+}
+
+verify_pgo_ninja_plan() {
+    local plan_out
+    if [[ -z "${BUILD_DIR:-}" || ! -f "$BUILD_DIR/build.ninja" ]]; then
+        echo "ERROR: verify_pgo_ninja_plan requires a configured $BUILD_DIR/build.ninja" >&2
+        return 2
+    fi
+    if ! plan_out="$(ninja -C "$BUILD_DIR" -n -v mpv 2>&1)"; then
+        echo "ERROR: ninja -n -v mpv dry-run failed:" >&2
+        printf '%s\n' "$plan_out" >&2
+        return 1
+    fi
+    printf '%s\n' "$plan_out" | python3 - "${PGO_RESET_TARGETS[@]}" <<'VERIFY_PGO_NINJA_PLAN'
+import re
+import sys
+
+allowed = set(sys.argv[1:])
+plan_text = sys.stdin.read()
+
+stamp_pkgs = set(
+    m.group(1)
+    for m in re.finditer(r"packages/([A-Za-z0-9_.+-]+)-prefix/src/\1-stamp/", plan_text)
+)
+complete_pkgs = set(
+    m.group(1)
+    for m in re.finditer(r"CMakeFiles/([A-Za-z0-9_.+-]+)-complete\b", plan_text)
+)
+scheduled = stamp_pkgs | complete_pkgs
+step_matches = re.findall(r"(?m)^\[(\d+)/(\d+)\]\s+", plan_text)
+step_count = max((int(m[1]) for m in step_matches), default=0)
+
+if not scheduled:
+    print("ERROR: Ninja dry-run scheduled zero PGO hot targets (unexpected no-op).", file=sys.stderr)
+    raise SystemExit(1)
+
+unexpected = sorted(scheduled - allowed)
+if unexpected:
+    print(
+        f"ERROR: PGO Pass 1 Ninja plan unexpectedly includes non-hot targets: {unexpected} "
+        f"(scheduled={sorted(scheduled)}, allowed={sorted(allowed)}, steps={step_count})",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+print(
+    f"  [ci-pgo] Verified Ninja Pass 1 plan: {step_count} step(s), "
+    f"packages={','.join(sorted(scheduled))}"
+)
+VERIFY_PGO_NINJA_PLAN
 }
 
 patch_mpv_com_no_profile() {
@@ -1189,12 +1280,32 @@ ensure_pgo_profile_runtime_and_preflight() {
 int main(void) { volatile int s = 0; for (int i = 0; i < 100; ++i) s += i; return s == 4950 ? 0 : 1; }
 PGOTEST
     pf_link_ok=0
-    if FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 "$CROSS_CLANG" -O2 -mguard=cf -ffp-contract=on -fprofile-generate -c "$pf_dir/t.c" -o "$pf_dir/t.o" \
-        && FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 "$CROSS_CLANG" "$pf_dir/t.o" -Wl,--guard-cf -Wl,"$PGO_PROFILE_RT_LIB" -o "$pf_dir/t.exe"; then
+    if FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -O2 -mguard=cf -ffp-contract=on -c "$pf_dir/t.c" -o "$pf_dir/t.o" \
+        && FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" "$CROSS_CLANG" "$pf_dir/t.o" -Wl,--guard-cf -o "$pf_dir/t.exe"; then
         pf_link_ok=1
     fi
     if [[ "$pf_link_ok" -ne 1 ]]; then
         echo "ERROR: PGO preflight compile/link failed with $PGO_PROFILE_RT_LIB" >&2
+        rm -rf "$pf_dir"
+        return 1
+    fi
+
+    local gen_probe conf_probe nostdlib_probe
+    gen_probe="$(FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -### -c "$pf_dir/t.c" 2>&1 || true)"
+    if [[ "$gen_probe" != *"-fprofile-instrument="* ]]; then
+        echo "ERROR: PGO preflight Clang wrapper did not enable instrumentation when CI_PGO_CLANG_FLAGS=-fprofile-generate." >&2
+        rm -rf "$pf_dir"
+        return 1
+    fi
+    conf_probe="$(FULL_LTO_PROMOTE=0 CONF=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -### -c "$pf_dir/t.c" 2>&1 || true)"
+    if [[ "$conf_probe" == *"-fprofile-instrument="* || "$conf_probe" == *"-fprofile-generate"* ]]; then
+        echo "ERROR: PGO preflight CONF=1 probe unexpectedly retained -fprofile-generate instrumentation." >&2
+        rm -rf "$pf_dir"
+        return 1
+    fi
+    nostdlib_probe="$(FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -### -nostartfiles -nodefaultlibs -c "$pf_dir/t.c" 2>&1 || true)"
+    if [[ "$nostdlib_probe" == *"-fprofile-instrument="* || "$nostdlib_probe" == *"-fprofile-generate"* ]]; then
+        echo "ERROR: PGO preflight -nostartfiles -nodefaultlibs probe failed to suppress instrumentation for mpv.com." >&2
         rm -rf "$pf_dir"
         return 1
     fi
@@ -1220,7 +1331,7 @@ PGOTEST
 
 run_pgo_pass1_export() {
     local pgo_dir pgo_inst_bin pgo_prof_out pgo_arch_json pgo_stamp mpv_meson
-    local pgo_clang_flags pgo_lld_flags pgo_ninja_log cand_bin
+    local pgo_ninja_log cand_bin active_clang_wrapper
     local clang_full_ver llvm_commit_meta built_utc pgo_train_args=()
 
     if [[ "$LICENSE" != "gpl" ]]; then
@@ -1229,6 +1340,19 @@ run_pgo_pass1_export() {
     fi
     if [[ "$GCC_ARCH" == "x86-64-v3" ]] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
         echo "ERROR: Host /proc/cpuinfo lacks AVX2 flag required to run x86-64-v3 PGO training in Wine64." >&2
+        return 1
+    fi
+
+    active_clang_wrapper="$CROSS_CLANG"
+    if [[ -f "$CLANG_ROOT/bin/.ci-orig-x86_64-w64-mingw32-clang" ]]; then
+        active_clang_wrapper="$CLANG_ROOT/bin/.ci-orig-x86_64-w64-mingw32-clang"
+    fi
+    if ! grep -q 'CI_PGO_CLANG_FLAGS' "$active_clang_wrapper" 2>/dev/null; then
+        echo "ERROR: Active Clang wrapper lacks CI_PGO_CLANG_FLAGS hook: $active_clang_wrapper" >&2
+        return 1
+    fi
+    if ! grep -q 'CI_PGO_LLD_FLAGS' "$CLANG_ROOT/bin/x86_64-w64-mingw32-ld" 2>/dev/null; then
+        echo "ERROR: Active LLD wrapper lacks CI_PGO_LLD_FLAGS hook: $CLANG_ROOT/bin/x86_64-w64-mingw32-ld" >&2
         return 1
     fi
 
@@ -1256,63 +1380,24 @@ run_pgo_pass1_export() {
     fi
     patch_mpv_com_no_profile "$mpv_meson" || return 1
 
-    patch_llvm_ld_template
-    patch_llvm_compiler_template
-    restore_full_lto_clang_wrappers
-
-    pgo_clang_flags="$CLANG_FLAGS -fprofile-generate"
-    pgo_lld_flags="$LLD_FLAGS $PGO_PROFILE_RT_LIB"
-    log "Reconfiguring CMake for PGO Pass 1 (-fprofile-generate, CFG kept ON, CCACHE_DISABLE=1)"
-    CCACHE_DISABLE=1 cmake -B "$BUILD_DIR" -S "$REPO_DIR" -G Ninja \
-        -DTARGET_ARCH=x86_64-w64-mingw32 \
-        -DCOMPILER_TOOLCHAIN=clang \
-        -DGCC_ARCH="$GCC_ARCH" \
-        -DMAKEJOBS="$SUB_MAKEJOBS" \
-        -DCMAKE_INSTALL_PREFIX="$CLANG_ROOT" \
-        -DMINGW_INSTALL_PREFIX="$MINGW_PREFIX" \
-        -DSINGLE_SOURCE_LOCATION="$SRC_DIR" \
-        -DRUSTUP_LOCATION="$RUSTUP_DIR" \
-        -DENABLE_CCACHE=ON \
-        -DCCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
-        -DCCACHE_DIR="$CCACHE_DIR" \
-        "${CMAKE_EXTRA[@]}" \
-        "-DCLANG_FLAGS=$pgo_clang_flags" \
-        "-DLLD_FLAGS=$pgo_lld_flags" || return 1
-
-    if [[ -f "$MINGW_PREFIX/ccache/ccache.conf" ]]; then
-        sed -i -E 's|^([[:space:]]*cache_dir[[:space:]]*=[[:space:]]*)"(.*)"[[:space:]]*$|\1\2|' "$MINGW_PREFIX/ccache/ccache.conf"
-    fi
-
-    CCACHE_DISABLE=1 ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper || return 1
-    relocate_clang_symlinks "$CLANG_ROOT/bin"
-    sanitize_llvm_ld_wrapper
-
-    if [[ "$FULL_LTO_TIER" != "off" && -n "${ACTIVE_FULL_LTO_C_PKGS:-}" ]]; then
-        if ! install_full_lto_clang_wrappers; then
-            echo "WARNING: Full LTO wrapper re-install failed in PGO Pass 1; continuing with ThinLTO." >&2
-            restore_full_lto_clang_wrappers
-            python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" --repo "$REPO_DIR" --license "$LICENSE" \
-                --c-pkgs "" --rust-pkgs "${ACTIVE_FULL_LTO_RUST_PKGS:-}" || true
-            CCACHE_DISABLE=1 cmake -B "$BUILD_DIR" -S "$REPO_DIR" || return 1
-        fi
-    fi
-
     reset_hot_targets_for_pgo || return 1
+    verify_pgo_ninja_plan || return 1
 
     pgo_ninja_log="$WORK_DIR/ninja-${GCC_ARCH}-pgo-gen.log"
     rm -f "$pgo_ninja_log"
     pgo_stamp="$BUILD_DIR/.pgo-start-stamp"
     touch "$pgo_stamp"
-    log "Building PGO Pass 1 instrumented hot targets (${PGO_RESET_TARGETS[*]}) with CCACHE_DISABLE=1"
+    log "Building PGO Pass 1 instrumented hot targets via env injection (${PGO_RESET_TARGETS[*]}) with CCACHE_DISABLE=1"
     start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:pgo:${GCC_ARCH}"
-    if ! CCACHE_DISABLE=1 ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
+    if ! CI_PGO_CLANG_FLAGS="-fprofile-generate" \
+        CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" \
+        CCACHE_DISABLE=1 \
+        ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
         stop_ci_heartbeat
-        restore_full_lto_clang_wrappers
         dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log"
         return 1
     fi
     stop_ci_heartbeat
-    restore_full_lto_clang_wrappers
 
     rm -rf "$pgo_inst_bin"
     mkdir -p "$pgo_inst_bin"
