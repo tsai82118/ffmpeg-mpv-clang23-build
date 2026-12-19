@@ -4257,6 +4257,7 @@ endif
         self.assertIn("pgo-status-*.json", pgo_pub_seg)
         self.assertIn("find /tmp/pgo-dist -name 'pgo-status-*.json'", pgo_pub_seg)
         self.assertIn('cat "$status_file" >&2', pgo_pub_seg)
+        self.assertIn(r"printf '\n```\n'", pgo_pub_seg)
         self.assertIn("GITHUB_STEP_SUMMARY", pgo_pub_seg)
 
     def test_pgo_verify_plan_fake_ninja_and_reset_allowlist(self) -> None:

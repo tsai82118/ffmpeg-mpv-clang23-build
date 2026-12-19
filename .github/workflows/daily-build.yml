@@ -586,7 +586,7 @@ jobs:
                 printf '\n- `%s`:\n' "$status_file"
                 printf '```json\n'
                 cat "$status_file"
-                printf '```\n'
+                printf '\n```\n'
                 cat "$status_file" >&2
               done < <(find /tmp/pgo-dist -name 'pgo-status-*.json' -type f -print0 2>/dev/null | sort -z)
               if [[ "$found_status" -eq 0 ]]; then
