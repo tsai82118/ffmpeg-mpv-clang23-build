@@ -45,6 +45,7 @@ SKIP_SMOKE="${SKIP_SMOKE:-0}"
 THINLTO_CACHE_POLICY="${THINLTO_CACHE_POLICY:-cache_size_bytes=8g:prune_interval=1h}"
 SERIALIZE_LLD_LINKS="${SERIALIZE_LLD_LINKS:-1}"
 EMIT_PGO_PROFDATA="${EMIT_PGO_PROFDATA:-0}"
+PGO_FAIL_REASON="${PGO_FAIL_REASON:-}"
 PGO_OUT_DIR="${PGO_OUT_DIR:-}"
 PGO_STEP_TIMEOUT="${PGO_STEP_TIMEOUT:-0}"
 PGO_STRICT="${PGO_STRICT:-0}"
@@ -1037,27 +1038,97 @@ PGO_RESET_TARGETS=(
     ffmpeg
     mpv
 )
+PGO_ACTIVE_TARGETS=()
+_PGO_NINJA_TARGETS_CACHE=""
+
+_pgo_pkg_exists() {
+    local pkg="$1" line
+    if [[ -n "${BUILD_DIR:-}" && -d "$BUILD_DIR/packages/${pkg}-prefix" ]]; then
+        return 0
+    fi
+    if [[ -n "${BUILD_DIR:-}" && -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
+        return 0
+    fi
+    if [[ -n "${_PGO_NINJA_TARGETS_CACHE:-}" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                "${pkg}"|"packages/${pkg}-prefix"|"packages/${pkg}-prefix/"*|*"/${pkg}-prefix/"*|*"CMakeFiles/${pkg}-complete"*|*"/${pkg}-stamp/"*)
+                    return 0
+                    ;;
+            esac
+        done <<< "${_PGO_NINJA_TARGETS_CACHE}"
+    fi
+    return 1
+}
+
+resolve_pgo_active_targets() {
+    PGO_ACTIVE_TARGETS=()
+    _PGO_NINJA_TARGETS_CACHE=""
+    if [[ -n "${BUILD_DIR:-}" && -f "$BUILD_DIR/build.ninja" ]] && command -v ninja >/dev/null 2>&1; then
+        _PGO_NINJA_TARGETS_CACHE="$(ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | cut -d: -f1 || true)"
+    fi
+    local pkg
+    for pkg in x265-10bit-lib x265-12bit-lib x265-8+10+12bit x265-8+10bit x265-10bit; do
+        if _pgo_pkg_exists "$pkg"; then
+            PGO_ACTIVE_TARGETS+=("$pkg")
+        fi
+    done
+    if [[ "${ENABLE_VMAF:-1}" == "1" ]]; then
+        for pkg in vmaf libvmaf; do
+            if _pgo_pkg_exists "$pkg"; then
+                PGO_ACTIVE_TARGETS+=("$pkg")
+                break
+            fi
+        done
+    fi
+    for pkg in libplacebo ffmpeg mpv; do
+        PGO_ACTIVE_TARGETS+=("$pkg")
+    done
+}
 
 reset_hot_targets_for_pgo() {
-    local pkg pfx
+    local pkg pfx removed total_removed=0 stamp_file base
+    local ffmpeg_removed=-1 mpv_removed=-1 bad_pkg
     if [[ -z "${BUILD_DIR:-}" ]]; then
         echo "ERROR: reset_hot_targets_for_pgo requires BUILD_DIR" >&2
+        PGO_FAIL_REASON="stamp reset failed: BUILD_DIR is not set"
         return 2
     fi
+    resolve_pgo_active_targets
     for pkg in "${PGO_RESET_TARGETS[@]}"; do
         pfx="$BUILD_DIR/packages/${pkg}-prefix"
-        [[ -d "$pfx" ]] || continue
+        if [[ ! -d "$pfx" && ! -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
+            continue
+        fi
+        removed=0
+        if [[ -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
+            rm -f "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete"
+        fi
+        if [[ -d "$pfx/src/${pkg}-stamp" ]]; then
+            for stamp_file in "$pfx/src/${pkg}-stamp"/*; do
+                [[ -f "$stamp_file" ]] || continue
+                base="$(basename "$stamp_file")"
+                case "$base" in
+                    *.cmake|*.log|*.txt|"${pkg}-mkdir"|"${pkg}-download"|"${pkg}-update"|"${pkg}-write-head"|"${pkg}-force-meson-configure"|"${pkg}-patch")
+                        continue
+                        ;;
+                esac
+                case "$base" in
+                    "${pkg}-"*)
+                        rm -f "$stamp_file"
+                        removed=$((removed + 1))
+                        ;;
+                esac
+            done
+        fi
         rm -rf "$pfx/src/${pkg}-build"
         mkdir -p "$pfx/src/${pkg}-build"
-        if [[ -d "$pfx/src/${pkg}-stamp" ]]; then
-            find "$pfx/src/${pkg}-stamp" -maxdepth 1 -type f \
-                \( -name "${pkg}-patch" -o -name "${pkg}-force-meson-configure" \
-                   -o -name "${pkg}-configure" -o -name "${pkg}-build" -o -name "${pkg}-install" \
-                   -o -name "${pkg}-strip" -o -name "${pkg}-strip-binary" -o -name "${pkg}-copy-binary" \
-                   -o -name "${pkg}-copy-package-dir" -o -name "${pkg}-delete-dir" \
-                   -o -name "${pkg}-postremovebuild" -o -name "${pkg}-done" \) \
-                -delete 2>/dev/null || true
-        fi
+        echo "  [ci-pgo] Reset '${pkg}': removed ${removed} stamp(s)"
+        total_removed=$((total_removed + removed))
+        case "$pkg" in
+            ffmpeg) ffmpeg_removed=$removed ;;
+            mpv) mpv_removed=$removed ;;
+        esac
     done
     if [[ -d "$BUILD_DIR/packages/x265-prefix/src/x265-build" ]]; then
         rm -f "$BUILD_DIR/packages/x265-prefix/src/x265-build"/libx265*.a 2>/dev/null || true
@@ -1066,25 +1137,136 @@ reset_hot_targets_for_pgo() {
         rm -f "$MINGW_PREFIX/lib"/libx265*.a 2>/dev/null || true
     fi
     rm -rf "$BUILD_DIR"/mpv-* "$BUILD_DIR/packages/mpv-package" "$BUILD_DIR/packages/mpv-debug" "$BUILD_DIR/packages/mpv-dev" 2>/dev/null || true
+    if [[ "$total_removed" -le 0 ]]; then
+        echo "ERROR: reset_hot_targets_for_pgo removed zero stamps across PGO hot targets." >&2
+        for pkg in ffmpeg mpv; do
+            if [[ -d "$BUILD_DIR/packages/${pkg}-prefix/src/${pkg}-stamp" ]]; then
+                ls -la "$BUILD_DIR/packages/${pkg}-prefix/src/${pkg}-stamp" >&2 || true
+            fi
+        done
+        PGO_FAIL_REASON="stamp reset removed zero stamps (total=0)"
+        return 1
+    fi
+    bad_pkg=""
+    if [[ "$ffmpeg_removed" -eq 0 ]]; then
+        bad_pkg="ffmpeg"
+    elif [[ "$mpv_removed" -eq 0 ]]; then
+        bad_pkg="mpv"
+    fi
+    if [[ -n "$bad_pkg" ]]; then
+        echo "ERROR: reset_hot_targets_for_pgo removed zero stamps for '${bad_pkg}'." >&2
+        if [[ -d "$BUILD_DIR/packages/${bad_pkg}-prefix/src/${bad_pkg}-stamp" ]]; then
+            ls -la "$BUILD_DIR/packages/${bad_pkg}-prefix/src/${bad_pkg}-stamp" >&2 || true
+        fi
+        PGO_FAIL_REASON="stamp reset removed zero stamps for ${bad_pkg}"
+        return 1
+    fi
+    return 0
 }
 
 verify_pgo_ninja_plan() {
-    local plan_out
+    local plan_out plan_rc=0 plain_rc=0 plain_out="" explain_out="" plan_file="" verify_rc=0
+    local active_wrapper="" ld_wrapper=""
+    local -a required_targets=()
     if [[ -z "${BUILD_DIR:-}" || ! -f "$BUILD_DIR/build.ninja" ]]; then
         echo "ERROR: verify_pgo_ninja_plan requires a configured $BUILD_DIR/build.ninja" >&2
+        PGO_FAIL_REASON="ninja dry-run verification failed: missing build.ninja"
         return 2
     fi
-    if ! plan_out="$(ninja -C "$BUILD_DIR" -n -v mpv 2>&1)"; then
+    if [[ "${#PGO_ACTIVE_TARGETS[@]}" -eq 0 ]]; then
+        resolve_pgo_active_targets
+    fi
+    required_targets=("${PGO_ACTIVE_TARGETS[@]}")
+    plan_out="$(ninja -C "$BUILD_DIR" -n -v mpv 2>&1)" || plan_rc=$?
+    if [[ "$plan_rc" -ne 0 ]]; then
         echo "ERROR: ninja -n -v mpv dry-run failed:" >&2
         printf '%s\n' "$plan_out" >&2
+        PGO_FAIL_REASON="ninja dry-run failed (ninja -n -v mpv exit ${plan_rc})"
         return 1
     fi
-    printf '%s\n' "$plan_out" | python3 - "${PGO_RESET_TARGETS[@]}" <<'VERIFY_PGO_NINJA_PLAN'
+    if [[ "$plan_out" == *"--regenerate-during-build"* || "$plan_out" == *"Re-running CMake"* ]]; then
+        echo "  [ci-pgo] Ninja dry-run requires CMake regeneration; refreshing build.ninja before Pass 1..." >&2
+        explain_out="$(ninja -C "$BUILD_DIR" -n -d explain build.ninja 2>&1 | head -n 40 || true)"
+        printf '%s\n' "$explain_out" >&2
+        if ! CCACHE_DISABLE=1 ninja -C "$BUILD_DIR" build.ninja; then
+            echo "ERROR: Failed to refresh stale build.ninja via CCACHE_DISABLE=1 ninja build.ninja" >&2
+            PGO_FAIL_REASON="ninja dry-run verification failed: build.ninja refresh failed"
+            return 1
+        fi
+        if [[ -n "${MINGW_PREFIX:-}" && -f "$MINGW_PREFIX/ccache/ccache.conf" ]]; then
+            sed -i -E 's|^([[:space:]]*cache_dir[[:space:]]*=[[:space:]]*)"(.*)"[[:space:]]*$|\1\2|' "$MINGW_PREFIX/ccache/ccache.conf" || true
+        fi
+        active_wrapper="${CROSS_CLANG:-}"
+        if [[ -n "${CLANG_ROOT:-}" && -f "$CLANG_ROOT/bin/.ci-orig-x86_64-w64-mingw32-clang" ]]; then
+            active_wrapper="$CLANG_ROOT/bin/.ci-orig-x86_64-w64-mingw32-clang"
+        elif [[ -z "$active_wrapper" && -n "${CLANG_ROOT:-}" ]]; then
+            active_wrapper="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+        fi
+        if [[ -n "$active_wrapper" && -f "$active_wrapper" ]] && ! grep -q 'CI_PGO_CLANG_FLAGS' "$active_wrapper" 2>/dev/null; then
+            echo "ERROR: Active Clang wrapper lacks CI_PGO_CLANG_FLAGS hook after build.ninja refresh: $active_wrapper" >&2
+            PGO_FAIL_REASON="ninja dry-run verification failed: CI_PGO_CLANG_FLAGS hook missing after refresh"
+            return 1
+        fi
+        if [[ -n "${CLANG_ROOT:-}" ]]; then
+            ld_wrapper="$CLANG_ROOT/bin/x86_64-w64-mingw32-ld"
+        elif [[ -n "${CROSS_CLANG:-}" ]]; then
+            ld_wrapper="$(dirname "$CROSS_CLANG")/x86_64-w64-mingw32-ld"
+        fi
+        if [[ -n "$ld_wrapper" && -f "$ld_wrapper" ]] && ! grep -q 'CI_PGO_LLD_FLAGS' "$ld_wrapper" 2>/dev/null; then
+            echo "ERROR: Active LLD wrapper lacks CI_PGO_LLD_FLAGS hook after build.ninja refresh: $ld_wrapper" >&2
+            PGO_FAIL_REASON="ninja dry-run verification failed: CI_PGO_LLD_FLAGS hook missing after refresh"
+            return 1
+        fi
+        plan_rc=0
+        plan_out="$(ninja -C "$BUILD_DIR" -n -v mpv 2>&1)" || plan_rc=$?
+        if [[ "$plan_rc" -ne 0 ]]; then
+            echo "ERROR: ninja -n -v mpv dry-run failed after build.ninja refresh:" >&2
+            printf '%s\n' "$plan_out" >&2
+            PGO_FAIL_REASON="ninja dry-run failed after build.ninja refresh (exit ${plan_rc})"
+            return 1
+        fi
+        if [[ "$plan_out" == *"--regenerate-during-build"* || "$plan_out" == *"Re-running CMake"* ]]; then
+            echo "ERROR: Ninja dry-run still requires CMake regeneration after build.ninja refresh:" >&2
+            printf '%s\n' "$plan_out" >&2
+            explain_out="$(ninja -C "$BUILD_DIR" -n -d explain build.ninja 2>&1 | head -n 40 || true)"
+            printf '%s\n' "$explain_out" >&2
+            PGO_FAIL_REASON="ninja dry-run verification failed: stale build.ninja still requires CMake regeneration"
+            return 1
+        fi
+    fi
+    plain_rc=0
+    plain_out="$(ninja -C "$BUILD_DIR" -n mpv 2>&1)" || plain_rc=$?
+    if [[ -n "$plain_out" ]]; then
+        plan_out="${plan_out}"$'\n'"${plain_out}"
+    fi
+    plan_file="$(mktemp "$BUILD_DIR/.pgo-plan.XXXXXX" 2>/dev/null || mktemp 2>/dev/null || true)"
+    if [[ -z "$plan_file" || ! -f "$plan_file" ]]; then
+        echo "ERROR: verify_pgo_ninja_plan could not create a temporary plan file" >&2
+        PGO_FAIL_REASON="ninja dry-run verification failed: could not create plan file"
+        return 1
+    fi
+    printf '%s\n' "$plan_out" > "$plan_file"
+    verify_rc=0
+    { PGO_PLAN_FILE="$plan_file" python3 - "${PGO_RESET_TARGETS[@]}" --required "${required_targets[@]}" <<'VERIFY_PGO_NINJA_PLAN'
+import os
 import re
 import sys
+from pathlib import Path
 
-allowed = set(sys.argv[1:])
-plan_text = sys.stdin.read()
+args = sys.argv[1:]
+if "--required" in args:
+    sep = args.index("--required")
+    allowed = set(args[:sep])
+    required = set(args[sep + 1:])
+else:
+    allowed = set(args)
+    required = set()
+
+plan_file = os.environ.get("PGO_PLAN_FILE", "")
+if plan_file:
+    plan_text = Path(plan_file).read_text(encoding="utf-8", errors="replace")
+else:
+    plan_text = sys.stdin.read()
 
 stamp_pkgs = set(
     m.group(1)
@@ -1094,12 +1276,39 @@ complete_pkgs = set(
     m.group(1)
     for m in re.finditer(r"CMakeFiles/([A-Za-z0-9_.+-]+)-complete\b", plan_text)
 )
-scheduled = stamp_pkgs | complete_pkgs
+performing_pkgs = set(
+    m.group(1)
+    for m in re.finditer(r"Performing (?:configure|build|install) step for '([A-Za-z0-9_.+-]+)'", plan_text)
+)
+completed_pkgs = set(
+    m.group(1)
+    for m in re.finditer(r"Completed '([A-Za-z0-9_.+-]+)'", plan_text)
+)
+scheduled = stamp_pkgs | complete_pkgs | performing_pkgs | completed_pkgs
 step_matches = re.findall(r"(?m)^\[(\d+)/(\d+)\]\s+", plan_text)
 step_count = max((int(m[1]) for m in step_matches), default=0)
 
+def print_plan_excerpt() -> None:
+    print("--- Ninja dry-run plan (first 80 lines) ---", file=sys.stderr)
+    lines = plan_text.splitlines()[:80]
+    if lines:
+        for line in lines:
+            print(line, file=sys.stderr)
+    else:
+        print("(empty plan output)", file=sys.stderr)
+
+if "--regenerate-during-build" in plan_text or "Re-running CMake" in plan_text:
+    print(
+        "ERROR: Ninja dry-run plan still requires CMake regeneration "
+        "(--regenerate-during-build / Re-running CMake); build.ninja is stale.",
+        file=sys.stderr,
+    )
+    print_plan_excerpt()
+    raise SystemExit(1)
+
 if not scheduled:
     print("ERROR: Ninja dry-run scheduled zero PGO hot targets (unexpected no-op).", file=sys.stderr)
+    print_plan_excerpt()
     raise SystemExit(1)
 
 unexpected = sorted(scheduled - allowed)
@@ -1111,11 +1320,34 @@ if unexpected:
     )
     raise SystemExit(1)
 
+missing = sorted(required - scheduled)
+if missing:
+    print(
+        f"ERROR: PGO Pass 1 Ninja plan is missing required hot targets: {missing} "
+        f"(scheduled={sorted(scheduled)}, required={sorted(required)}, steps={step_count})",
+        file=sys.stderr,
+    )
+    print_plan_excerpt()
+    raise SystemExit(1)
+
 print(
     f"  [ci-pgo] Verified Ninja Pass 1 plan: {step_count} step(s), "
     f"packages={','.join(sorted(scheduled))}"
 )
 VERIFY_PGO_NINJA_PLAN
+    } || verify_rc=$?
+    rm -f "$plan_file"
+    if [[ "$verify_rc" -ne 0 ]]; then
+        echo "--- Ninja dry-run diagnostics: ninja -n -d explain mpv (first 80 lines) ---" >&2
+        ninja -C "$BUILD_DIR" -n -d explain mpv 2>&1 | head -n 80 >&2 || true
+        echo "--- Ninja dry-run diagnostics: mpv stamps / *-complete flags ---" >&2
+        ls -la "$BUILD_DIR/packages/mpv-prefix/src/mpv-stamp" "$BUILD_DIR"/packages/CMakeFiles/*complete 2>&1 | head -n 60 >&2 || true
+        if [[ -z "${PGO_FAIL_REASON:-}" ]]; then
+            PGO_FAIL_REASON="ninja dry-run verification failed"
+        fi
+        return 1
+    fi
+    return 0
 }
 
 patch_mpv_com_no_profile() {
@@ -1290,7 +1522,7 @@ PGOTEST
         return 1
     fi
 
-    local gen_probe conf_probe nostdlib_probe
+    local gen_probe conf_probe nostdlib_probe full_lto_probe
     gen_probe="$(FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -### -c "$pf_dir/t.c" 2>&1 || true)"
     if [[ "$gen_probe" != *"-fprofile-instrument="* ]]; then
         echo "ERROR: PGO preflight Clang wrapper did not enable instrumentation when CI_PGO_CLANG_FLAGS=-fprofile-generate." >&2
@@ -1308,6 +1540,15 @@ PGOTEST
         echo "ERROR: PGO preflight -nostartfiles -nodefaultlibs probe failed to suppress instrumentation for mpv.com." >&2
         rm -rf "$pf_dir"
         return 1
+    fi
+    if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then
+        full_lto_probe="$(FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$CROSS_CLANG" -### -c "$pf_dir/t.c" 2>&1 || true)"
+        if [[ "$full_lto_probe" != *"-fprofile-instrument="* ]]; then
+            echo "ERROR: PGO preflight FULL_LTO_PROMOTE=1 probe did not enable instrumentation; Full LTO hot packages (vmaf/libplacebo) would miss Pass 1 profiling." >&2
+            rm -rf "$pf_dir"
+            PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="
+            return 1
+        fi
     fi
 
     wine_pf="Z:$(echo "$pf_dir" | sed 's|/|\\|g')\\pf-%p.profraw"
@@ -1332,14 +1573,16 @@ PGOTEST
 run_pgo_pass1_export() {
     local pgo_dir pgo_inst_bin pgo_prof_out pgo_arch_json pgo_stamp mpv_meson
     local pgo_ninja_log cand_bin active_clang_wrapper
-    local clang_full_ver llvm_commit_meta built_utc pgo_train_args=()
+    local clang_full_ver llvm_commit_meta built_utc desc_rc=0 pgo_train_args=()
 
     if [[ "$LICENSE" != "gpl" ]]; then
         echo "ERROR: Refusing PGO emission in non-gpl license mode ($LICENSE)." >&2
+        PGO_FAIL_REASON="refusing PGO emission in non-gpl license mode (${LICENSE})"
         return 2
     fi
     if [[ "$GCC_ARCH" == "x86-64-v3" ]] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
         echo "ERROR: Host /proc/cpuinfo lacks AVX2 flag required to run x86-64-v3 PGO training in Wine64." >&2
+        PGO_FAIL_REASON="preflight failed: host lacks AVX2 for x86-64-v3 PGO training"
         return 1
     fi
 
@@ -1349,10 +1592,12 @@ run_pgo_pass1_export() {
     fi
     if ! grep -q 'CI_PGO_CLANG_FLAGS' "$active_clang_wrapper" 2>/dev/null; then
         echo "ERROR: Active Clang wrapper lacks CI_PGO_CLANG_FLAGS hook: $active_clang_wrapper" >&2
+        PGO_FAIL_REASON="preflight failed: active Clang wrapper lacks CI_PGO_CLANG_FLAGS hook"
         return 1
     fi
     if ! grep -q 'CI_PGO_LLD_FLAGS' "$CLANG_ROOT/bin/x86_64-w64-mingw32-ld" 2>/dev/null; then
         echo "ERROR: Active LLD wrapper lacks CI_PGO_LLD_FLAGS hook: $CLANG_ROOT/bin/x86_64-w64-mingw32-ld" >&2
+        PGO_FAIL_REASON="preflight failed: active LLD wrapper lacks CI_PGO_LLD_FLAGS hook"
         return 1
     fi
 
@@ -1365,7 +1610,7 @@ run_pgo_pass1_export() {
     rm -rf "$pgo_dir"
     mkdir -p "$pgo_dir" "$THINLTO_CACHE_DIR"
 
-    ensure_pgo_profile_runtime_and_preflight || return 1
+    ensure_pgo_profile_runtime_and_preflight || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="preflight failed"; fi; return 1; }
 
     mpv_meson=""
     for cand_meson in "$SRC_DIR/mpv/meson.build" "$BUILD_DIR/packages/mpv-prefix/src/mpv/meson.build"; do
@@ -1376,12 +1621,13 @@ run_pgo_pass1_export() {
     done
     if [[ -z "$mpv_meson" ]]; then
         echo "ERROR: Could not locate mpv meson.build to protect -nodefaultlibs mpv.com during PGO Pass 1." >&2
+        PGO_FAIL_REASON="mpv.com patch failed: mpv meson.build not found"
         return 1
     fi
-    patch_mpv_com_no_profile "$mpv_meson" || return 1
+    patch_mpv_com_no_profile "$mpv_meson" || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="mpv.com patch failed"; fi; return 1; }
 
-    reset_hot_targets_for_pgo || return 1
-    verify_pgo_ninja_plan || return 1
+    reset_hot_targets_for_pgo || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="stamp reset failed"; fi; return 1; }
+    verify_pgo_ninja_plan || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="ninja dry-run verification failed"; fi; return 1; }
 
     pgo_ninja_log="$WORK_DIR/ninja-${GCC_ARCH}-pgo-gen.log"
     rm -f "$pgo_ninja_log"
@@ -1395,6 +1641,7 @@ run_pgo_pass1_export() {
         ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
         stop_ci_heartbeat
         dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log"
+        PGO_FAIL_REASON="Pass 1 instrumented build failed (see ninja-${GCC_ARCH}-pgo-gen.log)"
         return 1
     fi
     stop_ci_heartbeat
@@ -1411,6 +1658,7 @@ run_pgo_pass1_export() {
         done
         if [[ -z "$cand_bin" ]]; then
             echo "ERROR: Missing freshly built Pass-1 instrumented $exe" >&2
+            PGO_FAIL_REASON="missing instrumented executable: ${exe}"
             return 1
         fi
         cp -f "$cand_bin" "$pgo_inst_bin/$exe"
@@ -1425,6 +1673,7 @@ run_pgo_pass1_export() {
     done
     if [[ -z "$cand_bin" ]]; then
         echo "ERROR: Missing freshly built Pass-1 instrumented mpv.exe" >&2
+        PGO_FAIL_REASON="missing instrumented executable: mpv.exe"
         return 1
     fi
     cp -f "$cand_bin" "$pgo_inst_bin/mpv.exe"
@@ -1448,6 +1697,7 @@ run_pgo_pass1_export() {
     log "Running synthetic Wine64 PGO training suite -> $pgo_prof_out"
     if ! python3 "$REPO_ROOT/scripts/pgo_train.py" "${pgo_train_args[@]}"; then
         rm -rf "$pgo_inst_bin" "$pgo_dir/raw"
+        PGO_FAIL_REASON="pgo_train.py failed"
         return 1
     fi
     rm -rf "$pgo_inst_bin" "$pgo_dir/raw"
@@ -1538,7 +1788,15 @@ out_p.parent.mkdir(parents=True, exist_ok=True)
 out_p.write_text(json.dumps(desc, indent=2) + "\n", encoding="utf-8", newline="\n")
 print(f"  [ci-pgo] Wrote descriptor: {out_p} (size={desc['size_bytes']} bytes, sha256={desc['sha256'][:12]}...)")
 WRITE_PGO_DESC
-    cp -f "$REVISIONS_JSON" "$PGO_OUT_DIR/revisions.json"
+    desc_rc=$?
+    if [[ "$desc_rc" -ne 0 ]]; then
+        PGO_FAIL_REASON="descriptor write failed (pgo-arch-${GCC_ARCH}.json generator exit ${desc_rc})"
+        return 1
+    fi
+    if ! cp -f "$REVISIONS_JSON" "$PGO_OUT_DIR/revisions.json"; then
+        PGO_FAIL_REASON="descriptor write failed (revisions.json copy)"
+        return 1
+    fi
     return 0
 }
 
@@ -2239,23 +2497,25 @@ ls -lh "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip" "$OUT_DIR/SHA256
 
 if [[ "$EMIT_PGO_PROFDATA" -eq 1 ]]; then
     log "Running isolated post-packaging PGO Pass 1 training (${GCC_ARCH})"
+    PGO_FAIL_REASON=""
     if ! run_pgo_pass1_export; then
-        if [[ "$PGO_STRICT" -eq 1 ]]; then
-            echo "ERROR: PGO Pass 1 generation failed under --pgo-strict." >&2
-            exit 1
-        fi
         PGO_OUT_DIR="${PGO_OUT_DIR:-$OUT_DIR/pgo}"
         mkdir -p "$PGO_OUT_DIR"
         rm -f "$PGO_OUT_DIR/pgo-arch-${GCC_ARCH}.json" "$PGO_OUT_DIR/pgo-clang${CLANG_VER}-${GCC_ARCH}.profdata"
-        python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" <<'PGO_FAIL_STATUS'
+        python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" "${PGO_FAIL_REASON:-}" <<'PGO_FAIL_STATUS'
 import json, sys
 from pathlib import Path
+reason = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "unknown"
 Path(sys.argv[1]).write_text(
-    json.dumps({"arch": sys.argv[2], "status": "failed"}, indent=2) + "\n",
+    json.dumps({"arch": sys.argv[2], "status": "failed", "reason": reason}, indent=2) + "\n",
     encoding="utf-8",
     newline="\n",
 )
 PGO_FAIL_STATUS
+        if [[ "$PGO_STRICT" -eq 1 ]]; then
+            echo "ERROR: PGO Pass 1 generation failed under --pgo-strict (${PGO_FAIL_REASON:-unknown})." >&2
+            exit 1
+        fi
         echo "WARNING: Optional PGO Pass 1 generation failed for ${GCC_ARCH}; Pass-0 GPLv3 archives remain valid and unaffected." >&2
     fi
 fi

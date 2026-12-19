@@ -228,6 +228,7 @@ gh workflow run toolchain.yml -R tsai82118/ffmpeg-mpv-clang23-build -f repackage
 
 - `pgo-clang23-x86-64-v3.profdata`、`pgo-clang23-x86-64.profdata`：對齊 `-mguard=cf` / `-ffp-contract=on` 與鎖定 `Clang 23` 的純計數 profile 檔（不含任何 non-free 編解碼器或外部影音素材）。
 - `SHA256SUMS-pgo.txt` & `pgo-metadata.json`：含 `clang_version`、`toolchain_digest`、熱點清單與完整 40 碼上游 commit SHA，供外部建置腳本（例如 `--pgo-reuse`）進行完整簽章與新鮮度驗證。
+- `pgo-status-<arch>.json`（僅 Pass 1 失敗時）：含 `arch`、`status: "failed"` 與簡要 `reason`（例如前置檢查、stamp 重置、Ninja dry-run、插樁建置或訓練失敗）；`publish-pgo` 會將其內容寫入 Step Summary 與日誌，同時保留既有 `pgo-latest` 不更新且不阻斷每日 GPLv3 發佈。
 
 ```powershell
 # 手動立即強制重訓並更新 pgo-latest

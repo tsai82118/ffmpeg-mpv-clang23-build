@@ -792,7 +792,10 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn(r'b"\x7fELF"', build_ci)
         self.assertIn("p.symlink_to(cand_name)", build_ci)
         self.assertIn('ninja -C "$BUILD_DIR" -t query llvm-wrapper', build_ci)
-        self.assertNotIn("-t targets all", build_ci)
+        resolver_start = build_ci.index("resolve_pgo_active_targets() {")
+        resolver_end = build_ci.index("\nreset_hot_targets_for_pgo() {", resolver_start)
+        self.assertIn("-t targets all", build_ci[resolver_start:resolver_end])
+        self.assertNotIn("-t targets all", build_ci[:resolver_start] + build_ci[resolver_end:])
         self.assertIn("discard_stale_full_lto_backups", build_ci)
         self.assertIn('if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then', build_ci)
         self.assertIn(".ci-full-${tool}", build_ci)
@@ -3678,7 +3681,7 @@ endif
 
             empty_in = root / "empty-in"
             empty_in.mkdir()
-            (empty_in / "pgo-status-x86-64.json").write_text('{"arch":"x86-64","status":"failed"}\n', encoding="utf-8")
+            (empty_in / "pgo-status-x86-64.json").write_text('{"arch":"x86-64","status":"failed","reason":"ninja dry-run verification failed"}\n', encoding="utf-8")
             empty_result_json = root / "empty-result.json"
             empty_rc = pgo_rel.main([
                 "assemble",
@@ -4034,6 +4037,43 @@ endif
             empty_plan = subprocess.run([sys.executable, str(plan_script), *hot_targets_args], input="ninja: no work to do.\n", capture_output=True, text=True)
             self.assertNotEqual(empty_plan.returncode, 0)
             self.assertIn("zero PGO hot targets", empty_plan.stderr)
+            self.assertIn("ninja: no work to do", empty_plan.stderr)
+
+            desc_plan = subprocess.run(
+                [sys.executable, str(plan_script), *hot_targets_args],
+                input=(
+                    "[1/3] Performing configure step for 'ffmpeg'\n"
+                    "[2/3] Performing build step for 'mpv'\n"
+                    "[3/3] Completed 'libplacebo'\n"
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(desc_plan.returncode, 0, desc_plan.stdout + desc_plan.stderr)
+            self.assertIn("packages=ffmpeg,libplacebo,mpv", desc_plan.stdout)
+
+            missing_req_plan = subprocess.run(
+                [sys.executable, str(plan_script), *hot_targets_args, "--required", "ffmpeg", "mpv", "vmaf"],
+                input=(
+                    "[1/2] cmake -E touch /work/build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-build\n"
+                    "[2/2] cmake -E touch /work/build/packages/mpv-prefix/src/mpv-stamp/mpv-build\n"
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(missing_req_plan.returncode, 0)
+            self.assertIn("missing required hot targets", missing_req_plan.stderr)
+            self.assertIn("vmaf", missing_req_plan.stderr)
+
+            regen_plan = subprocess.run(
+                [sys.executable, str(plan_script), *hot_targets_args],
+                input="[1/1] Re-running CMake --regenerate-during-build\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(regen_plan.returncode, 0)
+            self.assertIn("Re-running CMake", regen_plan.stderr)
+            self.assertIn("--regenerate-during-build", regen_plan.stderr)
 
             mpv_pgo_script = root / "patch_mpv_pgo.py"
             mpv_pgo_script.write_text(mpv_pgo_py, encoding="utf-8", newline="\n")
@@ -4073,18 +4113,26 @@ endif
                     (prefix / "lib" / "libx265.a").write_bytes(b"!<arch>\n")
                     (bdir / "packages" / "x265-prefix" / "src" / "x265-build").mkdir(parents=True)
                     (bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").write_bytes(b"pass0")
+                    (bdir / "packages" / "CMakeFiles").mkdir(parents=True)
                     for pkg in ("x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "vmaf", "libplacebo", "ffmpeg", "mpv", "xz", "ilbc", "zlib"):
                         pbuild = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
                         pbuild.mkdir(parents=True)
                         (pbuild / "stale.o").write_text("stale\n", encoding="utf-8")
+                        (bdir / "packages" / "CMakeFiles" / f"{pkg}-complete").write_text("complete\n", encoding="utf-8")
                         sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
                         sdir.mkdir(parents=True)
                         for step in (
                             "mkdir", "download", "update", "write-head",
                             "patch", "force-meson-configure", "configure",
                             "build", "install", "postremovebuild", "delete-dir", "done",
+                            "remove-build", "delete-build", "strip", "strip-binary",
+                            "copy-binary", "move", "copy-package-dir",
                         ):
                             (sdir / f"{pkg}-{step}").write_text("ok\n", encoding="utf-8")
+                        (sdir / f"{pkg}-keep.cmake").write_text("keep\n", encoding="utf-8")
+                        (sdir / f"{pkg}-build.log").write_text("keep\n", encoding="utf-8")
+                        (sdir / f"{pkg}-notes.txt").write_text("keep\n", encoding="utf-8")
+                        (sdir / "HEAD").write_text("keep\n", encoding="utf-8")
                     # Prepare rendered compiler & lld wrapper scripts to verify env-var gating under bash
                     fake_prog = root / "echo_prog.sh"
                     fake_prog.write_text('#!/bin/bash\nprintf "ARGS:%s\\n" "$*"\n', encoding="utf-8", newline="\n")
@@ -4163,16 +4211,20 @@ endif
                         bsub = bdir / "packages" / f"{hot}-prefix" / "src" / f"{hot}-build"
                         self.assertTrue(bsub.is_dir(), f"{hot}-build dir must be recreated empty")
                         self.assertEqual(list(bsub.iterdir()), [], f"{hot}-build dir must be empty")
-                        for deleted_step in ("patch", "force-meson-configure", "configure", "build", "install", "postremovebuild", "delete-dir", "done"):
+                        self.assertFalse((bdir / "packages" / "CMakeFiles" / f"{hot}-complete").exists(), f"{hot}-complete")
+                        for deleted_step in ("configure", "build", "install", "postremovebuild", "delete-dir", "done", "remove-build", "delete-build", "strip", "strip-binary", "copy-binary", "move", "copy-package-dir"):
                             self.assertFalse((sdir / f"{hot}-{deleted_step}").exists(), f"{hot}-{deleted_step}")
-                        for kept_step in ("mkdir", "download", "update", "write-head"):
+                        for kept_step in ("mkdir", "download", "update", "write-head", "patch", "force-meson-configure"):
                             self.assertTrue((sdir / f"{hot}-{kept_step}").is_file(), f"{hot}-{kept_step}")
+                        for kept_file in (f"{hot}-keep.cmake", f"{hot}-build.log", f"{hot}-notes.txt", "HEAD"):
+                            self.assertTrue((sdir / kept_file).is_file(), f"{hot}/{kept_file}")
                     for cold in ("xz", "ilbc", "zlib"):
                         csdir = bdir / "packages" / f"{cold}-prefix" / "src" / f"{cold}-stamp"
                         cbsub = bdir / "packages" / f"{cold}-prefix" / "src" / f"{cold}-build"
                         self.assertTrue((cbsub / "stale.o").is_file(), cold)
                         self.assertTrue((csdir / f"{cold}-done").is_file(), cold)
                         self.assertTrue((csdir / f"{cold}-configure").is_file(), cold)
+                        self.assertTrue((bdir / "packages" / "CMakeFiles" / f"{cold}-complete").is_file(), cold)
                     self.assertTrue((bdir / "packages" / "x265-prefix" / "src" / "x265-build").is_dir())
                     self.assertFalse((bdir / "packages" / "x265-prefix" / "src" / "x265-build" / "libx265_main10.a").exists())
                     self.assertFalse((prefix / "lib" / "libx265.a").exists())
@@ -4182,6 +4234,12 @@ endif
         self.assertIn("verify_pgo_ninja_plan", pgo_func_seg)
         self.assertIn('CI_PGO_CLANG_FLAGS="-fprofile-generate"', pgo_func_seg)
         self.assertIn('CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB"', pgo_func_seg)
+        self.assertIn("PGO_ACTIVE_TARGETS", build_ci)
+        self.assertIn('FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate"', build_ci)
+        self.assertIn('PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="', build_ci)
+        self.assertIn('"reason": reason', build_ci)
+        self.assertIn("Re-running CMake", build_ci)
+        self.assertIn("--regenerate-during-build", build_ci)
 
         self.assertIn("pgo_mode:", daily_yml)
         self.assertIn("scripts/pgo_release.py decide", daily_yml)
@@ -4199,6 +4257,211 @@ endif
             pgo_pub_seg.index('gh release upload pgo-latest "${PROFILES[@]}"'),
             pgo_pub_seg.index('gh release upload pgo-latest "${FINAL_ASSETS[@]}"'),
         )
+        self.assertIn("pgo-status-*.json", pgo_pub_seg)
+        self.assertIn("find /tmp/pgo-dist -name 'pgo-status-*.json'", pgo_pub_seg)
+        self.assertIn('cat "$status_file" >&2', pgo_pub_seg)
+        self.assertIn("GITHUB_STEP_SUMMARY", pgo_pub_seg)
+
+    def test_pgo_verify_plan_fake_ninja_and_reset_allowlist(self) -> None:
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        if bash_bin is None:
+            self.skipTest("PGO fake-ninja bash test requires a bash runtime")
+        bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        if bash_probe.returncode != 0:
+            self.skipTest("PGO fake-ninja bash test requires a working bash runtime")
+
+        hot = (
+            "x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "x265-8+10bit",
+            "x265-10bit", "vmaf", "libplacebo", "ffmpeg", "mpv",
+        )
+        kept_steps = ("mkdir", "download", "update", "write-head", "patch", "force-meson-configure")
+        deleted_steps = (
+            "configure", "build", "install", "done", "remove-build", "delete-build",
+            "strip", "strip-binary", "copy-binary", "move", "copy-package-dir",
+            "postremovebuild", "delete-dir",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "build"
+            prefix = root / "prefix"
+            (bdir / "build.ninja").parent.mkdir(parents=True)
+            (bdir / "build.ninja").write_text("# dummy build.ninja\n", encoding="utf-8", newline="\n")
+            (bdir / "packages" / "CMakeFiles").mkdir(parents=True)
+            (prefix / "ccache").mkdir(parents=True)
+            (prefix / "ccache" / "ccache.conf").write_text('cache_dir = "/ccache"\n', encoding="utf-8", newline="\n")
+            clang_bin = root / "clangroot" / "bin"
+            clang_bin.mkdir(parents=True)
+            (clang_bin / "x86_64-w64-mingw32-clang").write_text("#!/bin/bash\n# CI_PGO_CLANG_FLAGS hook\n", encoding="utf-8", newline="\n")
+            (clang_bin / "x86_64-w64-mingw32-ld").write_text("#!/bin/bash\n# CI_PGO_LLD_FLAGS hook\n", encoding="utf-8", newline="\n")
+            for pkg in (*hot, "xz"):
+                pbuild = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
+                pbuild.mkdir(parents=True)
+                (pbuild / "stale.o").write_text("stale\n", encoding="utf-8")
+                (bdir / "packages" / "CMakeFiles" / f"{pkg}-complete").write_text("complete\n", encoding="utf-8")
+                sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
+                sdir.mkdir(parents=True)
+                for step in (*kept_steps, *deleted_steps):
+                    (sdir / f"{pkg}-{step}").write_text("ok\n", encoding="utf-8")
+                (sdir / f"{pkg}-keep.cmake").write_text("keep\n", encoding="utf-8")
+                (sdir / f"{pkg}-build.log").write_text("keep\n", encoding="utf-8")
+                (sdir / f"{pkg}-notes.txt").write_text("keep\n", encoding="utf-8")
+                (sdir / "HEAD").write_text("keep\n", encoding="utf-8")
+
+            def stamp_plan(names: tuple[str, ...]) -> str:
+                lines = [
+                    f"[{i}/{len(names)}] cmake -E touch /work/build/packages/{name}-prefix/src/{name}-stamp/{name}-build\n"
+                    for i, name in enumerate(names, start=1)
+                ]
+                return "".join(lines)
+
+            good_v_names = tuple(name for name in hot if name != "vmaf")
+            good_v = stamp_plan(good_v_names) + "[9/9] cmake -E touch /work/build/packages/CMakeFiles/mpv-complete\n"
+            plans = {
+                "good_v.txt": good_v,
+                "good_plain.txt": "[1/2] Performing build step for 'vmaf'\n[2/2] Completed 'mpv'\n",
+                "empty.txt": "",
+                "nowork.txt": "ninja: no work to do.\n",
+                "bad_xz.txt": good_v + "[10/10] cmake -E touch /work/build/packages/xz-prefix/src/xz-stamp/xz-configure\n",
+                "missing_mpv.txt": stamp_plan(tuple(name for name in good_v_names if name != "mpv")),
+                "regen.txt": "[1/1] Re-running CMake --regenerate-during-build -S /work/src -B /work/build\n",
+            }
+            for fname, content in plans.items():
+                (root / fname).write_text(content, encoding="utf-8", newline="\n")
+
+            bash_test = r"""
+              if command -v cygpath >/dev/null 2>&1; then
+                TEST_REPO="$(cygpath -u "$TEST_REPO")"
+                TEST_BUILD="$(cygpath -u "$TEST_BUILD")"
+                TEST_PREFIX="$(cygpath -u "$TEST_PREFIX")"
+                TEST_ROOT="$(cygpath -u "$TEST_ROOT")"
+              fi
+              source "$TEST_REPO/scripts/build-ci.sh"
+              BUILD_DIR="$TEST_BUILD"
+              MINGW_PREFIX="$TEST_PREFIX"
+              ENABLE_VMAF=1
+              CLANG_ROOT="$TEST_ROOT/clangroot"
+              CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
+              export CLANG_ROOT CROSS_CLANG
+              export FAKE_COUNTER="$TEST_ROOT/refresh-count"
+              ninja() {
+                local _args=" $* " _p _c=0
+                if [[ "$_args" == *" -t targets "* ]]; then
+                  for _p in x265-10bit-lib x265-12bit-lib 'x265-8+10+12bit' 'x265-8+10bit' x265-10bit vmaf libplacebo ffmpeg mpv xz; do
+                    printf 'packages/%s-prefix/src/%s-stamp/%s-build:\n' "$_p" "$_p" "$_p"
+                  done
+                  return 0
+                fi
+                if [[ "$_args" == *" -d explain "* ]]; then
+                  echo "EXPLAIN-MARKER for: $*"
+                  return 0
+                fi
+                if [[ "$_args" != *" -n "* && "$*" == *"build.ninja"* ]]; then
+                  if [[ -f "$FAKE_COUNTER" ]]; then _c="$(cat "$FAKE_COUNTER")"; fi
+                  _c=$((_c + 1))
+                  printf '%s\n' "$_c" > "$FAKE_COUNTER"
+                  echo "REFRESHED build.ninja"
+                  return 0
+                fi
+                if [[ "$_args" == *" -v "* ]]; then
+                  if [[ -f "$FAKE_COUNTER" && -n "${FAKE_PLAN_V_AFTER:-}" ]]; then
+                    cat "$FAKE_PLAN_V_AFTER"
+                  else
+                    cat "$FAKE_PLAN_V"
+                  fi
+                  return 0
+                fi
+                cat "$FAKE_PLAN_PLAIN"
+                return 0
+              }
+              reset_hot_targets_for_pgo || exit 11
+              echo RESET_OK
+              export FAKE_PLAN_V="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/good_plain.txt"
+              rm -f "$FAKE_COUNTER"
+              if ! verify_pgo_ninja_plan >"$TEST_ROOT/out-good.txt" 2>&1; then cat "$TEST_ROOT/out-good.txt"; exit 12; fi
+              cat "$TEST_ROOT/out-good.txt"
+              export FAKE_PLAN_V="$TEST_ROOT/nowork.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/nowork.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/nowork.txt"
+              if verify_pgo_ninja_plan >"$TEST_ROOT/out-nowork.txt" 2>&1; then echo UNEXPECTED_OK_NOWORK; exit 13; fi
+              cat "$TEST_ROOT/out-nowork.txt"
+              grep -q "zero PGO hot targets" "$TEST_ROOT/out-nowork.txt" || exit 14
+              grep -q "ninja: no work to do" "$TEST_ROOT/out-nowork.txt" || exit 15
+              grep -q "EXPLAIN-MARKER" "$TEST_ROOT/out-nowork.txt" || exit 16
+              grep -q "mpv-mkdir" "$TEST_ROOT/out-nowork.txt" || exit 17
+              export FAKE_PLAN_V="$TEST_ROOT/bad_xz.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/bad_xz.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/empty.txt"
+              if verify_pgo_ninja_plan >"$TEST_ROOT/out-xz.txt" 2>&1; then echo UNEXPECTED_OK_XZ; exit 18; fi
+              cat "$TEST_ROOT/out-xz.txt"
+              grep -q "non-hot" "$TEST_ROOT/out-xz.txt" || exit 19
+              grep -q "xz" "$TEST_ROOT/out-xz.txt" || exit 19
+              export FAKE_PLAN_V="$TEST_ROOT/missing_mpv.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/missing_mpv.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/empty.txt"
+              if verify_pgo_ninja_plan >"$TEST_ROOT/out-miss.txt" 2>&1; then echo UNEXPECTED_OK_MISS; exit 20; fi
+              cat "$TEST_ROOT/out-miss.txt"
+              grep -q "missing required hot targets" "$TEST_ROOT/out-miss.txt" || exit 21
+              grep -q "mpv" "$TEST_ROOT/out-miss.txt" || exit 21
+              grep -q "EXPLAIN-MARKER" "$TEST_ROOT/out-miss.txt" || exit 22
+              rm -f "$FAKE_COUNTER"
+              export FAKE_PLAN_V="$TEST_ROOT/regen.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/good_plain.txt"
+              if ! verify_pgo_ninja_plan >"$TEST_ROOT/out-regen-ok.txt" 2>&1; then cat "$TEST_ROOT/out-regen-ok.txt"; exit 23; fi
+              cat "$TEST_ROOT/out-regen-ok.txt"
+              [[ -f "$FAKE_COUNTER" ]] || exit 24
+              grep -q "refreshing build.ninja" "$TEST_ROOT/out-regen-ok.txt" || exit 25
+              grep -q "Verified Ninja Pass 1 plan" "$TEST_ROOT/out-regen-ok.txt" || exit 25
+              rm -f "$FAKE_COUNTER"
+              export FAKE_PLAN_V="$TEST_ROOT/regen.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/regen.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/empty.txt"
+              if verify_pgo_ninja_plan >"$TEST_ROOT/out-regen-bad.txt" 2>&1; then echo UNEXPECTED_OK_REGEN; exit 26; fi
+              cat "$TEST_ROOT/out-regen-bad.txt"
+              grep -q "still requires CMake regeneration" "$TEST_ROOT/out-regen-bad.txt" || exit 27
+              grep -q "Re-running CMake" "$TEST_ROOT/out-regen-bad.txt" || exit 27
+              echo ALL_VERIFY_OK
+              """
+            res = subprocess.run(
+                [bash_bin, "-c", bash_test],
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "TEST_REPO": str(REPO_ROOT),
+                    "TEST_BUILD": str(bdir),
+                    "TEST_PREFIX": str(prefix),
+                    "TEST_ROOT": str(root),
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("RESET_OK", res.stdout)
+            self.assertIn("ALL_VERIFY_OK", res.stdout)
+            self.assertIn("Verified Ninja Pass 1 plan", res.stdout)
+            self.assertTrue((root / "refresh-count").is_file())
+            self.assertEqual(
+                (prefix / "ccache" / "ccache.conf").read_text(encoding="utf-8"),
+                "cache_dir = /ccache\n",
+            )
+            for pkg in hot:
+                sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
+                bsub = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
+                self.assertTrue(bsub.is_dir(), pkg)
+                self.assertEqual(list(bsub.iterdir()), [], pkg)
+                self.assertFalse((bdir / "packages" / "CMakeFiles" / f"{pkg}-complete").exists(), pkg)
+                for step in deleted_steps:
+                    self.assertFalse((sdir / f"{pkg}-{step}").exists(), f"{pkg}-{step}")
+                for step in kept_steps:
+                    self.assertTrue((sdir / f"{pkg}-{step}").is_file(), f"{pkg}-{step}")
+                for kept_file in (f"{pkg}-keep.cmake", f"{pkg}-build.log", f"{pkg}-notes.txt", "HEAD"):
+                    self.assertTrue((sdir / kept_file).is_file(), f"{pkg}/{kept_file}")
+            self.assertTrue((bdir / "packages" / "xz-prefix" / "src" / "xz-build" / "stale.o").is_file())
+            self.assertTrue((bdir / "packages" / "CMakeFiles" / "xz-complete").is_file())
 
 
 if __name__ == "__main__":

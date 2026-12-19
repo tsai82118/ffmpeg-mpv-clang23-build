@@ -578,6 +578,20 @@ jobs:
             {
               printf '### Pre-Trained PGO Profiles (`pgo-latest`)\n'
               printf '%s\n' '- **Status:** Skipped `pgo-latest` update (0 valid profiles produced; existing release left untouched).'
+              printf '\n'
+              printf '%s\n' '#### PGO failure reasons (`pgo-status-*.json`)'
+              found_status=0
+              while IFS= read -r -d '' status_file; do
+                found_status=1
+                printf '\n- `%s`:\n' "$status_file"
+                printf '```json\n'
+                cat "$status_file"
+                printf '```\n'
+                cat "$status_file" >&2
+              done < <(find /tmp/pgo-dist -name 'pgo-status-*.json' -type f -print0 2>/dev/null | sort -z)
+              if [[ "$found_status" -eq 0 ]]; then
+                printf '%s\n' '- No `pgo-status-*.json` file found in `/tmp/pgo-dist`.'
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             printf 'has_profiles=false\n' >> "$GITHUB_OUTPUT"
             exit 0
