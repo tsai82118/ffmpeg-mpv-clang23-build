@@ -1039,47 +1039,37 @@ PGO_RESET_TARGETS=(
     mpv
 )
 PGO_ACTIVE_TARGETS=()
-_PGO_NINJA_TARGETS_CACHE=""
 
+# Check Pass-0 execution stamps rather than bare packages/<pkg>-prefix/, because
+# CMake ExternalProject_Add runs <pkg>-mkdirs.cmake at configure time and creates
+# empty <pkg>-prefix/ skeletons even for unused x265 variants that ninja mpv never built.
+# <pkg>-complete is created only on Pass-0 completion; <pkg>-mkdir survives stamp reset.
 _pgo_pkg_exists() {
-    local pkg="$1" line
-    if [[ -n "${BUILD_DIR:-}" && -d "$BUILD_DIR/packages/${pkg}-prefix" ]]; then
+    local pkg="$1"
+    local sdir="${BUILD_DIR:-}/packages/${pkg}-prefix/src/${pkg}-stamp"
+    if [[ -n "${BUILD_DIR:-}" && ( \
+        -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" \
+        || -e "$sdir/${pkg}-done" \
+        || -e "$sdir/${pkg}-install" \
+        || -e "$sdir/${pkg}-build" \
+        || -e "$sdir/${pkg}-configure" \
+        || -e "$sdir/${pkg}-mkdir" \
+    ) ]]; then
         return 0
-    fi
-    if [[ -n "${BUILD_DIR:-}" && -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
-        return 0
-    fi
-    if [[ -n "${_PGO_NINJA_TARGETS_CACHE:-}" ]]; then
-        while IFS= read -r line; do
-            case "$line" in
-                "${pkg}"|"packages/${pkg}-prefix"|"packages/${pkg}-prefix/"*|*"/${pkg}-prefix/"*|*"CMakeFiles/${pkg}-complete"*|*"/${pkg}-stamp/"*)
-                    return 0
-                    ;;
-            esac
-        done <<< "${_PGO_NINJA_TARGETS_CACHE}"
     fi
     return 1
 }
 
 resolve_pgo_active_targets() {
     PGO_ACTIVE_TARGETS=()
-    _PGO_NINJA_TARGETS_CACHE=""
-    if [[ -n "${BUILD_DIR:-}" && -f "$BUILD_DIR/build.ninja" ]] && command -v ninja >/dev/null 2>&1; then
-        _PGO_NINJA_TARGETS_CACHE="$(ninja -C "$BUILD_DIR" -t targets all 2>/dev/null | cut -d: -f1 || true)"
-    fi
     local pkg
     for pkg in x265-10bit-lib x265-12bit-lib x265-8+10+12bit x265-8+10bit x265-10bit; do
         if _pgo_pkg_exists "$pkg"; then
             PGO_ACTIVE_TARGETS+=("$pkg")
         fi
     done
-    if [[ "${ENABLE_VMAF:-1}" == "1" ]]; then
-        for pkg in vmaf libvmaf; do
-            if _pgo_pkg_exists "$pkg"; then
-                PGO_ACTIVE_TARGETS+=("$pkg")
-                break
-            fi
-        done
+    if [[ "${ENABLE_VMAF:-1}" == "1" ]] && _pgo_pkg_exists "vmaf"; then
+        PGO_ACTIVE_TARGETS+=("vmaf")
     fi
     for pkg in libplacebo ffmpeg mpv; do
         PGO_ACTIVE_TARGETS+=("$pkg")
@@ -1097,12 +1087,18 @@ reset_hot_targets_for_pgo() {
     resolve_pgo_active_targets
     for pkg in "${PGO_RESET_TARGETS[@]}"; do
         pfx="$BUILD_DIR/packages/${pkg}-prefix"
-        if [[ ! -d "$pfx" && ! -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
+        if ! _pgo_pkg_exists "$pkg"; then
+            if [[ "$pkg" == "ffmpeg" && -d "$pfx" ]]; then
+                ffmpeg_removed=0
+            elif [[ "$pkg" == "mpv" && -d "$pfx" ]]; then
+                mpv_removed=0
+            fi
             continue
         fi
         removed=0
         if [[ -e "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete" ]]; then
             rm -f "$BUILD_DIR/packages/CMakeFiles/${pkg}-complete"
+            removed=$((removed + 1))
         fi
         if [[ -d "$pfx/src/${pkg}-stamp" ]]; then
             for stamp_file in "$pfx/src/${pkg}-stamp"/*; do
@@ -1121,8 +1117,10 @@ reset_hot_targets_for_pgo() {
                 esac
             done
         fi
-        rm -rf "$pfx/src/${pkg}-build"
-        mkdir -p "$pfx/src/${pkg}-build"
+        if [[ -d "$pfx" ]]; then
+            rm -rf "$pfx/src/${pkg}-build"
+            mkdir -p "$pfx/src/${pkg}-build"
+        fi
         echo "  [ci-pgo] Reset '${pkg}': removed ${removed} stamp(s)"
         total_removed=$((total_removed + removed))
         case "$pkg" in
@@ -1236,6 +1234,14 @@ verify_pgo_ninja_plan() {
     fi
     plain_rc=0
     plain_out="$(ninja -C "$BUILD_DIR" -n mpv 2>&1)" || plain_rc=$?
+    if [[ "$plain_rc" -ne 0 ]]; then
+        echo "ERROR: ninja -n mpv (non-verbose companion) dry-run failed:" >&2
+        printf '%s\n' "$plain_out" >&2
+        echo "--- Ninja dry-run diagnostics: ninja -n -d explain mpv (first 80 lines) ---" >&2
+        ninja -C "$BUILD_DIR" -n -d explain mpv 2>&1 | head -n 80 >&2 || true
+        PGO_FAIL_REASON="ninja dry-run failed (ninja -n mpv exit ${plain_rc})"
+        return 1
+    fi
     if [[ -n "$plain_out" ]]; then
         plan_out="${plan_out}"$'\n'"${plain_out}"
     fi

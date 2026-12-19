@@ -792,10 +792,7 @@ class OfflineSuiteTests(unittest.TestCase):
         self.assertIn(r'b"\x7fELF"', build_ci)
         self.assertIn("p.symlink_to(cand_name)", build_ci)
         self.assertIn('ninja -C "$BUILD_DIR" -t query llvm-wrapper', build_ci)
-        resolver_start = build_ci.index("resolve_pgo_active_targets() {")
-        resolver_end = build_ci.index("\nreset_hot_targets_for_pgo() {", resolver_start)
-        self.assertIn("-t targets all", build_ci[resolver_start:resolver_end])
-        self.assertNotIn("-t targets all", build_ci[:resolver_start] + build_ci[resolver_end:])
+        self.assertNotIn("-t targets all", build_ci)
         self.assertIn("discard_stale_full_lto_backups", build_ci)
         self.assertIn('if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then', build_ci)
         self.assertIn(".ci-full-${tool}", build_ci)
@@ -4273,10 +4270,16 @@ endif
         if bash_probe.returncode != 0:
             self.skipTest("PGO fake-ninja bash test requires a working bash runtime")
 
+        # Realistic --x265-12bit Pass 0: only these packages were actually
+        # built (prefixes on disk). packages/x265.cmake also defines
+        # x265-8+10bit / x265-10bit, but mpv does not depend on them, so
+        # they have no prefix directory and must not become required
+        # PGO targets merely because fake ninja lists them.
         hot = (
-            "x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit", "x265-8+10bit",
-            "x265-10bit", "vmaf", "libplacebo", "ffmpeg", "mpv",
+            "x265-10bit-lib", "x265-12bit-lib", "x265-8+10+12bit",
+            "vmaf", "libplacebo", "ffmpeg", "mpv",
         )
+        unused_x265 = ("x265-8+10bit", "x265-10bit")
         kept_steps = ("mkdir", "download", "update", "write-head", "patch", "force-meson-configure")
         deleted_steps = (
             "configure", "build", "install", "done", "remove-build", "delete-build",
@@ -4318,13 +4321,13 @@ endif
                 return "".join(lines)
 
             good_v_names = tuple(name for name in hot if name != "vmaf")
-            good_v = stamp_plan(good_v_names) + "[9/9] cmake -E touch /work/build/packages/CMakeFiles/mpv-complete\n"
+            good_v = stamp_plan(good_v_names) + "[7/7] cmake -E touch /work/build/packages/CMakeFiles/mpv-complete\n"
             plans = {
                 "good_v.txt": good_v,
                 "good_plain.txt": "[1/2] Performing build step for 'vmaf'\n[2/2] Completed 'mpv'\n",
                 "empty.txt": "",
                 "nowork.txt": "ninja: no work to do.\n",
-                "bad_xz.txt": good_v + "[10/10] cmake -E touch /work/build/packages/xz-prefix/src/xz-stamp/xz-configure\n",
+                "bad_xz.txt": good_v + "[8/8] cmake -E touch /work/build/packages/xz-prefix/src/xz-stamp/xz-configure\n",
                 "missing_mpv.txt": stamp_plan(tuple(name for name in good_v_names if name != "mpv")),
                 "regen.txt": "[1/1] Re-running CMake --regenerate-during-build -S /work/src -B /work/build\n",
             }
@@ -4373,10 +4376,19 @@ endif
                   fi
                   return 0
                 fi
+                if [[ -n "${FAKE_PLAIN_RC:-}" && "${FAKE_PLAIN_RC}" != "0" ]]; then
+                  cat "$FAKE_PLAN_PLAIN"
+                  return "$FAKE_PLAIN_RC"
+                fi
                 cat "$FAKE_PLAN_PLAIN"
                 return 0
               }
               reset_hot_targets_for_pgo || exit 11
+              echo "ACTIVE_TARGETS=${PGO_ACTIVE_TARGETS[*]}"
+              [[ "${PGO_ACTIVE_TARGETS[*]}" == "x265-10bit-lib x265-12bit-lib x265-8+10+12bit vmaf libplacebo ffmpeg mpv" ]] || exit 28
+              for _t in "${PGO_ACTIVE_TARGETS[@]}"; do
+                [[ "$_t" != "x265-8+10bit" && "$_t" != "x265-10bit" ]] || exit 28
+              done
               echo RESET_OK
               export FAKE_PLAN_V="$TEST_ROOT/good_v.txt"
               export FAKE_PLAN_V_AFTER="$TEST_ROOT/good_v.txt"
@@ -4425,6 +4437,36 @@ endif
               cat "$TEST_ROOT/out-regen-bad.txt"
               grep -q "still requires CMake regeneration" "$TEST_ROOT/out-regen-bad.txt" || exit 27
               grep -q "Re-running CMake" "$TEST_ROOT/out-regen-bad.txt" || exit 27
+              for _u in x265-8+10bit x265-10bit; do
+                mkdir -p "$TEST_BUILD/packages/${_u}-prefix/src/${_u}-build" \
+                         "$TEST_BUILD/packages/${_u}-prefix/src/${_u}-stamp" \
+                         "$TEST_BUILD/packages/${_u}-prefix/tmp"
+                : > "$TEST_BUILD/packages/${_u}-prefix/src/${_u}-stamp/${_u}-custominfo.txt"
+                : > "$TEST_BUILD/packages/${_u}-prefix/tmp/${_u}-mkdirs.cmake"
+                : > "$TEST_BUILD/packages/${_u}-prefix/tmp/${_u}-cfgcmd.txt"
+              done
+              PGO_ACTIVE_TARGETS=()
+              resolve_pgo_active_targets
+              echo "SKELETON_ACTIVE_TARGETS=${PGO_ACTIVE_TARGETS[*]}"
+              [[ "${PGO_ACTIVE_TARGETS[*]}" == "x265-10bit-lib x265-12bit-lib x265-8+10+12bit vmaf libplacebo ffmpeg mpv" ]] || exit 29
+              export FAKE_PLAN_V="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/good_plain.txt"
+              export FAKE_PLAIN_RC=0
+              if ! verify_pgo_ninja_plan >"$TEST_ROOT/out-skeleton.txt" 2>&1; then cat "$TEST_ROOT/out-skeleton.txt"; exit 30; fi
+              cat "$TEST_ROOT/out-skeleton.txt"
+              echo SKELETON_VERIFY_OK
+              export FAKE_PLAN_V="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_V_AFTER="$TEST_ROOT/good_v.txt"
+              export FAKE_PLAN_PLAIN="$TEST_ROOT/nowork.txt"
+              export FAKE_PLAIN_RC=7
+              PGO_FAIL_REASON=""
+              if verify_pgo_ninja_plan >"$TEST_ROOT/out-plain-fail.txt" 2>&1; then echo UNEXPECTED_OK_PLAIN_FAIL; exit 31; fi
+              cat "$TEST_ROOT/out-plain-fail.txt"
+              grep -q "non-verbose companion" "$TEST_ROOT/out-plain-fail.txt" || exit 32
+              grep -q "EXPLAIN-MARKER" "$TEST_ROOT/out-plain-fail.txt" || exit 33
+              [[ "$PGO_FAIL_REASON" == *"ninja -n mpv exit 7"* ]] || exit 34
+              export FAKE_PLAIN_RC=0
               echo ALL_VERIFY_OK
               """
             res = subprocess.run(
@@ -4443,6 +4485,19 @@ endif
             self.assertIn("RESET_OK", res.stdout)
             self.assertIn("ALL_VERIFY_OK", res.stdout)
             self.assertIn("Verified Ninja Pass 1 plan", res.stdout)
+            expected_active = "x265-10bit-lib x265-12bit-lib x265-8+10+12bit vmaf libplacebo ffmpeg mpv"
+            self.assertIn(f"ACTIVE_TARGETS={expected_active}", res.stdout)
+            self.assertIn(f"SKELETON_ACTIVE_TARGETS={expected_active}", res.stdout)
+            self.assertIn("SKELETON_VERIFY_OK", res.stdout)
+            active_lines = [
+                ln for ln in res.stdout.splitlines()
+                if ln.startswith(("ACTIVE_TARGETS=", "SKELETON_ACTIVE_TARGETS="))
+            ]
+            self.assertEqual(len(active_lines), 2, res.stdout)
+            for unused in unused_x265:
+                for line in active_lines:
+                    self.assertNotIn(unused, line.split("=", 1)[1].split())
+                self.assertFalse((bdir / "packages" / "CMakeFiles" / f"{unused}-complete").exists(), unused)
             self.assertTrue((root / "refresh-count").is_file())
             self.assertEqual(
                 (prefix / "ccache" / "ccache.conf").read_text(encoding="utf-8"),
