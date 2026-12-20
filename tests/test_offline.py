@@ -4039,15 +4039,37 @@ endif
             desc_plan = subprocess.run(
                 [sys.executable, str(plan_script), *hot_targets_args],
                 input=(
-                    "[1/3] Performing configure step for 'ffmpeg'\n"
-                    "[2/3] Performing build step for 'mpv'\n"
-                    "[3/3] Completed 'libplacebo'\n"
+                    "[1/4] Performing patch step for 'ffmpeg'\n"
+                    "[2/4] Performing configure step for 'ffmpeg'\n"
+                    "[3/4] Performing build step for 'mpv'\n"
+                    "[4/4] Completed 'libplacebo'\n"
                 ),
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(desc_plan.returncode, 0, desc_plan.stdout + desc_plan.stderr)
             self.assertIn("packages=ffmpeg,libplacebo,mpv", desc_plan.stdout)
+
+            patch_stamp_plan = subprocess.run(
+                [sys.executable, str(plan_script), *hot_targets_args, "--required", "ffmpeg"],
+                input=(
+                    "[1/2] Performing patch step for 'ffmpeg'\n"
+                    "[2/2] cmake -E touch /work/build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-patch\n"
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(patch_stamp_plan.returncode, 0, patch_stamp_plan.stdout + patch_stamp_plan.stderr)
+            self.assertIn("packages=ffmpeg", patch_stamp_plan.stdout)
+
+            bad_patch_plan = subprocess.run(
+                [sys.executable, str(plan_script), *hot_targets_args],
+                input="[1/1] Performing patch step for 'xz'\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_patch_plan.returncode, 0)
+            self.assertIn("xz", bad_patch_plan.stderr)
 
             missing_req_plan = subprocess.run(
                 [sys.executable, str(plan_script), *hot_targets_args, "--required", "ffmpeg", "mpv", "vmaf"],
@@ -4121,7 +4143,7 @@ endif
                         for step in (
                             "mkdir", "download", "update", "write-head",
                             "patch", "force-meson-configure", "configure",
-                            "build", "install", "postremovebuild", "delete-dir", "done",
+                            "build", "install", "postremovebuild", "removebuild", "delete-dir", "done",
                             "remove-build", "delete-build", "strip", "strip-binary",
                             "copy-binary", "move", "copy-package-dir",
                         ):
@@ -4209,9 +4231,9 @@ endif
                         self.assertTrue(bsub.is_dir(), f"{hot}-build dir must be recreated empty")
                         self.assertEqual(list(bsub.iterdir()), [], f"{hot}-build dir must be empty")
                         self.assertFalse((bdir / "packages" / "CMakeFiles" / f"{hot}-complete").exists(), f"{hot}-complete")
-                        for deleted_step in ("configure", "build", "install", "postremovebuild", "delete-dir", "done", "remove-build", "delete-build", "strip", "strip-binary", "copy-binary", "move", "copy-package-dir"):
+                        for deleted_step in ("patch", "configure", "build", "install", "postremovebuild", "removebuild", "delete-dir", "done", "remove-build", "delete-build", "strip", "strip-binary", "copy-binary", "move", "copy-package-dir"):
                             self.assertFalse((sdir / f"{hot}-{deleted_step}").exists(), f"{hot}-{deleted_step}")
-                        for kept_step in ("mkdir", "download", "update", "write-head", "patch", "force-meson-configure"):
+                        for kept_step in ("mkdir", "download", "update", "write-head", "force-meson-configure"):
                             self.assertTrue((sdir / f"{hot}-{kept_step}").is_file(), f"{hot}-{kept_step}")
                         for kept_file in (f"{hot}-keep.cmake", f"{hot}-build.log", f"{hot}-notes.txt", "HEAD"):
                             self.assertTrue((sdir / kept_file).is_file(), f"{hot}/{kept_file}")
@@ -4231,10 +4253,63 @@ endif
         self.assertIn("verify_pgo_ninja_plan", pgo_func_seg)
         self.assertIn('CI_PGO_CLANG_FLAGS="-fprofile-generate"', pgo_func_seg)
         self.assertIn('CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB"', pgo_func_seg)
+        ordered_calls = [
+            "reset_hot_targets_for_pgo",
+            "verify_pgo_ninja_plan",
+            "reapply_pgo_hot_target_patch ffmpeg",
+            "verify_pgo_ffmpeg_patch",
+            "reapply_pgo_hot_target_patch mpv",
+            'patch_mpv_com_no_profile "$mpv_meson"',
+            """grep -Fq -- '-fno-profile-generate' "$mpv_meson\"""",
+        ]
+        positions = [pgo_func_seg.index(needle) for needle in ordered_calls]
+        self.assertEqual(positions, sorted(positions), f"Out-of-order calls in run_pgo_pass1_export: {list(zip(ordered_calls, positions))}")
+        self.assertIn("awk '/^FAILED:/ { print $2; exit }'", pgo_func_seg)
+        self.assertIn("Pass 1 instrumented build failed at ${failed_target}", pgo_func_seg)
         self.assertIn("PGO_ACTIVE_TARGETS", build_ci)
         self.assertIn('FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate"', build_ci)
         self.assertIn('PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="', build_ci)
         self.assertIn('"reason": reason', build_ci)
+        self.assertIn("extract_pgo_error_tail", build_ci)
+        self.assertIn("PGO_FAIL_ERROR_TAIL", build_ci)
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("pgo-status-<arch>.json", readme_txt)
+        self.assertIn("error_tail", readme_txt)
+        pgo_status_py = extract_heredoc("<<'PGO_FAIL_STATUS'\n", "PGO_FAIL_STATUS")
+        with tempfile.TemporaryDirectory() as tmp:
+            status_script = Path(tmp) / "write_pgo_status.py"
+            status_script.write_text(pgo_status_py, encoding="utf-8", newline="\n")
+            base_env = {k: v for k, v in os.environ.items() if k != "PGO_FAIL_ERROR_TAIL"}
+
+            out_no_tail = Path(tmp) / "pgo-status-plain.json"
+            r_plain = subprocess.run(
+                [sys.executable, str(status_script), str(out_no_tail), "x86-64-v3", "preflight failed"],
+                capture_output=True,
+                text=True,
+                env=base_env,
+            )
+            self.assertEqual(r_plain.returncode, 0, r_plain.stdout + r_plain.stderr)
+            plain_data = json.loads(out_no_tail.read_text(encoding="utf-8"))
+            self.assertEqual(
+                plain_data,
+                {"arch": "x86-64-v3", "status": "failed", "reason": "preflight failed"},
+            )
+            self.assertNotIn("error_tail", plain_data)
+
+            out_with_tail = Path(tmp) / "pgo-status-tail.json"
+            noisy_lines = [f"err line {i}" for i in range(1, 36)] + ["", "   "]
+            r_tail = subprocess.run(
+                [sys.executable, str(status_script), str(out_with_tail), "x86-64", "Pass 1 instrumented build failed at ffmpeg-configure"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "PGO_FAIL_ERROR_TAIL": "\n".join(noisy_lines)},
+            )
+            self.assertEqual(r_tail.returncode, 0, r_tail.stdout + r_tail.stderr)
+            tail_data = json.loads(out_with_tail.read_text(encoding="utf-8"))
+            self.assertEqual(tail_data["arch"], "x86-64")
+            self.assertEqual(tail_data["status"], "failed")
+            self.assertEqual(tail_data["reason"], "Pass 1 instrumented build failed at ffmpeg-configure")
+            self.assertEqual(tail_data["error_tail"], [f"err line {i}" for i in range(6, 36)])
         self.assertIn("Re-running CMake", build_ci)
         self.assertIn("--regenerate-during-build", build_ci)
 
@@ -4281,11 +4356,11 @@ endif
             "vmaf", "libplacebo", "ffmpeg", "mpv",
         )
         unused_x265 = ("x265-8+10bit", "x265-10bit")
-        kept_steps = ("mkdir", "download", "update", "write-head", "patch", "force-meson-configure")
+        kept_steps = ("mkdir", "download", "update", "write-head", "force-meson-configure")
         deleted_steps = (
-            "configure", "build", "install", "done", "remove-build", "delete-build",
+            "patch", "configure", "build", "install", "done", "remove-build", "delete-build",
             "strip", "strip-binary", "copy-binary", "move", "copy-package-dir",
-            "postremovebuild", "delete-dir",
+            "postremovebuild", "removebuild", "delete-dir",
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -4325,7 +4400,12 @@ endif
             good_v = stamp_plan(good_v_names) + "[7/7] cmake -E touch /work/build/packages/CMakeFiles/mpv-complete\n"
             plans = {
                 "good_v.txt": good_v,
-                "good_plain.txt": "[1/2] Performing build step for 'vmaf'\n[2/2] Completed 'mpv'\n",
+                "good_plain.txt": (
+                    "[1/4] Performing patch step for 'ffmpeg'\n"
+                    "[2/4] cmake -E touch /work/build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-patch\n"
+                    "[3/4] Performing build step for 'vmaf'\n"
+                    "[4/4] Completed 'mpv'\n"
+                ),
                 "empty.txt": "",
                 "nowork.txt": "ninja: no work to do.\n",
                 "bad_xz.txt": good_v + "[8/8] cmake -E touch /work/build/packages/xz-prefix/src/xz-stamp/xz-configure\n",
@@ -4518,6 +4598,378 @@ endif
                     self.assertTrue((sdir / kept_file).is_file(), f"{pkg}/{kept_file}")
             self.assertTrue((bdir / "packages" / "xz-prefix" / "src" / "xz-build" / "stale.o").is_file())
             self.assertTrue((bdir / "packages" / "CMakeFiles" / "xz-complete").is_file())
+
+    def test_pgo_prepatch_order_and_ffmpeg_failfast(self) -> None:
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        if bash_bin is None:
+            self.skipTest("PGO pre-patch bash test requires a bash runtime")
+        bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        if bash_probe.returncode != 0:
+            self.skipTest("PGO pre-patch bash test requires a working bash runtime")
+
+        clean_meson = (
+            "mpv = executable('mpv', main_fn_source, install: true)\n"
+            "executable('mpv', wrapper_sources, c_args: ['-municode', '-Os'],\n"
+            "           link_args: ['-municode', '-nostartfiles', '-nodefaultlibs'],\n"
+            "           name_suffix: 'com', install: true)\n"
+        )
+        polluted_meson = clean_meson.replace("'-municode', '-Os'", "'-municode', '-Os', '-fno-profile-generate'")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "build"
+            src_dir = root / "src"
+            mpv_src = src_dir / "mpv"
+            ffmpeg_src = src_dir / "ffmpeg"
+            (bdir / "packages" / "mpv-prefix" / "src" / "mpv-stamp").mkdir(parents=True)
+            (bdir / "packages" / "ffmpeg-prefix" / "src" / "ffmpeg-stamp").mkdir(parents=True)
+            (bdir / "build.ninja").write_text("# dummy build.ninja\n", encoding="utf-8", newline="\n")
+            mpv_src.mkdir(parents=True)
+            ffmpeg_src.mkdir(parents=True)
+            (mpv_src / "meson.build").write_text(polluted_meson, encoding="utf-8", newline="\n")
+            (root / "clean_meson.build").write_text(clean_meson, encoding="utf-8", newline="\n")
+            (ffmpeg_src / "configure").write_text("#!/bin/sh\necho base\n", encoding="utf-8", newline="\n")
+            (root / "sample_ninja.log").write_text(
+                "[1/5] Performing build step for 'vmaf'\n"
+                "FAILED: packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure /work/build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure\n"
+                "ninja: build stopped: subcommand failed.\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            runner = root / "mpv_patch_runner.sh"
+            runner.write_text(
+                '#!/usr/bin/env bash\n'
+                'set -euo pipefail\n'
+                'cp -f "$CLEAN_MESON" "$MPV_SRC/meson.build"\n'
+                'python3 "$TEST_REPO/overlays/apply_overlay.py" --patch-mpv-com-cfg "$MPV_SRC"\n'
+                'touch "$TEST_BUILD/packages/mpv-prefix/src/mpv-stamp/mpv-patch"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            bash_test = r"""
+              set -e
+              if command -v cygpath >/dev/null 2>&1; then
+                TEST_REPO="$(cygpath -u "$TEST_REPO")"
+                TEST_BUILD="$(cygpath -u "$TEST_BUILD")"
+                TEST_SRC="$(cygpath -u "$TEST_SRC")"
+                TEST_ROOT="$(cygpath -u "$TEST_ROOT")"
+              fi
+              chmod +x "$TEST_ROOT/mpv_patch_runner.sh"
+              source "$TEST_REPO/scripts/build-ci.sh"
+              BUILD_DIR="$TEST_BUILD"
+              SRC_DIR="$TEST_SRC"
+              export TEST_REPO TEST_BUILD
+              export CLEAN_MESON="$TEST_ROOT/clean_meson.build"
+              export MPV_SRC="$TEST_SRC/mpv"
+              export FAKE_MODE="ok"
+              export FAKE_CMD=""
+              ninja() {
+                local _args=" $* "
+                if [[ "$_args" == *" -t query "* ]]; then
+                  if [[ "$FAKE_MODE" == "missing" ]]; then
+                    echo "unknown target"
+                    return 1
+                  fi
+                  echo "target: ok"
+                  return 0
+                fi
+                if [[ "$_args" == *" -t commands -s "* ]]; then
+                  printf '%s\n' "$FAKE_CMD"
+                  return 0
+                fi
+                return 1
+              }
+
+              # 1. Pre-apply mpv-patch (which resets meson.build + applies CFG fix),
+              #    then run patch_mpv_com_no_profile so both fixes coexist and stamp exists.
+              FAKE_CMD="$TEST_ROOT/mpv_patch_runner.sh"
+              PGO_FAIL_REASON=""
+              reapply_pgo_hot_target_patch mpv || exit 11
+              [[ -f "$BUILD_DIR/packages/mpv-prefix/src/mpv-stamp/mpv-patch" ]] || exit 12
+              patch_mpv_com_no_profile "$MPV_SRC/meson.build" || exit 13
+              grep -Fq -- '-Wl,-u,_load_config_used' "$MPV_SRC/meson.build" || exit 14
+              grep -Fq -- '-fno-profile-generate' "$MPV_SRC/meson.build" || exit 15
+              echo MPV_ORDER_OK
+
+              # 2. Negative guards for reapply_pgo_hot_target_patch
+              MARKER="$TEST_ROOT/should-not-run"
+              rm -f "$MARKER"
+              FAKE_MODE="missing"
+              PGO_FAIL_REASON=""
+              if reapply_pgo_hot_target_patch ffmpeg >/dev/null 2>&1; then exit 16; fi
+              [[ "$PGO_FAIL_REASON" == *"target missing in build.ninja"* ]] || exit 17
+
+              FAKE_MODE="ok"
+              FAKE_CMD="$(printf 'touch "%s"\necho second' "$MARKER")"
+              PGO_FAIL_REASON=""
+              if reapply_pgo_hot_target_patch ffmpeg >/dev/null 2>&1; then exit 18; fi
+              [[ ! -e "$MARKER" ]] || exit 19
+              [[ "$PGO_FAIL_REASON" == *"unexpected multi-step command"* ]] || exit 20
+
+              FAKE_CMD="touch \"$MARKER\" && cmake -E touch packages/xz-prefix/src/xz-stamp/xz-patch"
+              PGO_FAIL_REASON=""
+              if reapply_pgo_hot_target_patch ffmpeg >/dev/null 2>&1; then exit 21; fi
+              [[ ! -e "$MARKER" ]] || exit 22
+              [[ "$PGO_FAIL_REASON" == *"unexpected packages (xz)"* ]] || exit 23
+
+              FAKE_CMD="touch \"$MARKER\" && cmake --regenerate-during-build"
+              PGO_FAIL_REASON=""
+              if reapply_pgo_hot_target_patch ffmpeg >/dev/null 2>&1; then exit 24; fi
+              [[ ! -e "$MARKER" ]] || exit 25
+              [[ "$PGO_FAIL_REASON" == *"requires CMake regeneration"* ]] || exit 26
+              echo PATCH_GUARDS_OK
+
+              # 3. Fail-fast verify_pgo_ffmpeg_patch checks
+              CFG_IMPL="$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure--impl.cmake"
+              echo 'set(cmd --enable-libvvdec)' > "$CFG_IMPL"
+              PGO_FAIL_REASON=""
+              if verify_pgo_ffmpeg_patch >/dev/null 2>&1; then exit 27; fi
+              [[ "$PGO_FAIL_REASON" == "ffmpeg-patch verification failed: --enable-libvvdec missing from configure" ]] || exit 28
+              echo '  --enable-libvvdec enable vvdec' >> "$SRC_DIR/ffmpeg/configure"
+              PGO_FAIL_REASON=""
+              verify_pgo_ffmpeg_patch || exit 29
+              echo 'set(cmd --enable-gpl)' > "$CFG_IMPL"
+              echo '#!/bin/sh' > "$SRC_DIR/ffmpeg/configure"
+              verify_pgo_ffmpeg_patch || exit 30
+              echo FFMPEG_FAILFAST_OK
+
+              # 4. FAILED: target extraction matches Ninja log format
+              ft="$(awk '/^FAILED:/ { print $2; exit }' "$TEST_ROOT/sample_ninja.log")"
+              [[ "$ft" == "packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure" ]] || exit 31
+              echo FAILED_TARGET_OK
+
+              # 5. extract_pgo_error_tail & failing patch error_tail capture
+              DUMP_SAMPLE="$(printf '%s\n' \
+                '--- [FAILED TARGET] Tail of /work/ffmpeg-configure-out.log ---' \
+                'Unknown option "--enable-libvvdec".' \
+                'See /work/src/ffmpeg/configure --help for available options.' \
+                '--- [FAILED TARGET] Tail of /work/ffmpeg-configure-err.log ---' \
+                'Command failed (1)')"
+              tail_sec="$(extract_pgo_error_tail "$DUMP_SAMPLE" "$TEST_ROOT/sample_ninja.log")"
+              [[ "$tail_sec" == *"--- [FAILED TARGET] Tail of /work/ffmpeg-configure-out.log ---"* ]] || exit 32
+              [[ "$tail_sec" == *'Unknown option "--enable-libvvdec".'* ]] || exit 33
+              [[ "$tail_sec" == *"Command failed (1)"* ]] || exit 34
+
+              tail_fb="$(extract_pgo_error_tail "" "$TEST_ROOT/sample_ninja.log")"
+              [[ "$tail_fb" == *"FAILED: packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure"* ]] || exit 35
+
+              FAKE_MODE="ok"
+              FAKE_CMD='echo BOOM_PATCH_ERROR_LINE >&2; exit 1'
+              PGO_FAIL_REASON=""
+              PGO_FAIL_ERROR_TAIL=""
+              if reapply_pgo_hot_target_patch ffmpeg >/dev/null 2>&1; then exit 36; fi
+              [[ "$PGO_FAIL_REASON" == "ffmpeg-patch failed before Pass 1 build" ]] || exit 37
+              [[ "$PGO_FAIL_ERROR_TAIL" == *"BOOM_PATCH_ERROR_LINE"* ]] || exit 38
+              echo ERROR_TAIL_OK
+            """
+            res = subprocess.run(
+                [bash_bin, "-c", bash_test],
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "TEST_REPO": str(REPO_ROOT),
+                    "TEST_BUILD": str(bdir),
+                    "TEST_SRC": str(src_dir),
+                    "TEST_ROOT": str(root),
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            for token in ("MPV_ORDER_OK", "PATCH_GUARDS_OK", "FFMPEG_FAILFAST_OK", "FAILED_TARGET_OK", "ERROR_TAIL_OK"):
+                self.assertIn(token, res.stdout)
+
+    def test_compat_patch_reapply_after_reset_head_with_untracked_files(self) -> None:
+        import contextlib
+        import io
+
+        sys.path.insert(0, str(REPO_ROOT / "overlays"))
+        import apply_compat_fixes  # type: ignore
+
+        git_bin = shutil.which("git")
+        if git_bin is None:
+            self.skipTest("git is required for patch idempotency test")
+
+        # Sub-test 5A: REAL overlays/patches/v9-libvvdec.patch applied -> reset --hard (leaving untracked libvvdec.c) -> re-applied via git apply
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ffmpeg"
+            (repo / "libavcodec").mkdir(parents=True)
+
+            def build_padded(hunks: list[tuple[int, list[str]]], total: int) -> str:
+                lines = [f"/* pad {i} */" for i in range(1, total + 1)]
+                for start_line, body in hunks:
+                    for offset, text in enumerate(body):
+                        lines[start_line - 1 + offset] = text
+                return "\n".join(lines) + "\n"
+
+            configure_txt = build_padded(
+                [
+                    (296, [
+                        "External library support:",
+                        "                           native implementation exists [no]",
+                        "  --enable-libvpx          enable VP8 and VP9 de/encoding via libvpx [no]",
+                        "  --enable-libvvenc        enable H.266/VVC encoding via vvenc [no]",
+                        "  --enable-libwebp         enable WebP encoding via libwebp [no]",
+                        "  --enable-libx264         enable H.264 encoding via x264 [no]",
+                        "  --enable-libx265         enable HEVC encoding via x265 [no]",
+                    ]),
+                    (2139, [
+                        "    libvorbis",
+                        "    libvpx",
+                        "    libvvenc",
+                        "    libwebp",
+                        "    libxevd",
+                        "    libxevdb",
+                    ]),
+                    (3881, [
+                        'libvpx_vp8_encoder_deps="libvpx"',
+                        'libvpx_vp9_decoder_deps="libvpx"',
+                        'libvpx_vp9_encoder_deps="libvpx"',
+                        'libvvenc_encoder_deps="libvvenc"',
+                        'libwebp_encoder_deps="libwebp"',
+                        'libwebp_anim_encoder_deps="libwebp"',
+                        'libx262_encoder_deps="libx262"',
+                    ]),
+                    (7484, [
+                        "}",
+                        "",
+                        'enabled libvvenc          && require_pkg_config libvvenc "libvvenc >= 1.6.1" "vvenc/vvenc.h" vvenc_get_version',
+                        "enabled libwebp           && {",
+                        "    enabled libwebp_encoder      && require_pkg_config libwebp \"libwebp >= 0.2.0\" webp/encode.h WebPGetEncoderVersion",
+                        "    enabled libwebp_anim_encoder && check_pkg_config libwebp_anim_encoder \"libwebpmux >= 0.4.0\" webp/mux.h WebPAnimEncoderOptionsInit; }",
+                    ]),
+                ],
+                total=7495,
+            )
+            makefile_txt = build_padded(
+                [(1216, [
+                    "OBJS-$(CONFIG_LIBVPX_VP8_ENCODER)         += libvpxenc.o",
+                    "OBJS-$(CONFIG_LIBVPX_VP9_DECODER)         += libvpxdec.o",
+                    "OBJS-$(CONFIG_LIBVPX_VP9_ENCODER)         += libvpxenc.o",
+                    "OBJS-$(CONFIG_LIBVVENC_ENCODER)           += libvvenc.o",
+                    "OBJS-$(CONFIG_LIBWEBP_ENCODER)            += libwebpenc_common.o libwebpenc.o",
+                    "OBJS-$(CONFIG_LIBWEBP_ANIM_ENCODER)       += libwebpenc_common.o libwebpenc_animencoder.o",
+                    "OBJS-$(CONFIG_LIBX262_ENCODER)            += libx264.o",
+                ])],
+                total=1226,
+            )
+            allcodecs_txt = build_padded(
+                [(814, [
+                    "extern const FFCodec ff_libvpx_vp8_decoder;",
+                    "extern const FFCodec ff_libvpx_vp9_encoder;",
+                    "extern const FFCodec ff_libvpx_vp9_decoder;",
+                    "extern const FFCodec ff_libvvenc_encoder;",
+                    "/* preferred over libwebp */",
+                    "extern const FFCodec ff_libwebp_anim_encoder;",
+                    "extern const FFCodec ff_libwebp_encoder;",
+                ])],
+                total=824,
+            )
+            (repo / "configure").write_text(configure_txt, encoding="utf-8", newline="\n")
+            (repo / "libavcodec" / "Makefile").write_text(makefile_txt, encoding="utf-8", newline="\n")
+            (repo / "libavcodec" / "allcodecs.c").write_text(allcodecs_txt, encoding="utf-8", newline="\n")
+
+            subprocess.run([git_bin, "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "config", "user.email", "test@local"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "add", "."], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                apply_compat_fixes.patch_ffmpeg_vvdec(repo)
+            self.assertIn("via git apply", buf1.getvalue())
+            self.assertIn("--enable-libvvdec", (repo / "configure").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "libavcodec" / "libvvdec.c").is_file())
+
+            # Idempotent while already applied
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                apply_compat_fixes.patch_ffmpeg_vvdec(repo)
+            self.assertIn("already applied", buf2.getvalue())
+
+            # Simulate reset_head.sh (git reset --hard without git clean -fd)
+            subprocess.run([git_bin, "-C", str(repo), "reset", "--hard", "HEAD", "-q"], check=True)
+            self.assertNotIn("libvvdec", (repo / "configure").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "libavcodec" / "libvvdec.c").is_file())
+
+            # Must cleanly re-apply via git apply despite leftover untracked libavcodec/libvvdec.c
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                apply_compat_fixes.patch_ffmpeg_vvdec(repo)
+            self.assertIn("via git apply", buf3.getvalue())
+            self.assertIn("--enable-libvvdec", (repo / "configure").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "libavcodec" / "libvvdec.c").is_file())
+
+        # Sub-test 5B: overlays/safe_git_patch.sh re-applies patch adding a new file even when untracked remnant exists
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        if bash_bin is None:
+            self.skipTest("safe_git_patch bash test requires a bash runtime")
+        bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+        if bash_probe.returncode != 0:
+            self.skipTest("safe_git_patch bash test requires a working bash runtime")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo"
+            patch_dir = root / "patches"
+            repo.mkdir()
+            patch_dir.mkdir()
+            (repo / "foo.txt").write_text("line1\nline2\n", encoding="utf-8", newline="\n")
+            subprocess.run([git_bin, "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "config", "user.email", "test@local"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "add", "."], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output([git_bin, "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            (repo / "foo.txt").write_text("line1\nline2 patched\n", encoding="utf-8", newline="\n")
+            (repo / "new_helper.c").write_text("int helper(void) { return 42; }\n", encoding="utf-8", newline="\n")
+            subprocess.run([git_bin, "-C", str(repo), "add", "."], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "add helper"], check=True)
+            patch_content = subprocess.check_output(
+                [git_bin, "-C", str(repo), "format-patch", "-1", "--stdout", "HEAD"],
+                text=True,
+            )
+            patch_file = patch_dir / "demo-0001-add-file.patch"
+            patch_file.write_text(patch_content, encoding="utf-8", newline="\n")
+
+            # Reset to base, apply via git apply (leaving new_helper.c untracked), then reset --hard (simulating reset_head.sh)
+            subprocess.run([git_bin, "-C", str(repo), "reset", "--hard", base_sha, "-q"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "clean", "-fdq"], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "apply", "--whitespace=fix", str(patch_file)], check=True)
+            subprocess.run([git_bin, "-C", str(repo), "reset", "--hard", "HEAD", "-q"], check=True)
+            self.assertNotIn("patched", (repo / "foo.txt").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "new_helper.c").is_file())
+
+            run_safe = r"""
+              set -e
+              if command -v cygpath >/dev/null 2>&1; then
+                TEST_REPO="$(cygpath -u "$TEST_REPO")"
+                DEMO_SRC="$(cygpath -u "$DEMO_SRC")"
+                PATCH_DIR="$(cygpath -u "$PATCH_DIR")"
+              fi
+              bash "$TEST_REPO/overlays/safe_git_patch.sh" "$DEMO_SRC" "$PATCH_DIR" demo
+              bash "$TEST_REPO/overlays/safe_git_patch.sh" "$DEMO_SRC" "$PATCH_DIR" demo
+            """
+            env = {**os.environ, "TEST_REPO": str(REPO_ROOT), "DEMO_SRC": str(repo), "PATCH_DIR": str(patch_dir)}
+            r1 = subprocess.run([bash_bin, "-c", run_safe], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("patched", (repo / "foo.txt").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "new_helper.c").is_file())
+            self.assertIn("Already applied in HEAD", r1.stdout)
+
+            # Reset back to initial commit (leaving untracked new_helper.c) and re-run once more
+            subprocess.run([git_bin, "-C", str(repo), "reset", "--hard", base_sha, "-q"], check=True)
+            (repo / "new_helper.c").write_text("stale untracked\n", encoding="utf-8", newline="\n")
+            r2 = subprocess.run([bash_bin, "-c", run_safe], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("patched", (repo / "foo.txt").read_text(encoding="utf-8"))
+            self.assertIn("return 42;", (repo / "new_helper.c").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

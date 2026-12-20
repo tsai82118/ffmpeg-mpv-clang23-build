@@ -14,6 +14,20 @@ fi
 git -C "$SRC_DIR" am --abort >/dev/null 2>&1 || true
 rm -rf "$SRC_DIR/.git/rebase-apply"
 
+_clean_untracked_patch_new_files() {
+    local patch_path="$1" nf=""
+    while IFS= read -r nf; do
+        [[ -n "$nf" && "$nf" != /* && "$nf" != *..* ]] || continue
+        if [[ -e "$SRC_DIR/$nf" ]] && ! git -C "$SRC_DIR" ls-files --error-unmatch -- "$nf" >/dev/null 2>&1; then
+            rm -f "$SRC_DIR/$nf"
+        fi
+    done < <(awk '
+        /^--- \/dev\/null$/ { newf=1; next }
+        newf && /^\+\+\+ b\// { sub(/^\+\+\+ b\//, ""); print; newf=0; next }
+        { newf=0 }
+    ' "$patch_path")
+}
+
 for p in "${patches[@]}"; do
     subj="$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$p" | head -n 1)"
     if [[ -n "$subj" ]] && git -C "$SRC_DIR" log -n 10 --format='%s' | grep -Fxq -- "$subj"; then
@@ -26,12 +40,14 @@ for p in "${patches[@]}"; do
         continue
     fi
 
+    _clean_untracked_patch_new_files "$p"
     if git -C "$SRC_DIR" -c user.name="Builder" -c user.email="builder@local" am --3way "$p"; then
         continue
     fi
 
     git -C "$SRC_DIR" am --abort >/dev/null 2>&1 || true
     rm -rf "$SRC_DIR/.git/rebase-apply"
+    _clean_untracked_patch_new_files "$p"
 
     if git -C "$SRC_DIR" apply --whitespace=fix "$p"; then
         echo "[safe_git_patch] Applied via git apply ($PKG): $(basename "$p")"

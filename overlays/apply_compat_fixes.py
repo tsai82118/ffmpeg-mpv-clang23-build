@@ -112,6 +112,35 @@ def fix_gme_pc(install_prefix: Path) -> None:
         print(f"[compat] Normalized {dst_pc} (Libs.private uses {target_cxx_lib})")
 
 
+def _extract_patch_new_files(patch_file: Path) -> list[str]:
+    new_files: list[str] = []
+    saw_dev_null = False
+    for line in patch_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line == "--- /dev/null":
+            saw_dev_null = True
+            continue
+        if saw_dev_null and line.startswith("+++ b/"):
+            rel = line[len("+++ b/"):].strip()
+            if rel and not rel.startswith("/") and ".." not in Path(rel).parts:
+                new_files.append(rel)
+        saw_dev_null = False
+    return new_files
+
+
+def _remove_untracked_patch_new_files(src_dir: Path, relpaths: list[str]) -> None:
+    for rel in relpaths:
+        target = src_dir / rel
+        if not target.exists():
+            continue
+        tracked = subprocess.run(
+            ["git", "-C", str(src_dir), "ls-files", "--error-unmatch", "--", rel],
+            capture_output=True,
+            text=True,
+        )
+        if tracked.returncode != 0:
+            target.unlink()
+
+
 def patch_ffmpeg_vvdec(src_dir: Path) -> None:
     patch_file = SCRIPT_DIR / "patches" / "v9-libvvdec.patch"
     if not patch_file.is_file():
@@ -122,10 +151,29 @@ def patch_ffmpeg_vvdec(src_dir: Path) -> None:
         raise SystemExit(f"Missing patch file: {patch_file}")
 
     cfg = src_dir / "configure"
+    makefile = src_dir / "libavcodec" / "Makefile"
+    allcodecs = src_dir / "libavcodec" / "allcodecs.c"
     dec_c = src_dir / "libavcodec" / "libvvdec.c"
-    if dec_c.is_file() and cfg.is_file() and "libvvdec" in cfg.read_text(encoding="utf-8", errors="replace"):
+
+    rev_check = subprocess.run(
+        ["git", "-C", str(src_dir), "apply", "--reverse", "--check", str(patch_file)],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0 or (
+        dec_c.is_file()
+        and cfg.is_file()
+        and makefile.is_file()
+        and allcodecs.is_file()
+        and "libvvdec" in cfg.read_text(encoding="utf-8", errors="replace")
+        and "libvvdec" in makefile.read_text(encoding="utf-8", errors="replace")
+        and "libvvdec" in allcodecs.read_text(encoding="utf-8", errors="replace")
+    ):
         print("[compat] libvvdec patch already applied to ffmpeg")
         return
+
+    new_files = _extract_patch_new_files(patch_file) or ["libavcodec/libvvdec.c"]
+    _remove_untracked_patch_new_files(src_dir, new_files)
 
     # 優先使用 git apply（原子操作）
     res = subprocess.run(
@@ -139,8 +187,7 @@ def patch_ffmpeg_vvdec(src_dir: Path) -> None:
 
     # 若 FFmpeg master 上下文微調，改用 GNU patch --fuzz=3 容錯套用
     subprocess.run(["git", "-C", str(src_dir), "checkout", "--", "."], check=False)
-    if dec_c.exists():
-        dec_c.unlink()
+    _remove_untracked_patch_new_files(src_dir, new_files)
 
     res2 = subprocess.run(
         ["patch", "-p1", "--fuzz=3", "--batch", "--forward", "-d", str(src_dir), "-i", str(patch_file)],

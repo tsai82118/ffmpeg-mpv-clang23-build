@@ -46,6 +46,7 @@ THINLTO_CACHE_POLICY="${THINLTO_CACHE_POLICY:-cache_size_bytes=8g:prune_interval
 SERIALIZE_LLD_LINKS="${SERIALIZE_LLD_LINKS:-1}"
 EMIT_PGO_PROFDATA="${EMIT_PGO_PROFDATA:-0}"
 PGO_FAIL_REASON="${PGO_FAIL_REASON:-}"
+PGO_FAIL_ERROR_TAIL="${PGO_FAIL_ERROR_TAIL:-}"
 PGO_OUT_DIR="${PGO_OUT_DIR:-}"
 PGO_STEP_TIMEOUT="${PGO_STEP_TIMEOUT:-0}"
 PGO_STRICT="${PGO_STRICT:-0}"
@@ -1105,7 +1106,7 @@ reset_hot_targets_for_pgo() {
                 [[ -f "$stamp_file" ]] || continue
                 base="$(basename "$stamp_file")"
                 case "$base" in
-                    *.cmake|*.log|*.txt|"${pkg}-mkdir"|"${pkg}-download"|"${pkg}-update"|"${pkg}-write-head"|"${pkg}-force-meson-configure"|"${pkg}-patch")
+                    *.cmake|*.log|*.txt|"${pkg}-mkdir"|"${pkg}-download"|"${pkg}-update"|"${pkg}-write-head"|"${pkg}-force-meson-configure")
                         continue
                         ;;
                 esac
@@ -1284,7 +1285,7 @@ complete_pkgs = set(
 )
 performing_pkgs = set(
     m.group(1)
-    for m in re.finditer(r"Performing (?:configure|build|install) step for '([A-Za-z0-9_.+-]+)'", plan_text)
+    for m in re.finditer(r"Performing (?:patch|configure|build|install) step for '([A-Za-z0-9_.+-]+)'", plan_text)
 )
 completed_pkgs = set(
     m.group(1)
@@ -1352,6 +1353,177 @@ VERIFY_PGO_NINJA_PLAN
             PGO_FAIL_REASON="ninja dry-run verification failed"
         fi
         return 1
+    fi
+    return 0
+}
+
+extract_pgo_error_tail() {
+    local dump_text="${1:-}"
+    local fallback_log="${2:-}"
+    PGO_DUMP_TEXT="$dump_text" python3 - "$fallback_log" <<'EXTRACT_PGO_TAIL'
+import os
+from pathlib import Path
+import re
+import sys
+
+dump_text = os.environ.get("PGO_DUMP_TEXT", "").replace("\r\n", "\n").replace("\r", "\n")
+fallback_path = Path(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
+
+header_re = re.compile(r"^--- \[[^\]]+\] Tail of .+ ---$")
+selected: list[str] = []
+
+raw_lines = [ln.rstrip() for ln in dump_text.splitlines() if ln.strip()]
+if raw_lines:
+    sections: list[tuple[str, list[str]]] = []
+    cur_hdr = ""
+    cur_body: list[str] = []
+    for ln in raw_lines:
+        if header_re.match(ln):
+            if cur_hdr:
+                sections.append((cur_hdr, cur_body))
+            cur_hdr = ln
+            cur_body = []
+        elif cur_hdr:
+            cur_body.append(ln)
+    if cur_hdr:
+        sections.append((cur_hdr, cur_body))
+    if sections:
+        for hdr, body in sections[:3]:
+            selected.append(hdr)
+            selected.extend(body[-10:])
+    else:
+        selected = raw_lines[-25:]
+elif fallback_path is not None and fallback_path.is_file():
+    try:
+        fb_lines = [
+            ln.rstrip()
+            for ln in fallback_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip()
+        ]
+    except OSError:
+        fb_lines = []
+    if fb_lines:
+        failed_idx = next((i for i, ln in enumerate(fb_lines) if ln.startswith("FAILED:")), None)
+        selected = fb_lines[failed_idx : failed_idx + 25] if failed_idx is not None else fb_lines[-25:]
+
+capped: list[str] = []
+total_chars = 0
+for ln in selected:
+    if len(capped) >= 30:
+        break
+    trimmed = ln if len(ln) <= 400 else ln[:397] + "..."
+    projected = total_chars + len(trimmed) + (1 if capped else 0)
+    if projected > 4000:
+        remaining = 4000 - total_chars - (1 if capped else 0)
+        if remaining >= 20:
+            capped.append(trimmed[: remaining - 3] + "...")
+        break
+    capped.append(trimmed)
+    total_chars = projected
+
+if capped:
+    print("\n".join(capped))
+EXTRACT_PGO_TAIL
+}
+
+reapply_pgo_hot_target_patch() {
+    local pkg="$1"
+    local patch_stamp="packages/${pkg}-prefix/src/${pkg}-stamp/${pkg}-patch"
+    local query_out="" query_rc=0 patch_cmd="" cmd_rc=0 cmd_lines=0 other_pkgs=""
+    local patch_log="" patch_rc=0 pgo_dump_out=""
+    if [[ -z "${BUILD_DIR:-}" || ! -f "$BUILD_DIR/build.ninja" ]]; then
+        echo "ERROR: reapply_pgo_hot_target_patch requires a configured $BUILD_DIR/build.ninja" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: missing build.ninja"
+        return 2
+    fi
+    query_out="$(ninja -C "$BUILD_DIR" -t query "$patch_stamp" 2>&1)" || query_rc=$?
+    if [[ "$query_rc" -ne 0 ]]; then
+        echo "ERROR: Required Ninja patch target not found for '${pkg}': ${patch_stamp}" >&2
+        printf '%s\n' "$query_out" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: target missing in build.ninja"
+        return 1
+    fi
+    patch_cmd="$(ninja -C "$BUILD_DIR" -t commands -s "$patch_stamp" 2>&1)" || cmd_rc=$?
+    if [[ "$cmd_rc" -ne 0 || -z "$patch_cmd" ]]; then
+        echo "ERROR: Failed to resolve isolated Ninja command for '${patch_stamp}' (exit ${cmd_rc}):" >&2
+        printf '%s\n' "$patch_cmd" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: could not resolve patch command"
+        return 1
+    fi
+    if [[ "$patch_cmd" == *"--regenerate-during-build"* || "$patch_cmd" == *"Re-running CMake"* ]]; then
+        echo "ERROR: '${patch_stamp}' command unexpectedly triggers CMake regeneration:" >&2
+        printf '%s\n' "$patch_cmd" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: stale build.ninja requires CMake regeneration"
+        return 1
+    fi
+    cmd_lines="$(printf '%s\n' "$patch_cmd" | awk 'NF { c++ } END { print c + 0 }')"
+    if [[ "$cmd_lines" -ne 1 ]]; then
+        echo "ERROR: Expected exactly 1 isolated command for '${patch_stamp}', got ${cmd_lines}:" >&2
+        printf '%s\n' "$patch_cmd" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: unexpected multi-step command (${cmd_lines} lines)"
+        return 1
+    fi
+    other_pkgs="$(python3 - "$pkg" "$patch_cmd" <<'CHK_PATCH_CMD'
+import re, sys
+pkg, cmd = sys.argv[1], sys.argv[2]
+found = set(re.findall(r"packages/([A-Za-z0-9_.+-]+)-prefix/src/\1-stamp/", cmd))
+found |= set(re.findall(r"CMakeFiles/([A-Za-z0-9_.+-]+)-complete\b", cmd))
+extra = sorted(p for p in found if p != pkg)
+if extra:
+    print(",".join(extra))
+CHK_PATCH_CMD
+)"
+    if [[ -n "$other_pkgs" ]]; then
+        echo "ERROR: '${patch_stamp}' command unexpectedly references other packages: ${other_pkgs}" >&2
+        printf '%s\n' "$patch_cmd" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: unexpected packages (${other_pkgs})"
+        return 1
+    fi
+    patch_log="$(mktemp "$BUILD_DIR/.pgo-patch-${pkg}.XXXXXX" 2>/dev/null || mktemp 2>/dev/null || true)"
+    echo "  [ci-pgo] Pre-applying '${pkg}' patch step before Pass 1 build..."
+    if [[ -n "$patch_log" ]]; then
+        (cd "$BUILD_DIR" && CCACHE_DISABLE=1 sh -c "$patch_cmd") >"$patch_log" 2>&1 || patch_rc=$?
+        if [[ -s "$patch_log" ]]; then
+            cat "$patch_log"
+        fi
+    else
+        (cd "$BUILD_DIR" && CCACHE_DISABLE=1 sh -c "$patch_cmd") || patch_rc=$?
+    fi
+    if [[ "$patch_rc" -ne 0 ]]; then
+        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" 2>&1 || true)"
+        if [[ -n "$pgo_dump_out" ]]; then
+            printf '%s\n' "$pgo_dump_out"
+        fi
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build"
+        PGO_FAIL_ERROR_TAIL="$(extract_pgo_error_tail "$pgo_dump_out" "$patch_log")"
+        [[ -n "$patch_log" ]] && rm -f "$patch_log"
+        return 1
+    fi
+    [[ -n "$patch_log" ]] && rm -f "$patch_log"
+    if [[ ! -f "$BUILD_DIR/$patch_stamp" ]]; then
+        echo "ERROR: '${pkg}' patch command succeeded without creating stamp: $BUILD_DIR/$patch_stamp" >&2
+        PGO_FAIL_REASON="${pkg}-patch failed before Pass 1 build: missing patch stamp after execution"
+        return 1
+    fi
+    return 0
+}
+
+verify_pgo_ffmpeg_patch() {
+    local ffmpeg_src="" cand="" cfg_impl=""
+    for cand in "${SRC_DIR:-}/ffmpeg" "${BUILD_DIR:-}/packages/ffmpeg-prefix/src/ffmpeg"; do
+        if [[ -n "$cand" && -f "$cand/configure" ]]; then
+            ffmpeg_src="$cand"
+            break
+        fi
+    done
+    cfg_impl="${BUILD_DIR:-}/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure--impl.cmake"
+    if [[ -f "$cfg_impl" ]] && grep -Fq -- '--enable-libvvdec' "$cfg_impl"; then
+        if [[ -z "$ffmpeg_src" ]] || ! grep -Fq -- 'libvvdec' "$ffmpeg_src/configure"; then
+            echo "ERROR: ffmpeg-configure requires --enable-libvvdec, but 'libvvdec' is missing from ${ffmpeg_src:-<missing>}/configure after ffmpeg-patch." >&2
+            PGO_FAIL_REASON="ffmpeg-patch verification failed: --enable-libvvdec missing from configure"
+            return 1
+        fi
+        echo "  [ci-pgo] Verified ffmpeg configure contains libvvdec support"
     fi
     return 0
 }
@@ -1578,7 +1750,7 @@ PGOTEST
 
 run_pgo_pass1_export() {
     local pgo_dir pgo_inst_bin pgo_prof_out pgo_arch_json pgo_stamp mpv_meson
-    local pgo_ninja_log cand_bin active_clang_wrapper
+    local pgo_ninja_log cand_bin active_clang_wrapper failed_target="" pgo_dump_out=""
     local clang_full_ver llvm_commit_meta built_utc desc_rc=0 pgo_train_args=()
 
     if [[ "$LICENSE" != "gpl" ]]; then
@@ -1618,6 +1790,13 @@ run_pgo_pass1_export() {
 
     ensure_pgo_profile_runtime_and_preflight || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="preflight failed"; fi; return 1; }
 
+    reset_hot_targets_for_pgo || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="stamp reset failed"; fi; return 1; }
+    verify_pgo_ninja_plan || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="ninja dry-run verification failed"; fi; return 1; }
+
+    reapply_pgo_hot_target_patch ffmpeg || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="ffmpeg-patch failed before Pass 1 build"; fi; return 1; }
+    verify_pgo_ffmpeg_patch || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="ffmpeg-patch verification failed: --enable-libvvdec missing from configure"; fi; return 1; }
+    reapply_pgo_hot_target_patch mpv || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="mpv-patch failed before Pass 1 build"; fi; return 1; }
+
     mpv_meson=""
     for cand_meson in "$SRC_DIR/mpv/meson.build" "$BUILD_DIR/packages/mpv-prefix/src/mpv/meson.build"; do
         if [[ -f "$cand_meson" ]]; then
@@ -1631,9 +1810,11 @@ run_pgo_pass1_export() {
         return 1
     fi
     patch_mpv_com_no_profile "$mpv_meson" || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="mpv.com patch failed"; fi; return 1; }
-
-    reset_hot_targets_for_pgo || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="stamp reset failed"; fi; return 1; }
-    verify_pgo_ninja_plan || { if [[ -z "${PGO_FAIL_REASON:-}" ]]; then PGO_FAIL_REASON="ninja dry-run verification failed"; fi; return 1; }
+    if ! grep -Fq -- '-fno-profile-generate' "$mpv_meson"; then
+        echo "ERROR: mpv meson.build is missing -fno-profile-generate after patch_mpv_com_no_profile: $mpv_meson" >&2
+        PGO_FAIL_REASON="mpv.com patch verification failed: -fno-profile-generate missing from meson.build"
+        return 1
+    fi
 
     pgo_ninja_log="$WORK_DIR/ninja-${GCC_ARCH}-pgo-gen.log"
     rm -f "$pgo_ninja_log"
@@ -1646,8 +1827,17 @@ run_pgo_pass1_export() {
         CCACHE_DISABLE=1 \
         ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
         stop_ci_heartbeat
-        dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log"
-        PGO_FAIL_REASON="Pass 1 instrumented build failed (see ninja-${GCC_ARCH}-pgo-gen.log)"
+        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log" 2>&1 || true)"
+        if [[ -n "$pgo_dump_out" ]]; then
+            printf '%s\n' "$pgo_dump_out"
+        fi
+        failed_target="$(awk '/^FAILED:/ { print $2; exit }' "$pgo_ninja_log" 2>/dev/null || true)"
+        if [[ -n "$failed_target" ]]; then
+            PGO_FAIL_REASON="Pass 1 instrumented build failed at ${failed_target} (see ninja-${GCC_ARCH}-pgo-gen.log)"
+        else
+            PGO_FAIL_REASON="Pass 1 instrumented build failed (see ninja-${GCC_ARCH}-pgo-gen.log)"
+        fi
+        PGO_FAIL_ERROR_TAIL="$(extract_pgo_error_tail "$pgo_dump_out" "$pgo_ninja_log")"
         return 1
     fi
     stop_ci_heartbeat
@@ -2504,16 +2694,21 @@ ls -lh "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip" "$OUT_DIR/SHA256
 if [[ "$EMIT_PGO_PROFDATA" -eq 1 ]]; then
     log "Running isolated post-packaging PGO Pass 1 training (${GCC_ARCH})"
     PGO_FAIL_REASON=""
+    PGO_FAIL_ERROR_TAIL=""
     if ! run_pgo_pass1_export; then
         PGO_OUT_DIR="${PGO_OUT_DIR:-$OUT_DIR/pgo}"
         mkdir -p "$PGO_OUT_DIR"
         rm -f "$PGO_OUT_DIR/pgo-arch-${GCC_ARCH}.json" "$PGO_OUT_DIR/pgo-clang${CLANG_VER}-${GCC_ARCH}.profdata"
-        python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" "${PGO_FAIL_REASON:-}" <<'PGO_FAIL_STATUS'
-import json, sys
+        PGO_FAIL_ERROR_TAIL="${PGO_FAIL_ERROR_TAIL:-}" python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" "${PGO_FAIL_REASON:-}" <<'PGO_FAIL_STATUS'
+import json, os, sys
 from pathlib import Path
 reason = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "unknown"
+payload = {"arch": sys.argv[2], "status": "failed", "reason": reason}
+error_tail = [ln for ln in os.environ.get("PGO_FAIL_ERROR_TAIL", "").splitlines() if ln.strip()]
+if error_tail:
+    payload["error_tail"] = error_tail[-30:]
 Path(sys.argv[1]).write_text(
-    json.dumps({"arch": sys.argv[2], "status": "failed", "reason": reason}, indent=2) + "\n",
+    json.dumps(payload, indent=2) + "\n",
     encoding="utf-8",
     newline="\n",
 )
