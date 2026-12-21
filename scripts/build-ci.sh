@@ -393,10 +393,12 @@ if ninja_log is not None and ninja_log.is_file():
             continue
         for pkg, step in re.findall(r"(?:^|\s)(?:[^\s]*/)?packages/([^/\s]+)-prefix/src/\1-stamp/([A-Za-z0-9_.+-]+)", ln):
             stamp_dir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
+            pkg_build_dir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
             add_candidate("FAILED TARGET", stamp_dir / f"{step}-out.log")
             add_candidate("FAILED TARGET", stamp_dir / f"{step}-err.log")
-            meson_log = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build" / "meson-logs" / "meson-log.txt"
-            add_candidate("FAILED TARGET", meson_log)
+            add_candidate("FAILED TARGET", pkg_build_dir / "meson-logs" / "meson-log.txt")
+            add_candidate("FAILED TARGET", pkg_build_dir / "ffbuild" / "config.log")
+            add_candidate("FAILED TARGET", pkg_build_dir / "config.log")
 
 # Priority 2: Unfinished step logs where matching stamp file does not exist
 if not selected:
@@ -409,7 +411,11 @@ if not selected:
             continue
         name = p.name
         matched_suffix = next((suf for suf in LOG_SUFFIXES if name.endswith(suf)), None)
-        if matched_suffix is None and name != "meson-log.txt":
+        if (
+            matched_suffix is None
+            and name != "meson-log.txt"
+            and not (name == "config.log" and (p.parent.name == "ffbuild" or p.parent.name.endswith("-build")))
+        ):
             continue
         try:
             mtime = p.stat().st_mtime
@@ -908,6 +914,8 @@ txt = re.sub(
     txt,
 )
 
+txt = re.sub(r'[ \t]+\$_CI_PGO_LD(?=[ \t]*(?:\n|$))', "", txt)
+
 if re.search(r'(?m)^POLICY="[^"]*"$', txt):
     txt = re.sub(r'(?m)^POLICY="[^"]*"$', f'POLICY="{policy}"', txt, count=1)
 elif "--thinlto-cache-policy=" in txt:
@@ -930,14 +938,54 @@ if parts and cache_dir:
 m_prog_pgo = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
 if m_prog_pgo:
     pgo_indent = m_prog_pgo.group(1)
+    cmd_body_pgo = m_prog_pgo.group(2)
+    uses_flags = ("$FLAGS" in cmd_body_pgo) or ("${FLAGS}" in cmd_body_pgo)
+    pgo_assign = (
+        f'{pgo_indent}        FLAGS="${{FLAGS:-}} $_CI_PGO_LD"\n'
+        if uses_flags
+        else ""
+    )
     pgo_block = (
         f"{pgo_indent}# CI_PGO_LLD_BEGIN\n"
-        f'{pgo_indent}if [ "${{CONF:-0}}" != "1" ] && [ -n "${{CI_PGO_LLD_FLAGS:-}}" ]; then\n'
-        f'{pgo_indent}    FLAGS="$FLAGS ${{CI_PGO_LLD_FLAGS}}"\n'
+        f'{pgo_indent}_CI_PGO_LD=""\n'
+        f'{pgo_indent}if [ -n "${{CI_PGO_LLD_FLAGS:-}}" ] && [ "$#" -gt 0 ]; then\n'
+        f"{pgo_indent}    _ci_pgo_ld_ok=1\n"
+        f"{pgo_indent}    _ci_pgo_has_v=0\n"
+        f"{pgo_indent}    _ci_pgo_has_out=0\n"
+        f'{pgo_indent}    for _ci_ld_arg in "$@"; do\n'
+        f'{pgo_indent}        case "$_ci_ld_arg" in\n'
+        f"{pgo_indent}            --version|-version|--help|-help|-r|--relocatable)\n"
+        f"{pgo_indent}                _ci_pgo_ld_ok=0\n"
+        f"{pgo_indent}                break\n"
+        f"{pgo_indent}                ;;\n"
+        f"{pgo_indent}            -v|-V)\n"
+        f"{pgo_indent}                _ci_pgo_has_v=1\n"
+        f"{pgo_indent}                ;;\n"
+        f"{pgo_indent}            -o|-o*|--output|--output=*|@*)\n"
+        f"{pgo_indent}                _ci_pgo_has_out=1\n"
+        f"{pgo_indent}                ;;\n"
+        f"{pgo_indent}        esac\n"
+        f"{pgo_indent}    done\n"
+        f'{pgo_indent}    if [ "$_ci_pgo_has_v" = "1" ] && [ "$_ci_pgo_has_out" = "0" ]; then\n'
+        f"{pgo_indent}        _ci_pgo_ld_ok=0\n"
+        f"{pgo_indent}    fi\n"
+        f'{pgo_indent}    if [ "$_ci_pgo_ld_ok" = "1" ]; then\n'
+        f'{pgo_indent}        _CI_PGO_LD="${{CI_PGO_LLD_FLAGS}}"\n'
+        f"{pgo_assign}"
+        f"{pgo_indent}    fi\n"
         f"{pgo_indent}fi\n"
         f"{pgo_indent}# CI_PGO_LLD_END\n"
     )
-    txt = txt[: m_prog_pgo.start()] + pgo_block + txt[m_prog_pgo.start() :]
+    if uses_flags:
+        txt = txt[: m_prog_pgo.start()] + pgo_block + txt[m_prog_pgo.start() :]
+    else:
+        txt = (
+            txt[: m_prog_pgo.start()]
+            + pgo_block
+            + txt[m_prog_pgo.start() : m_prog_pgo.end()]
+            + " $_CI_PGO_LD"
+            + txt[m_prog_pgo.end() :]
+        )
 
 if lock_file:
     m_prog = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
@@ -1388,9 +1436,10 @@ if raw_lines:
     if cur_hdr:
         sections.append((cur_hdr, cur_body))
     if sections:
-        for hdr, body in sections[:3]:
+        per_sec = 10 if len(sections) <= 3 else 6
+        for hdr, body in sections[:4]:
             selected.append(hdr)
-            selected.extend(body[-10:])
+            selected.extend(body[-per_sec:])
     else:
         selected = raw_lines[-25:]
 elif fallback_path is not None and fallback_path.is_file():
@@ -1670,6 +1719,9 @@ ensure_pgo_profile_runtime_and_preflight() {
                 if [[ -n "$res_dir" && -w "$res_dir" ]]; then
                     mkdir -p "$rt_dir"
                     cp -f "$built_rt" "$rt_lib" || true
+                    if [[ -d "${res_dir}/lib/x86_64-pc-windows-gnu" ]]; then
+                        cp -f "$built_rt" "${res_dir}/lib/x86_64-pc-windows-gnu/libclang_rt.profile.a" || true
+                    fi
                 fi
                 log "PGO: Built profile runtime archive: $PGO_PROFILE_RT_LIB"
             fi
@@ -1727,6 +1779,39 @@ PGOTEST
             PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="
             return 1
         fi
+    fi
+
+    # Verify CONF=1 configure probes can link against already-instrumented static archives
+    # (exact scenario of ffmpeg/configure -> libplacebo.a / libvmaf.a / libx265.a and mpv -> libav*).
+    cat > "$pf_dir/inst_lib.c" <<'PGOLIB'
+int pgo_inst_lib_fn(int x) { return x > 0 ? x * 3 + 1 : 0; }
+PGOLIB
+    cat > "$pf_dir/conf_caller.c" <<'PGOCALLER'
+extern int pgo_inst_lib_fn(int);
+int main(void) { return pgo_inst_lib_fn(1) == 4 ? 0 : 1; }
+PGOCALLER
+    local inst_lto_promote=0
+    if [[ "${FULL_LTO_WRAPPERS_ACTIVE:-0}" -eq 1 ]]; then
+        inst_lto_promote=1
+    fi
+    local ar_bin="$CLANG_ROOT/bin/llvm-ar"
+    [[ -x "$ar_bin" ]] || ar_bin="$CLANG_ROOT/bin/x86_64-w64-mingw32-ar"
+    if ! FULL_LTO_PROMOTE="$inst_lto_promote" CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" \
+            "$CROSS_CLANG" -O2 -mguard=cf -c "$pf_dir/inst_lib.c" -o "$pf_dir/inst_lib.o" \
+        || ! "$ar_bin" rcs "$pf_dir/libinst_pf.a" "$pf_dir/inst_lib.o" \
+        || ! FULL_LTO_PROMOTE=0 CONF=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" \
+            "$CROSS_CLANG" "$pf_dir/conf_caller.c" "$pf_dir/libinst_pf.a" -o "$pf_dir/conf_caller.exe"; then
+        echo "ERROR: PGO preflight CONF=1 link against instrumented static archive failed." >&2
+        rm -rf "$pf_dir"
+        PGO_FAIL_REASON="preflight failed: CONF=1 link against instrumented static archive failed"
+        return 1
+    fi
+    if ! CONF=1 CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" "$CLANG_ROOT/bin/x86_64-w64-mingw32-ld" --version >/dev/null 2>&1 \
+        || ! CONF=1 CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" "$CLANG_ROOT/bin/x86_64-w64-mingw32-ld" -v >/dev/null 2>&1; then
+        echo "ERROR: PGO preflight ld --version/-v failed with CI_PGO_LLD_FLAGS active." >&2
+        rm -rf "$pf_dir"
+        PGO_FAIL_REASON="preflight failed: ld --version/-v broke under CI_PGO_LLD_FLAGS"
+        return 1
     fi
 
     wine_pf="Z:$(echo "$pf_dir" | sed 's|/|\\|g')\\pf-%p.profraw"

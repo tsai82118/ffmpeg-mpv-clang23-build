@@ -3958,8 +3958,34 @@ endif
             self.assertIn('POLICY="cache_size_bytes=8g:prune_interval=1h"', ld_txt)
             self.assertEqual(ld_txt.count("# CI_PGO_LLD_BEGIN"), 1)
             self.assertIn("CI_PGO_LLD_FLAGS", ld_txt)
+            pgo_lld_block = ld_txt.split("# CI_PGO_LLD_BEGIN", 1)[1].split("# CI_PGO_LLD_END", 1)[0]
+            self.assertNotIn("CONF:-0", pgo_lld_block)
             self.assertEqual(ld_txt.count("# CI_LLD_SERIALIZE_BEGIN"), 1)
+            ser_lld_block = ld_txt.split("# CI_LLD_SERIALIZE_BEGIN", 1)[1].split("# CI_LLD_SERIALIZE_END", 1)[0]
+            self.assertIn('if [ "${CONF:-0}" != "1" ]', ser_lld_block)
             self.assertIn('exec flock -x -o -- "$_CI_LLD_LOCK" "$PROG" "$@" $FLAGS', ld_txt)
+
+            mock_ld_noflags = root / "llvm-ld-noflags.in"
+            mock_ld_noflags.write_text(
+                '#!/bin/bash\n'
+                'PROG=@CMAKE_INSTALL_PREFIX@/bin/ld.lld\n'
+                '"$PROG" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            for _ in range(2):
+                res_nf = subprocess.run(
+                    [sys.executable, str(lld_script), str(mock_ld_noflags), "/work/thinlto-cache", "cache_size_bytes=8g:prune_interval=1h", "wrapper", "/work/.lld-link.lock"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_nf.returncode, 0, res_nf.stdout + res_nf.stderr)
+            ld_nf_txt = mock_ld_noflags.read_text(encoding="utf-8")
+            self.assertEqual(ld_nf_txt.count("# CI_PGO_LLD_BEGIN"), 1)
+            self.assertEqual(ld_nf_txt.count(" $_CI_PGO_LD"), 2)
+            self.assertIn('"$PROG" "$@" $_CI_PGO_LD', ld_nf_txt)
+            self.assertIn('exec flock -x -o -- "$_CI_LLD_LOCK" "$PROG" "$@" $_CI_PGO_LD', ld_nf_txt)
+            self.assertNotIn('FLAGS="${FLAGS:-} $_CI_PGO_LD"', ld_nf_txt)
 
             comp_script = root / "patch_comp.py"
             comp_script.write_text(compiler_py, encoding="utf-8", newline="\n")
@@ -4206,7 +4232,23 @@ endif
 
                       out_ld_conf="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" foo.o)"
                       echo "LDCONF=$out_ld_conf"
-                      [[ "$out_ld_conf" != *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+                      [[ "$out_ld_conf" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+
+                      out_ld_conf_vo="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" -v -o out.exe foo.o)"
+                      [[ "$out_ld_conf_vo" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+
+                      out_ld_conf_rsp="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" -v @args.rsp)"
+                      [[ "$out_ld_conf_rsp" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+
+                      for skip_args in "--version" "-version" "--help" "-help" "-r foo.o" "--relocatable foo.o" "-v" "-V" ""; do
+                        if [[ -z "$skip_args" ]]; then
+                          out_skip="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh")"
+                        else
+                          # shellcheck disable=SC2086
+                          out_skip="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" $skip_args)"
+                        fi
+                        [[ "$out_skip" != *"/pgo/libclang_rt.profile-x86_64.a"* ]] || { echo "UNEXPECTED_PGO_RT_FOR:$skip_args:$out_skip"; exit 12; }
+                      done
 
                       source "$TEST_REPO/scripts/build-ci.sh"
                       if (parse_args --license nonfree --emit-pgo-profdata); then
@@ -4269,9 +4311,61 @@ endif
         self.assertIn("PGO_ACTIVE_TARGETS", build_ci)
         self.assertIn('FULL_LTO_PROMOTE=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate"', build_ci)
         self.assertIn('PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="', build_ci)
+        self.assertIn("preflight failed: CONF=1 link against instrumented static archive failed", build_ci)
+        self.assertIn("preflight failed: ld --version/-v broke under CI_PGO_LLD_FLAGS", build_ci)
+        self.assertIn("x86_64-pc-windows-gnu/libclang_rt.profile.a", build_ci)
         self.assertIn('"reason": reason', build_ci)
         self.assertIn("extract_pgo_error_tail", build_ci)
         self.assertIn("PGO_FAIL_ERROR_TAIL", build_ci)
+
+        dumplog_py = extract_heredoc("<<'DUMPLOG'\n", "DUMPLOG")
+        tail_py = extract_heredoc("<<'EXTRACT_PGO_TAIL'\n", "EXTRACT_PGO_TAIL")
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            dump_script = troot / "dumplog.py"
+            dump_script.write_text(dumplog_py, encoding="utf-8", newline="\n")
+            fb_bdir = troot / "build"
+            ff_stamp = fb_bdir / "packages" / "ffmpeg-prefix" / "src" / "ffmpeg-stamp"
+            ff_cfg = fb_bdir / "packages" / "ffmpeg-prefix" / "src" / "ffmpeg-build" / "ffbuild"
+            ff_stamp.mkdir(parents=True)
+            ff_cfg.mkdir(parents=True)
+            (ff_stamp / "ffmpeg-configure-out.log").write_text("ERROR: libplacebo >= 7.351.0 not found using pkg-config\n", encoding="utf-8", newline="\n")
+            (ff_stamp / "ffmpeg-configure-err.log").write_text("Command failed (1)\n", encoding="utf-8", newline="\n")
+            (ff_cfg / "config.log").write_text("check_ld\nld.lld: error: undefined symbol: __llvm_profile_runtime\n", encoding="utf-8", newline="\n")
+            ninja_log = troot / "ninja.log"
+            ninja_log.write_text(
+                "FAILED: packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure /work/build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-configure\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_dump = subprocess.run([sys.executable, str(dump_script), str(fb_bdir), str(ninja_log)], capture_output=True, text=True)
+            self.assertEqual(r_dump.returncode, 0, r_dump.stdout + r_dump.stderr)
+            self.assertIn("ffbuild/config.log", r_dump.stdout.replace("\\", "/"))
+            self.assertIn("undefined symbol: __llvm_profile_runtime", r_dump.stdout)
+
+            tail_script = troot / "extract_tail.py"
+            tail_script.write_text(tail_py, encoding="utf-8", newline="\n")
+            four_sec = "\n".join(
+                [
+                    "--- [FAILED TARGET] Tail of /work/a.log ---",
+                    *[f"a{i}" for i in range(10)],
+                    "--- [FAILED TARGET] Tail of /work/b.log ---",
+                    *[f"b{i}" for i in range(10)],
+                    "--- [FAILED TARGET] Tail of /work/c.log ---",
+                    *[f"c{i}" for i in range(10)],
+                    "--- [FAILED TARGET] Tail of /work/ffbuild/config.log ---",
+                    "ld.lld: error: undefined symbol: __llvm_profile_runtime",
+                ]
+            )
+            r_tail4 = subprocess.run(
+                [sys.executable, str(tail_script)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PGO_DUMP_TEXT": four_sec},
+            )
+            self.assertEqual(r_tail4.returncode, 0, r_tail4.stdout + r_tail4.stderr)
+            self.assertIn("ffbuild/config.log", r_tail4.stdout)
+            self.assertIn("undefined symbol: __llvm_profile_runtime", r_tail4.stdout)
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("pgo-status-<arch>.json", readme_txt)
         self.assertIn("error_tail", readme_txt)
