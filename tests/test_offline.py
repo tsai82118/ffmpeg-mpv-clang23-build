@@ -4001,12 +4001,16 @@ endif
                 res = subprocess.run([sys.executable, str(comp_script), str(mock_comp)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             comp_txt = mock_comp.read_text(encoding="utf-8")
-            self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 1)
-            self.assertEqual(comp_txt.count("CI_PGO_CLANG_FLAGS"), 2)
+            self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 2)  # begin + end marker prefix
+            self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD\n"), 1)
+            self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD_END"), 1)
+            self.assertEqual(comp_txt.count("CI_PGO_CLANG_FLAGS"), 3)
             self.assertEqual(comp_txt.count("$_CI_PGO_C"), 1)
             self.assertEqual(comp_txt.count("${_CI_PGO_C}"), 1)
             self.assertIn("@CLANG_FLAGS@ $_CI_PGO_C", comp_txt)
-            self.assertIn("-fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib", comp_txt)
+            self.assertIn("-nostartfiles|-nodefaultlibs|-nostdlib)", comp_txt)
+            self.assertIn("-fno-profile-generate)", comp_txt)
+            self.assertIn("unset CI_PGO_LLD_FLAGS", comp_txt)
 
             # Verify upgrade path from legacy # CI_NO_PROFILE_OPT_GUARD template (without CI_PGO_CLANG_FLAGS)
             legacy_comp = root / "legacy-compiler.in"
@@ -4024,9 +4028,37 @@ endif
             res = subprocess.run([sys.executable, str(comp_script), str(legacy_comp)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             legacy_txt = legacy_comp.read_text(encoding="utf-8")
-            self.assertEqual(legacy_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 1)
+            self.assertEqual(legacy_txt.count("# CI_NO_PROFILE_OPT_GUARD\n"), 1)
+            self.assertEqual(legacy_txt.count("# CI_NO_PROFILE_OPT_GUARD_END"), 1)
             self.assertIn("CI_PGO_CLANG_FLAGS", legacy_txt)
+            self.assertIn("unset CI_PGO_LLD_FLAGS", legacy_txt)
             self.assertIn("@CLANG_FLAGS@ $_CI_PGO_C", legacy_txt)
+
+            # Verify upgrade path from intermediate template (has CI_PGO_CLANG_FLAGS & $_CI_PGO_C, lacks unset CI_PGO_LLD_FLAGS)
+            inter_comp = root / "intermediate-compiler.in"
+            inter_comp.write_text(
+                '#!/bin/bash\n'
+                'PROG=@CMAKE_INSTALL_PREFIX@/bin/clang\n'
+                '# CI_NO_PROFILE_OPT_GUARD\n'
+                '_CI_PGO_C=""\n'
+                'if [ "${CONF:-0}" != "1" ] && [ -n "${CI_PGO_CLANG_FLAGS:-}" ]; then\n'
+                '    _CI_PGO_C="${CI_PGO_CLANG_FLAGS}"\n'
+                'fi\n'
+                'case " @CLANG_FLAGS@ ${_CI_PGO_C} " in\n'
+                '    *" -fprofile-generate "*) ;;\n'
+                'esac\n'
+                '$CCACHE "$PROG" $LTO_FLAGS $ARCH_FLAGS "$@" $FLAGS $CLANG_GC @CLANG_FLAGS@ $_CI_PGO_C @linker@ $SKIP_OPT\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            for _ in range(2):
+                res_i = subprocess.run([sys.executable, str(comp_script), str(inter_comp)], capture_output=True, text=True)
+                self.assertEqual(res_i.returncode, 0, res_i.stdout + res_i.stderr)
+            inter_txt = inter_comp.read_text(encoding="utf-8")
+            self.assertEqual(inter_txt.count("# CI_NO_PROFILE_OPT_GUARD\n"), 1)
+            self.assertEqual(inter_txt.count("# CI_NO_PROFILE_OPT_GUARD_END"), 1)
+            self.assertEqual(inter_txt.count("$_CI_PGO_C"), 1)
+            self.assertIn("unset CI_PGO_LLD_FLAGS", inter_txt)
 
             plan_script = root / "verify_plan.py"
             plan_script.write_text(verify_plan_py, encoding="utf-8", newline="\n")
@@ -4180,7 +4212,7 @@ endif
                         (sdir / "HEAD").write_text("keep\n", encoding="utf-8")
                     # Prepare rendered compiler & lld wrapper scripts to verify env-var gating under bash
                     fake_prog = root / "echo_prog.sh"
-                    fake_prog.write_text('#!/bin/bash\nprintf "ARGS:%s\\n" "$*"\n', encoding="utf-8", newline="\n")
+                    fake_prog.write_text('#!/bin/bash\nprintf "ARGS:%s|LLD:%s\\n" "$*" "${CI_PGO_LLD_FLAGS:-<unset>}"\n', encoding="utf-8", newline="\n")
                     comp_wrapper = root / "clang-wrapper.sh"
                     comp_wrapper.write_text(
                         comp_txt.replace("@CMAKE_INSTALL_PREFIX@/bin/clang", str(fake_prog.name))
@@ -4210,35 +4242,47 @@ endif
                       echo "P0=$out_p0"
                       [[ "$out_p0" != *"-fprofile-generate"* && "$out_p0" != *"-fno-profile-generate"* ]]
 
-                      out_p1="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
+                      out_p1="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
                       echo "P1=$out_p1"
-                      [[ "$out_p1" == *"-fprofile-generate"* ]]
+                      [[ "$out_p1" == *"-fprofile-generate"* && "$out_p1" == *"|LLD:/pgo/libclang_rt.profile-x86_64.a" ]]
 
-                      out_conf="$(CONF=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
+                      out_conf="$(CONF=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -c foo.c)"
                       echo "CONF=$out_conf"
-                      [[ "$out_conf" != *"-fprofile-generate"* ]]
+                      [[ "$out_conf" != *"-fprofile-generate"* && "$out_conf" == *"|LLD:/pgo/libclang_rt.profile-x86_64.a" ]]
 
-                      out_mpvcom="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -nostartfiles -nodefaultlibs -c wrapper.c)"
+                      out_mpvcom="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -o mpv.com wrapper.o -municode -nostartfiles -nodefaultlibs -Wl,-u,_load_config_used -lmingwex)"
                       echo "MPVCOM=$out_mpvcom"
-                      [[ "$out_mpvcom" == *"-fno-profile-generate"* && "$out_mpvcom" != *" -fprofile-generate"* ]]
+                      [[ "$out_mpvcom" == *"-fno-profile-generate"* && "$out_mpvcom" != *" -fprofile-generate"* && "$out_mpvcom" == *"|LLD:<unset>" ]]
 
-                      out_noprof="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" "$TEST_ROOT/clang-wrapper.sh" -fno-profile-generate -c wrapper.c)"
+                      out_mpvcom_ord="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -fno-profile-generate -nodefaultlibs -o mpv.com wrapper.o)"
+                      echo "MPVCOM_ORD=$out_mpvcom_ord"
+                      [[ "$out_mpvcom_ord" == *"-fno-profile-generate"* && "$out_mpvcom_ord" != *" -fprofile-generate"* && "$out_mpvcom_ord" == *"|LLD:<unset>" ]]
+
+                      out_conf_nostdlib="$(CONF=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -nostdlib foo.o)"
+                      [[ "$out_conf_nostdlib" == *"|LLD:<unset>" ]]
+
+                      for crtfree_flag in -nostartfiles -nodefaultlibs -nostdlib; do
+                        out_cf="$(CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" "$crtfree_flag" foo.o)"
+                        [[ "$out_cf" == *"|LLD:<unset>" ]] || { echo "UNEXPECTED_LLD_FOR:$crtfree_flag:$out_cf"; exit 13; }
+                      done
+
+                      out_noprof="$(CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" "$TEST_ROOT/clang-wrapper.sh" -fno-profile-generate -c wrapper.c)"
                       echo "NOPROF=$out_noprof"
-                      [[ "$out_noprof" == *"-fno-profile-generate"* && "$out_noprof" != *" -fprofile-generate"* ]]
+                      [[ "$out_noprof" == *"-fno-profile-generate"* && "$out_noprof" != *" -fprofile-generate"* && "$out_noprof" == *"|LLD:/pgo/libclang_rt.profile-x86_64.a" ]]
 
                       out_ld_p1="$(CONF=0 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" foo.o)"
                       echo "LDP1=$out_ld_p1"
-                      [[ "$out_ld_p1" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+                      [[ "${out_ld_p1%%|LLD:*}" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
 
                       out_ld_conf="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" foo.o)"
                       echo "LDCONF=$out_ld_conf"
-                      [[ "$out_ld_conf" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+                      [[ "${out_ld_conf%%|LLD:*}" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
 
                       out_ld_conf_vo="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" -v -o out.exe foo.o)"
-                      [[ "$out_ld_conf_vo" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+                      [[ "${out_ld_conf_vo%%|LLD:*}" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
 
                       out_ld_conf_rsp="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" -v @args.rsp)"
-                      [[ "$out_ld_conf_rsp" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
+                      [[ "${out_ld_conf_rsp%%|LLD:*}" == *"/pgo/libclang_rt.profile-x86_64.a"* ]]
 
                       for skip_args in "--version" "-version" "--help" "-help" "-r foo.o" "--relocatable foo.o" "-v" "-V" ""; do
                         if [[ -z "$skip_args" ]]; then
@@ -4247,7 +4291,7 @@ endif
                           # shellcheck disable=SC2086
                           out_skip="$(CONF=1 CI_PGO_LLD_FLAGS="/pgo/libclang_rt.profile-x86_64.a" CI_LLD_LOCK_FILE="" "$TEST_ROOT/ld-wrapper.sh" $skip_args)"
                         fi
-                        [[ "$out_skip" != *"/pgo/libclang_rt.profile-x86_64.a"* ]] || { echo "UNEXPECTED_PGO_RT_FOR:$skip_args:$out_skip"; exit 12; }
+                        [[ "${out_skip%%|LLD:*}" != *"/pgo/libclang_rt.profile-x86_64.a"* ]] || { echo "UNEXPECTED_PGO_RT_FOR:$skip_args:$out_skip"; exit 12; }
                       done
 
                       source "$TEST_REPO/scripts/build-ci.sh"
@@ -4313,6 +4357,7 @@ endif
         self.assertIn('PGO_FAIL_REASON="preflight failed: FULL_LTO_PROMOTE=1 probe lacked -fprofile-instrument="', build_ci)
         self.assertIn("preflight failed: CONF=1 link against instrumented static archive failed", build_ci)
         self.assertIn("preflight failed: ld --version/-v broke under CI_PGO_LLD_FLAGS", build_ci)
+        self.assertIn("preflight failed: -nostartfiles -nodefaultlibs PDB=1 link failed", build_ci)
         self.assertIn("x86_64-pc-windows-gnu/libclang_rt.profile.a", build_ci)
         self.assertIn('"reason": reason', build_ci)
         self.assertIn("extract_pgo_error_tail", build_ci)

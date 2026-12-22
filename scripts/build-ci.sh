@@ -1029,13 +1029,25 @@ from pathlib import Path
 p = Path(sys.argv[1])
 orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 marker = "# CI_NO_PROFILE_OPT_GUARD"
-if marker in orig and "CI_PGO_CLANG_FLAGS" in orig and "$_CI_PGO_C" in orig:
+end_marker = "# CI_NO_PROFILE_OPT_GUARD_END"
+if (
+    marker in orig
+    and end_marker in orig
+    and "CI_PGO_CLANG_FLAGS" in orig
+    and "unset CI_PGO_LLD_FLAGS" in orig
+    and "$_CI_PGO_C" in orig
+):
     sys.exit(0)
 
 txt = re.sub(
-    r'(?ms)^[ \t]*# CI_NO_PROFILE_OPT_GUARD\n.*?^esac\n',
+    r'(?ms)^[ \t]*# CI_NO_PROFILE_OPT_GUARD\n.*?^[ \t]*# CI_NO_PROFILE_OPT_GUARD_END\n',
     "",
     orig,
+)
+txt = re.sub(
+    r'(?ms)^[ \t]*# CI_NO_PROFILE_OPT_GUARD\n.*?^esac\n',
+    "",
+    txt,
 )
 
 anchor = re.search(r'(?m)^([ \t]*\$CCACHE[ \t]+"\$PROG"[^\n]+)$', txt)
@@ -1055,19 +1067,42 @@ guard = (
     'if [ "${CONF:-0}" != "1" ] && [ -n "${CI_PGO_CLANG_FLAGS:-}" ]; then\n'
     '    _CI_PGO_C="${CI_PGO_CLANG_FLAGS}"\n'
     'fi\n'
-    'case " @CLANG_FLAGS@ ${_CI_PGO_C} " in\n'
-    '    *" -fprofile-generate "*)\n'
-    '        for _ci_arg in "$@"; do\n'
-    '            case "$_ci_arg" in\n'
-    '                -fno-profile-generate|-nostartfiles|-nodefaultlibs|-nostdlib)\n'
-    '                    _CI_PGO_C=""\n'
-    '                    SKIP_OPT="$SKIP_OPT -fno-profile-generate"\n'
-    '                    break\n'
-    '                    ;;\n'
-    '            esac\n'
-    '        done\n'
-    '        ;;\n'
-    'esac\n'
+    '_ci_pgo_active=0\n'
+    'if [ -n "${CI_PGO_CLANG_FLAGS:-}${CI_PGO_LLD_FLAGS:-}" ]; then\n'
+    '    _ci_pgo_active=1\n'
+    'else\n'
+    '    case " @CLANG_FLAGS@ " in\n'
+    '        *" -fprofile-generate "*) _ci_pgo_active=1 ;;\n'
+    '    esac\n'
+    'fi\n'
+    'if [ "$_ci_pgo_active" = "1" ]; then\n'
+    '    _ci_pgo_disable_c=0\n'
+    '    _ci_pgo_disable_ld=0\n'
+    '    for _ci_arg in "$@"; do\n'
+    '        case "$_ci_arg" in\n'
+    '            -nostartfiles|-nodefaultlibs|-nostdlib)\n'
+    '                _ci_pgo_disable_c=1\n'
+    '                _ci_pgo_disable_ld=1\n'
+    '                break\n'
+    '                ;;\n'
+    '            -fno-profile-generate)\n'
+    '                _ci_pgo_disable_c=1\n'
+    '                ;;\n'
+    '        esac\n'
+    '    done\n'
+    '    if [ "$_ci_pgo_disable_c" = "1" ]; then\n'
+    '        case " @CLANG_FLAGS@ ${_CI_PGO_C} " in\n'
+    '            *" -fprofile-generate "*)\n'
+    '                _CI_PGO_C=""\n'
+    '                SKIP_OPT="$SKIP_OPT -fno-profile-generate"\n'
+    '                ;;\n'
+    '        esac\n'
+    '    fi\n'
+    '    if [ "$_ci_pgo_disable_ld" = "1" ] && [ -n "${CI_PGO_LLD_FLAGS:-}" ]; then\n'
+    '        unset CI_PGO_LLD_FLAGS\n'
+    '    fi\n'
+    'fi\n'
+    f"{end_marker}\n"
 )
 new_txt = txt[: anchor.start()] + guard + cmd_line + txt[anchor.end() :]
 if new_txt != orig:
@@ -1811,6 +1846,25 @@ PGOCALLER
         echo "ERROR: PGO preflight ld --version/-v failed with CI_PGO_LLD_FLAGS active." >&2
         rm -rf "$pf_dir"
         PGO_FAIL_REASON="preflight failed: ld --version/-v broke under CI_PGO_LLD_FLAGS"
+        return 1
+    fi
+
+    # Verify CRT-free -nostartfiles -nodefaultlibs link under PDB=1 (exact mpv.com scenario):
+    # PDB=1 enables --pdb= (BuildIDHash::PDB), causing lld/COFF to resolve __buildid and pull
+    # InstrProfilingPlatformWindows.c.obj / InstrProfilingWriter.c.obj from libclang_rt.profile
+    # unless the compiler wrapper unsets CI_PGO_LLD_FLAGS for -nostartfiles/-nodefaultlibs/-nostdlib.
+    cat > "$pf_dir/nostdlib_com.c" <<'PGOCOM'
+int mainCRTStartup(void) { return 0; }
+PGOCOM
+    local mpv_com_cc="$CLANG_ROOT/bin/x86_64-w64-mingw32-gcc"
+    [[ -x "$mpv_com_cc" ]] || mpv_com_cc="$CROSS_CLANG"
+    if ! FULL_LTO_PROMOTE=0 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" \
+            "$mpv_com_cc" -Os -mguard=cf -fno-asynchronous-unwind-tables -fno-stack-protector -fno-profile-generate -c "$pf_dir/nostdlib_com.c" -o "$pf_dir/nostdlib_com.o" \
+        || ! FULL_LTO_PROMOTE=0 PDB=1 CCACHE_DISABLE=1 CI_PGO_CLANG_FLAGS="-fprofile-generate" CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" \
+            "$mpv_com_cc" "$pf_dir/nostdlib_com.o" -municode -nostartfiles -nodefaultlibs -Wl,-u,_load_config_used -Wl,--start-group -lmingwex -lkernel32 -Wl,--end-group -Wl,--subsystem,console -Wl,-e,mainCRTStartup -o "$pf_dir/nostdlib_com.com"; then
+        echo "ERROR: PGO preflight -nostartfiles -nodefaultlibs PDB=1 link (mpv.com scenario) failed." >&2
+        rm -rf "$pf_dir"
+        PGO_FAIL_REASON="preflight failed: -nostartfiles -nodefaultlibs PDB=1 link failed"
         return 1
     fi
 
