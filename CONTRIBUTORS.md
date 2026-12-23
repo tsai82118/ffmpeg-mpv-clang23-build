@@ -13,6 +13,7 @@
   - Wave 1 + 1b + 2 + VMAF + Wave 3 (`BtbN` / `Gyan` parity) overlays with clean `--license gpl` / `--license nonfree` separation ([`overlays/`](./overlays/))
   - License-audited 25 curated mpv GLSL shader pipeline & manifest exporter ([`sync_mpv_shaders.py`](./scripts/sync_mpv_shaders.py), [`Sync-MpvShaders.ps1`](./scripts/Sync-MpvShaders.ps1), [`bundle_licenses.py`](./scripts/bundle_licenses.py))
   - Anti-license-leak & PE32+/`GUARD_CF` verification tooling and offline test suite ([`verify_build.py`](./scripts/verify_build.py), [`Verify-WindowsBuild.ps1`](./scripts/Verify-WindowsBuild.ps1), [`test_offline.py`](./tests/test_offline.py))
+  - Systemic parallel-`make` race guard ([`safe_make.sh`](./overlays/safe_make.sh): serialized pure `install*` targets plus a single bounded `-j1` retry on `rc=2`, wired through [`apply_compat_fixes.py`](./overlays/apply_compat_fixes.py)), root-cause `libzvbi` per-target `xbmfont-$@-tmp` patch, and corresponding offline regression tests ([`test_offline.py`](./tests/test_offline.py))
 
 - **Gemini (Google) / Neon (AI Studio)**
   - Architecture review, security/CI/LTO auditing, root-cause diagnostics, and remediation guidance — including VM resource tiering safety, Full LTO alias/wrapper lifecycle fixes, FFmpeg commit pinning design, and GitHub Actions free-tier limit analysis

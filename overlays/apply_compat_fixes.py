@@ -10,6 +10,7 @@ import sys
 SCRIPT_DIR = Path(__file__).resolve().parent
 COMPAT_SCRIPT = Path(__file__).resolve().as_posix()
 SAFE_PATCH_SCRIPT = (SCRIPT_DIR / "safe_git_patch.sh").as_posix()
+SAFE_MAKE_SCRIPT = (SCRIPT_DIR / "safe_make.sh").as_posix()
 
 
 def patch_gme_source(src_dir: Path) -> None:
@@ -206,6 +207,30 @@ def patch_ffmpeg_vvdec(src_dir: Path) -> None:
         print(f"=== REJECT: {rej} ===", file=sys.stderr)
         print(rej.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
     raise SystemExit(1)
+
+
+def patch_libzvbi_source(src_dir: Path) -> None:
+    makefile_am = src_dir / "src" / "Makefile.am"
+    if not makefile_am.is_file():
+        return
+    orig = makefile_am.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    out_lines: list[str] = []
+    changed = False
+    for line in orig.splitlines(keepends=True):
+        if line.startswith("\t"):
+            updated = (
+                line.replace("-o xbmfont-tmp ", "-o xbmfont-$@-tmp ")
+                .replace("./xbmfont-tmp ", "./xbmfont-$@-tmp ")
+                .replace("rm -f xbmfont-tmp xbmfont-tmp.exe", "rm -f xbmfont-$@-tmp xbmfont-$@-tmp.exe")
+            )
+            if updated != line:
+                changed = True
+            out_lines.append(updated)
+        else:
+            out_lines.append(line)
+    if changed:
+        makefile_am.write_text("".join(out_lines), encoding="utf-8", newline="\n")
+        print("[compat] Patched libzvbi src/Makefile.am (per-target xbmfont-$@-tmp for parallel safety)")
 
 
 def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
@@ -495,6 +520,62 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
             custom_steps.write_text(cs_new, encoding="utf-8", newline="\n")
             print("[compat] Patched cmake/custom_steps.cmake (detached-HEAD safe reset_head.sh; preserves pinned stamps)")
 
+    # A7. CMakeLists.txt: route MAKE through safe_make.sh (serial install + bounded -j1 retry on parallel make races)
+    # Keep BUILD_COMMAND ${MAKE} untouched in packages/*.cmake so overlay anchors stay intact.
+    top_cmake = pkg_dir.parent / "CMakeLists.txt"
+    if top_cmake.is_file():
+        tc_txt = top_cmake.read_text(encoding="utf-8").replace("\r\n", "\n")
+        tc_new, tc_count = re.subn(
+            r"(?m)^([ \t]*set\(MAKE[ \t]+\$\{EXEC\}[ \t]+)make([ \t]+-j\$\{MAKEJOBS\}\)[ \t]*)$",
+            lambda m: f"{m.group(1)}bash {SAFE_MAKE_SCRIPT}{m.group(2)}",
+            tc_txt,
+        )
+        if tc_count > 0 and tc_new != tc_txt:
+            top_cmake.write_text(tc_new, encoding="utf-8", newline="\n")
+            print("[compat] Patched CMakeLists.txt (routed MAKE through safe_make.sh)")
+
+    # A8. Route direct `${EXEC} [VAR=VAL ...] make -j${MAKEJOBS}` calls (e.g., x264.cmake) through safe_make.sh
+    direct_make_re = re.compile(
+        r"^([ \t]*(?:BUILD_COMMAND|INSTALL_COMMAND|COMMAND)\s+\$\{EXEC\}\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)make(\s+-j\$\{MAKEJOBS\}(?=\s|$).*)$",
+        flags=re.M,
+    )
+    patched_direct_make = []
+    for cf in sorted(pkg_dir.glob("*.cmake")):
+        ct = cf.read_text(encoding="utf-8").replace("\r\n", "\n")
+        new_ct, count = direct_make_re.subn(
+            lambda m: f"{m.group(1)}bash {SAFE_MAKE_SCRIPT}{m.group(2)}",
+            ct,
+        )
+        if count > 0 and new_ct != ct:
+            cf.write_text(new_ct, encoding="utf-8", newline="\n")
+            patched_direct_make.append(cf.name)
+    if patched_direct_make:
+        print(f"[compat] Routed direct make -j${{MAKEJOBS}} through safe_make.sh ({len(patched_direct_make)} files)")
+
+    # A9. libzvbi: fix shared xbmfont-tmp race in src/Makefile.am at patch time (Layer 2 root-cause fix)
+    zvbi_cmake = pkg_dir / "libzvbi.cmake"
+    if zvbi_cmake.is_file():
+        zt = zvbi_cmake.read_text(encoding="utf-8").replace("\r\n", "\n")
+        z_patch_line = f"    PATCH_COMMAND python3 {COMPAT_SCRIPT} --patch-libzvbi <SOURCE_DIR>"
+        if "--patch-libzvbi" not in zt:
+            z_new = zt
+            z_changed = False
+            if re.search(r'^[ \t]*PATCH_COMMAND\s+""\s*$', z_new, flags=re.M):
+                z_new = re.sub(r'^[ \t]*PATCH_COMMAND\s+""\s*$', lambda _: z_patch_line, z_new, count=1, flags=re.M)
+                z_changed = True
+            elif "PATCH_COMMAND" not in z_new:
+                z_new, zn = re.subn(
+                    r"^([ \t]*)CONFIGURE_COMMAND\b",
+                    lambda m: f"{z_patch_line}\n{m.group(1)}CONFIGURE_COMMAND",
+                    z_new,
+                    count=1,
+                    flags=re.M,
+                )
+                z_changed = zn > 0
+            if z_changed and z_new != zt:
+                zvbi_cmake.write_text(z_new, encoding="utf-8", newline="\n")
+                print("[compat] Patched libzvbi.cmake (parallel-safe xbmfont-$@-tmp patch)")
+
     # B. 將所有 git am --3way <pkg>-*.patch 改為冪等且容錯的 safe_git_patch.sh
     git_am_re = re.compile(
         r"^([ \t]*)PATCH_COMMAND\s+\$\{EXEC\}\s+git\s+am\s+--3way\s+"
@@ -532,6 +613,9 @@ def main() -> int:
         return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--patch-ffmpeg-vvdec":
         patch_ffmpeg_vvdec(Path(sys.argv[2]))
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--patch-libzvbi":
+        patch_libzvbi_source(Path(sys.argv[2]))
         return 0
     parser = argparse.ArgumentParser(description="Apply compatibility and extra codec fixes to mpv-winbuild-cmake packages.")
     parser.add_argument("packages_dir", type=Path, help="Path to mpv-winbuild-cmake/packages")

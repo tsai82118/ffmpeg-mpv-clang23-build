@@ -94,7 +94,10 @@ def create_mock_upstream_repo(repo_dir: Path) -> None:
     (repo_dir / "packages").mkdir(parents=True, exist_ok=True)
 
     (repo_dir / "CMakeLists.txt").write_text(
-        'cmake_minimum_required(VERSION 3.19.0)\nproject(mpv-cross C)\n',
+        'cmake_minimum_required(VERSION 3.19.0)\n'
+        'project(mpv-cross C)\n'
+        'set(EXEC ${CMAKE_CURRENT_BINARY_DIR}/exec)\n'
+        'set(MAKE ${EXEC} make -j${MAKEJOBS})\n',
         encoding="utf-8",
     )
     (repo_dir / "cmake" / "custom_steps.cmake").write_text(
@@ -289,6 +292,31 @@ ExternalProject_Add(x265
         -DXZ_DOC=OFF
     BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
     INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
+)
+""",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "packages" / "libzvbi.cmake").write_text(
+        """ExternalProject_Add(libzvbi
+    DEPENDS
+        libpng
+        libiconv
+    GIT_REPOSITORY https://github.com/zapping-vbi/zvbi.git
+    SOURCE_DIR ${SOURCE_LOCATION}
+    GIT_CLONE_FLAGS "--filter=tree:0"
+    GIT_REMOTE_NAME origin
+    GIT_TAG main
+    UPDATE_COMMAND ""
+    CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/autogen.sh && CONF=1 <SOURCE_DIR>/configure
+        --host=${TARGET_ARCH}
+        --prefix=${MINGW_INSTALL_PREFIX}
+        --disable-shared
+        --enable-static
+    BUILD_COMMAND ${MAKE}
+    INSTALL_COMMAND ${MAKE} install
+    BUILD_IN_SOURCE 1
+    LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
 )
 """,
         encoding="utf-8",
@@ -2302,6 +2330,14 @@ endif
                 self.assertEqual(cs_txt.count("upstream_rev="), 1, f"iter {iteration}: custom_steps.cmake patch missing/duplicated:\n{cs_txt}")
                 self.assertIn("reset_target=", cs_txt)
                 self.assertNotIn("$(git -C ${source_dir} rev-parse @{u})", cs_txt)
+
+                top_cmake_txt = (gpl_repo / "CMakeLists.txt").read_text(encoding="utf-8")
+                self.assertEqual(top_cmake_txt.count("safe_make.sh"), 1, f"iter {iteration}: CMakeLists.txt safe_make routing missing/duplicated:\n{top_cmake_txt}")
+                self.assertIn("set(MAKE ${EXEC} bash ", top_cmake_txt)
+                zvbi_txt = (gpl_repo / "packages" / "libzvbi.cmake").read_text(encoding="utf-8")
+                self.assertEqual(zvbi_txt.count("--patch-libzvbi <SOURCE_DIR>"), 1, f"iter {iteration}: libzvbi.cmake patch missing/duplicated:\n{zvbi_txt}")
+                self.assertIn("BUILD_COMMAND ${MAKE}", zvbi_txt)
+                self.assertIn("BUILD_COMMAND ${MAKE}", ffmpeg_txt)
 
             xz_on = gpl_repo / "packages" / "xz.cmake"
             xz_on.write_text(
@@ -5109,6 +5145,197 @@ endif
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn("patched", (repo / "foo.txt").read_text(encoding="utf-8"))
             self.assertIn("return 42;", (repo / "new_helper.c").read_text(encoding="utf-8"))
+
+    def test_safe_make_and_libzvbi_parallel_race_fixes(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "overlays"))
+        import apply_compat_fixes  # type: ignore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            # 1. patch_libzvbi_source: isolates shared xbmfont-tmp per target & is idempotent
+            zvbi_src = troot / "zvbi"
+            (zvbi_src / "src").mkdir(parents=True)
+            mk_am = zvbi_src / "src" / "Makefile.am"
+            mk_am.write_text(
+                "ccfont2.xbm: xbmfont.c ccfont2.glyphs\n"
+                "\t$(CC_FOR_BUILD) $(CFLAGS_FOR_BUILD) -o xbmfont-tmp $(srcdir)/xbmfont.c\n"
+                "\t./xbmfont-tmp < $(srcdir)/ccfont2.glyphs > $@.tmp\n"
+                "\tmv $@.tmp $@\n"
+                "\trm -f xbmfont-tmp xbmfont-tmp.exe\n"
+                "\n"
+                "wstfont2.xbm: xbmfont.c wstfont2.glyphs\n"
+                "\t$(CC_FOR_BUILD) $(CFLAGS_FOR_BUILD) -o xbmfont-tmp $(srcdir)/xbmfont.c\n"
+                "\t./xbmfont-tmp < $(srcdir)/wstfont2.glyphs > $@.tmp\n"
+                "\tmv $@.tmp $@\n"
+                "\trm -f xbmfont-tmp xbmfont-tmp.exe\n"
+                "\n"
+                "CLEANFILES = ccfont2.xbm.tmp wstfont2.xbm.tmp xbmfont-tmp xbmfont-tmp.exe\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            apply_compat_fixes.patch_libzvbi_source(zvbi_src)
+            patched_am = mk_am.read_text(encoding="utf-8")
+            self.assertEqual(patched_am.count("-o xbmfont-$@-tmp "), 2)
+            self.assertEqual(patched_am.count("./xbmfont-$@-tmp "), 2)
+            self.assertEqual(patched_am.count("rm -f xbmfont-$@-tmp xbmfont-$@-tmp.exe"), 2)
+            self.assertIn("CLEANFILES = ccfont2.xbm.tmp wstfont2.xbm.tmp xbmfont-tmp xbmfont-tmp.exe", patched_am)
+            # Second run must be a no-op
+            apply_compat_fixes.patch_libzvbi_source(zvbi_src)
+            self.assertEqual(mk_am.read_text(encoding="utf-8"), patched_am)
+            # Upstream-fixed Makefile.am without xbmfont-tmp must be a clean no-op
+            mk_am_fixed = "ccfont2.xbm: xbmfont.c\n\t./gen-ccfont > $@\n"
+            mk_am.write_text(mk_am_fixed, encoding="utf-8", newline="\n")
+            apply_compat_fixes.patch_libzvbi_source(zvbi_src)
+            self.assertEqual(mk_am.read_text(encoding="utf-8"), mk_am_fixed)
+
+            # 2. Direct make -j${MAKEJOBS} rewrite (e.g. x264.cmake) is idempotent
+            mock_repo = troot / "mock-repo"
+            (mock_repo / "packages").mkdir(parents=True)
+            (mock_repo / "CMakeLists.txt").write_text(
+                "set(MAKE ${EXEC} make -j${MAKEJOBS})\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            x264_cmake = mock_repo / "packages" / "x264.cmake"
+            x264_cmake.write_text(
+                "ExternalProject_Add(x264\n"
+                "    BUILD_COMMAND ${EXEC} LTO=0 make -j${MAKEJOBS}\n"
+                "    INSTALL_COMMAND ${MAKE} install\n"
+                ")\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            old_env = os.environ.get("ENABLE_EXTRA_CODECS")
+            os.environ["ENABLE_EXTRA_CODECS"] = "0"
+            try:
+                for _ in range(2):
+                    apply_compat_fixes.patch_packages(mock_repo / "packages", license_mode="gpl")
+            finally:
+                if old_env is None:
+                    os.environ.pop("ENABLE_EXTRA_CODECS", None)
+                else:
+                    os.environ["ENABLE_EXTRA_CODECS"] = old_env
+            x264_txt = x264_cmake.read_text(encoding="utf-8")
+            self.assertEqual(x264_txt.count("safe_make.sh -j${MAKEJOBS}"), 1)
+            self.assertIn("BUILD_COMMAND ${EXEC} LTO=0 bash ", x264_txt)
+            self.assertIn("INSTALL_COMMAND ${MAKE} install", x264_txt)
+            self.assertEqual((mock_repo / "CMakeLists.txt").read_text(encoding="utf-8").count("safe_make.sh"), 1)
+
+            # 3. Runtime behavior of overlays/safe_make.sh across all 9 scenarios
+            bash_bin = shutil.which("bash")
+            if os.name == "nt":
+                git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+                bash_bin = str(git_bash) if git_bash.is_file() else None
+            if bash_bin is None:
+                self.skipTest("safe_make.sh runtime test requires a bash runtime")
+            bash_probe = subprocess.run([bash_bin, "--version"], capture_output=True, text=True, timeout=5)
+            if bash_probe.returncode != 0:
+                self.skipTest("safe_make.sh runtime test requires a working bash runtime")
+
+            mock_make = troot / "mock_make.sh"
+            mock_make.write_text(
+                '#!/usr/bin/env bash\n'
+                'set -euo pipefail\n'
+                'c=0\n'
+                'if [[ -f "$MOCK_COUNT" ]]; then c="$(cat "$MOCK_COUNT")"; fi\n'
+                'c=$((c + 1))\n'
+                'printf "%s" "$c" > "$MOCK_COUNT"\n'
+                '{\n'
+                '  printf "CALL%d:" "$c"\n'
+                '  for a in "$@"; do printf "<%s>" "$a"; done\n'
+                '  printf "|MF:%s\\n" "${MAKEFLAGS:-}"\n'
+                '} >> "$MOCK_LOG"\n'
+                'rc_key="MOCK_RC_${c}"\n'
+                'exit "${!rc_key:-0}"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            bash_test = r"""
+              set -euo pipefail
+              if command -v cygpath >/dev/null 2>&1; then
+                TEST_REPO="$(cygpath -u "$TEST_REPO")"
+                TEST_ROOT="$(cygpath -u "$TEST_ROOT")"
+              fi
+              SAFE_MAKE="$TEST_REPO/overlays/safe_make.sh"
+              export CI_SAFE_MAKE_BIN="$TEST_ROOT/mock_make.sh"
+              chmod +x "$CI_SAFE_MAKE_BIN"
+              export MOCK_LOG="$TEST_ROOT/calls.log"
+              export MOCK_COUNT="$TEST_ROOT/calls.cnt"
+              reset_mock() { rm -f "$MOCK_LOG" "$MOCK_COUNT"; }
+
+              # Case 1: normal -j4 pass (1 call, exit 0)
+              reset_mock
+              MOCK_RC_1=0 bash "$SAFE_MAKE" -j4
+              [[ "$(cat "$MOCK_COUNT")" == "1" ]] || exit 11
+              grep -Fq 'CALL1:<-j4>' "$MOCK_LOG" || exit 12
+
+              # Case 2: parallel race recovery (-j4 rc=2 -> -j1 rc=0; preserves -C dir, CFLAGS=..., empty SHARED_LIB=)
+              reset_mock
+              err2="$(MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 -C dir CFLAGS=-D_FORTIFY_SOURCE=0 SHARED_LIB= 2>&1)"
+              [[ "$(cat "$MOCK_COUNT")" == "2" ]] || exit 21
+              grep -Fq 'CALL1:<-j4><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 22
+              grep -Fq 'CALL2:<-j1><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 23
+              [[ "$err2" == *"Serial -j1 retry succeeded"* ]] || exit 24
+
+              # Case 3: real compile error (-j4 rc=2, -j1 rc=2; bounded to 2 calls)
+              reset_mock
+              rc3=0; MOCK_RC_1=2 MOCK_RC_2=2 bash "$SAFE_MAKE" -j4 2>/dev/null || rc3=$?
+              [[ "$rc3" -eq 2 && "$(cat "$MOCK_COUNT")" == "2" ]] || exit 31
+
+              # Case 4: signal/OOM death (rc=137; NO retry, 1 call only)
+              reset_mock
+              rc4=0; MOCK_RC_1=137 bash "$SAFE_MAKE" -j4 2>/dev/null || rc4=$?
+              [[ "$rc4" -eq 137 && "$(cat "$MOCK_COUNT")" == "1" ]] || exit 41
+
+              # Case 5: pure install* targets serialize directly to -j1 (1 call each)
+              for spec in "-j4 install" "-j4 install_sw" "-j4 -C libtwolame install" "-j4 install-pkgconfigDATA"; do
+                reset_mock
+                # shellcheck disable=SC2086
+                MOCK_RC_1=0 bash "$SAFE_MAKE" $spec
+                [[ "$(cat "$MOCK_COUNT")" == "1" ]] || { echo "CASE5_CNT:$spec"; exit 51; }
+                grep -Fq 'CALL1:<-j1>' "$MOCK_LOG" || { echo "CASE5_J1:$spec:$(cat "$MOCK_LOG")"; exit 52; }
+              done
+
+              # Case 6: non-install and mixed targets stay parallel (-j4 on try 1)
+              for spec in "-j4 build_sw" "-j4 all install"; do
+                reset_mock
+                # shellcheck disable=SC2086
+                MOCK_RC_1=0 bash "$SAFE_MAKE" $spec
+                [[ "$(cat "$MOCK_COUNT")" == "1" ]] || exit 61
+                grep -Fq 'CALL1:<-j4>' "$MOCK_LOG" || { echo "CASE6_J4:$spec:$(cat "$MOCK_LOG")"; exit 62; }
+              done
+
+              # Case 7: already-serial (-j1 and -j4 -j1) failing with rc=2 do NOT retry
+              for spec in "-j1" "-j4 -j1"; do
+                reset_mock
+                rc7=0
+                # shellcheck disable=SC2086
+                MOCK_RC_1=2 bash "$SAFE_MAKE" $spec 2>/dev/null || rc7=$?
+                [[ "$rc7" -eq 2 && "$(cat "$MOCK_COUNT")" == "1" ]] || { echo "CASE7:$spec:$rc7:$(cat "$MOCK_COUNT")"; exit 71; }
+              done
+
+              # Case 8: re-entrancy guard passes straight through (1 call only)
+              reset_mock
+              rc8=0; CI_SAFE_MAKE_ACTIVE=1 MOCK_RC_1=2 bash "$SAFE_MAKE" -j4 || rc8=$?
+              [[ "$rc8" -eq 2 && "$(cat "$MOCK_COUNT")" == "1" ]] || exit 81
+
+              # Case 9: MAKEFLAGS jobserver/-j4 stripped on serial -j1 retry while preserving -w
+              reset_mock
+              MAKEFLAGS="--jobserver-auth=3,4 -j4 -w" MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 2>/dev/null
+              [[ "$(cat "$MOCK_COUNT")" == "2" ]] || exit 91
+              call2="$(grep '^CALL2:' "$MOCK_LOG")"
+              [[ "$call2" != *"--jobserver-auth"* && "$call2" != *"-j4"* && "$call2" == *"|MF:-w" ]] || { echo "CASE9:$call2"; exit 92; }
+
+              echo SAFE_MAKE_ALL_9_OK
+            """
+            res = subprocess.run(
+                [bash_bin, "-c", bash_test],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TEST_REPO": str(REPO_ROOT), "TEST_ROOT": str(troot)},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("SAFE_MAKE_ALL_9_OK", res.stdout)
 
 
 if __name__ == "__main__":
