@@ -135,7 +135,66 @@ def _open_issues(repo: str) -> list[dict[str, Any]]:
     return sorted((item for item in payload if isinstance(item, dict)), key=lambda item: int(item.get("number", 0)))
 
 
-def sync_report(report: dict[str, Any], *, repo: str, owner: str, webhook_url: str = "") -> str:
+def detect_pending_phase2_enhancements(repo_root: Path | None) -> list[dict[str, str]]:
+    if repo_root is None:
+        return []
+    pending: list[dict[str, str]] = []
+    build_toolchain = repo_root / "scripts" / "build-toolchain.sh"
+    if build_toolchain.is_file():
+        bt_text = build_toolchain.read_text(encoding="utf-8", errors="replace")
+        if "COMPILER_RT_BUILD_PROFILE=ON" not in bt_text:
+            pending.append({
+                "id": "prebuild-libclang-rt-profile",
+                "title": "Prebuild `libclang_rt.profile` (<1 MB)",
+                "file": "scripts/build-toolchain.sh",
+                "details": (
+                    "Build `compiler-rt` profile runtime on the baseline `x86-64` sysroot and install to both "
+                    "`lib/windows/libclang_rt.profile-x86_64.a` and `lib/x86_64-pc-windows-gnu/libclang_rt.profile.a` "
+                    "(removes the per-build PGO `llvm-project` sparse clone and saves ~17-22s on PGO runs)."
+                ),
+            })
+    dockerfile = repo_root / "docker" / "Dockerfile.toolchain"
+    if dockerfile.is_file():
+        df_text = dockerfile.read_text(encoding="utf-8", errors="replace")
+        if "sccache" not in df_text:
+            pending.append({
+                "id": "preinstall-sccache",
+                "title": "Preinstall `sccache` (~15 MB)",
+                "file": "docker/Dockerfile.toolchain",
+                "details": (
+                    "Install `sccache` into the toolchain image to enable Rust compilation caching "
+                    "for `librsvg`, `rav1e`, `subrandr`, and `libdovi`."
+                ),
+            })
+    return pending
+
+
+def render_issue_body(report: dict[str, Any], repo_root: Path | None = None) -> str:
+    body = str(report["markdown_body"])
+    pending = detect_pending_phase2_enhancements(repo_root)
+    if not pending:
+        return body
+    lines = [
+        "",
+        "",
+        "### Planned Phase 2 toolchain image enhancements (bundle before rebuilding)",
+        "",
+        "Bundle these pending improvements before triggering `toolchain.yml` so `definition_sha256` and `toolchain.lock.json` are updated in a single rebuild (items disappear automatically once merged):",
+        "",
+    ]
+    for item in pending:
+        lines.append(f"- [ ] **{item['title']}** (`{item['file']}`): {item['details']}")
+    return body + "\n".join(lines)
+
+
+def sync_report(
+    report: dict[str, Any],
+    *,
+    repo: str,
+    owner: str,
+    webhook_url: str = "",
+    repo_root: Path | None = None,
+) -> str:
     _validate_report(report)
     if not REPO_RE.fullmatch(repo):
         raise IssueSyncError("GH_REPOSITORY must contain exactly an owner/repository name")
@@ -159,7 +218,7 @@ def sync_report(report: dict[str, Any], *, repo: str, owner: str, webhook_url: s
         return "unchanged"
 
     title = _issue_title(updates)
-    body = str(report["markdown_body"])
+    body = render_issue_body(report, repo_root=repo_root)
     with tempfile.TemporaryDirectory(prefix="toolchain-watch-issue-") as temp_dir:
         body_path = Path(temp_dir) / "issue-body.md"
         body_path.write_text(body, encoding="utf-8", newline="\n")
@@ -188,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--repo-root", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"))
@@ -198,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             repo=os.environ.get("GH_REPOSITORY", ""),
             owner=os.environ.get("GH_REPO_OWNER", ""),
             webhook_url=os.environ.get("TOOLCHAIN_NOTIFY_WEBHOOK_URL", ""),
+            repo_root=args.repo_root,
         )
         print(f"Toolchain watcher issue outcome: {outcome}")
         return 0

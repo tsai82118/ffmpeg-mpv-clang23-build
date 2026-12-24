@@ -5611,6 +5611,216 @@ endif
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("SAFE_MAKE_ALL_9_OK", res.stdout)
 
+    def test_phase1_speedups_and_cache_hygiene_contracts(self) -> None:
+        build_ci = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        daily_yml = (REPO_ROOT / ".github" / "workflows" / "daily-build.yml").read_text(encoding="utf-8")
+
+        # build-ci.sh contracts
+        self.assertIn('CARGO_CACHE_DIR="${CARGO_CACHE_DIR:-}"', build_ci)
+        self.assertIn("--cargo-cache-dir", build_ci)
+        self.assertIn('for dir in "$OUT_DIR" "$CCACHE_DIR" "${CARGO_CACHE_DIR:-}" "${PGO_OUT_DIR:-}"; do', build_ci)
+        self.assertIn('export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"', build_ci)
+        self.assertIn('export CCACHE_COMPRESSLEVEL="${CCACHE_COMPRESSLEVEL:-6}"', build_ci)
+        self.assertIn('ln -sfn "$CARGO_CACHE_DIR/registry" "$RUSTUP_DIR/.cargo/registry"', build_ci)
+        self.assertIn('ln -sfn "$CARGO_CACHE_DIR/git" "$RUSTUP_DIR/.cargo/git"', build_ci)
+        self.assertIn("archive_stage_zip()", build_ci)
+        self.assertIn("7z a -tzip -mx=7 -mmt=on -bd", build_ci)
+        self.assertIn("zip -9 -r -q", build_ci)
+
+        # daily-build.yml contracts
+        free_marker = "- name: Free runner disk space"
+        free_start = daily_yml.index(free_marker)
+        free_section = daily_yml[free_start:free_start + 500]
+        for req_path in (
+            "/usr/share/dotnet",
+            "/usr/local/lib/android",
+            "/opt/ghc",
+            "/usr/local/share/boost",
+            "/usr/local/.ghcup",
+        ):
+            self.assertIn(req_path, free_section)
+        self.assertIn('sudo rm -rf "$p" &', free_section)
+        self.assertIn("wait", free_section)
+
+        self.assertIn("- name: Restore Cargo registry cache (${{ matrix.arch }})", daily_yml)
+        self.assertIn("cargo-registry-${{ matrix.arch }}-${{ github.run_id }}", daily_yml)
+        self.assertIn('-v "/tmp/cargo-cache:/cargo-cache"', daily_yml)
+        self.assertIn("--cargo-cache-dir /cargo-cache", daily_yml)
+        self.assertIn("--top-jobs 2", daily_yml)
+        self.assertIn("- name: Prepare and check Cargo registry cache (${{ matrix.arch }})", daily_yml)
+        self.assertIn("rm -rf /tmp/cargo-cache/registry/src /tmp/cargo-cache/git/checkouts", daily_yml)
+        self.assertIn("- name: Save Cargo registry cache (${{ matrix.arch }})", daily_yml)
+
+        release_seg = daily_yml.split("\n  release:\n", 1)[1]
+        delete_art_pos = release_seg.index("- name: Delete superseded build artifacts")
+        prune_cache_pos = release_seg.index("- name: Prune superseded Actions caches")
+        self.assertLess(delete_art_pos, prune_cache_pos)
+        prune_seg = release_seg[prune_cache_pos:]
+        self.assertIn("actions/caches?per_page=100", prune_seg)
+        self.assertIn("actions/caches/${cache_id}", prune_seg)
+        self.assertIn("rows[1:]", prune_seg)
+        self.assertIn("ccache-clang23-", prune_seg)
+        self.assertIn("cargo-registry-", prune_seg)
+
+        # Functional test of archive_stage_zip (7z path + zip fallback)
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash_bin = str(git_bash) if git_bash.is_file() else None
+        self.assertIsNotNone(bash_bin, "bash is required to validate archive_stage_zip")
+        assert bash_bin is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_root = root / "stage"
+            pkg_dir = stage_root / "demo-pkg"
+            (pkg_dir / "nested").mkdir(parents=True)
+            (pkg_dir / "nested" / "hello.txt").write_text("hello archive\n", encoding="utf-8")
+            fake_bin_7z = root / "bin-7z"
+            fake_bin_zip = root / "bin-zip"
+            fake_bin_7z.mkdir()
+            fake_bin_zip.mkdir()
+            log_7z = root / "7z.args"
+            log_zip = root / "zip.args"
+            out_7z = root / "out-7z.zip"
+            out_zip = root / "out-zip.zip"
+
+            helper_py = root / "make_zip.py"
+            helper_py.write_text(
+                "import pathlib, sys, zipfile\n"
+                "out = pathlib.Path(sys.argv[1])\n"
+                "folder = pathlib.Path(sys.argv[2])\n"
+                "with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
+                "    for p in sorted(folder.rglob('*')):\n"
+                "        if p.is_file():\n"
+                "            zf.write(p, p.as_posix())\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fake_bin_7z / "7z").write_text(
+                "#!/bin/bash\n"
+                f"printf '%s\\n' \"$*\" > '{log_7z.as_posix()}'\n"
+                f"'{Path(sys.executable).as_posix()}' '{helper_py.as_posix()}' \"$6\" \"$7\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fake_bin_zip / "zip").write_text(
+                "#!/bin/bash\n"
+                f"printf '%s\\n' \"$*\" > '{log_zip.as_posix()}'\n"
+                f"'{Path(sys.executable).as_posix()}' '{helper_py.as_posix()}' \"$4\" \"$5\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.chmod(fake_bin_7z / "7z", 0o755)
+            os.chmod(fake_bin_zip / "zip", 0o755)
+
+            bash_script = f"""
+set -euo pipefail
+BIN_7Z='{fake_bin_7z.as_posix()}'
+BIN_ZIP='{fake_bin_zip.as_posix()}'
+if command -v cygpath >/dev/null 2>&1; then
+  BIN_7Z="$(cygpath -u "$BIN_7Z")"
+  BIN_ZIP="$(cygpath -u "$BIN_ZIP")"
+fi
+source '{(REPO_ROOT / "scripts" / "build-ci.sh").as_posix()}'
+PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{out_7z.as_posix()}'
+(
+  RM_BIN="$(command -v rm)"
+  rm() {{ "$RM_BIN" "$@"; }}
+  PATH="$BIN_ZIP" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{out_zip.as_posix()}'
+)
+"""
+            res = subprocess.run([bash_bin, "-c", bash_script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("a -tzip -mx=7 -mmt=on -bd", log_7z.read_text(encoding="utf-8"))
+            self.assertIn("-9 -r -q", log_zip.read_text(encoding="utf-8"))
+            for zip_path in (out_7z, out_zip):
+                with zipfile.ZipFile(zip_path) as zf:
+                    self.assertIsNone(zf.testzip())
+                    self.assertIn("demo-pkg/nested/hello.txt", zf.namelist())
+
+    def test_toolchain_watch_phase2_enhancement_checklist(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_toolchain_updates as checker  # type: ignore
+        import sync_toolchain_watch_issue as issue_sync  # type: ignore
+
+        pending_live = issue_sync.detect_pending_phase2_enhancements(REPO_ROOT)
+        self.assertEqual(
+            [item["id"] for item in pending_live],
+            ["prebuild-libclang-rt-profile", "preinstall-sccache"],
+        )
+
+        report = checker.build_report(
+            [
+                {
+                    "component": "LLVM/Clang current major",
+                    "severity": "CRITICAL/RELEASE",
+                    "current": "23.1.8",
+                    "latest": "23.1.9",
+                    "details": "patch release",
+                }
+            ],
+            [],
+        )
+        marker = f"<!-- toolchain-watch-fingerprint: {report['fingerprint']} -->"
+        enriched = issue_sync.render_issue_body(report, repo_root=REPO_ROOT)
+        self.assertIn(marker, enriched)
+        self.assertIn("Planned Phase 2 toolchain image enhancements", enriched)
+        self.assertIn("libclang_rt.profile", enriched)
+        self.assertIn("sccache", enriched)
+        self.assertEqual(issue_sync.render_issue_body(report, repo_root=None), report["markdown_body"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            done_repo = Path(tmp)
+            (done_repo / "scripts").mkdir()
+            (done_repo / "docker").mkdir()
+            (done_repo / "scripts" / "build-toolchain.sh").write_text(
+                "-DCOMPILER_RT_BUILD_PROFILE=ON\n", encoding="utf-8"
+            )
+            (done_repo / "docker" / "Dockerfile.toolchain").write_text(
+                "RUN echo sccache\n", encoding="utf-8"
+            )
+            self.assertEqual(issue_sync.detect_pending_phase2_enhancements(done_repo), [])
+            self.assertEqual(issue_sync.render_issue_body(report, repo_root=done_repo), report["markdown_body"])
+
+        captured_bodies: list[str] = []
+
+        def fake_gh(args: list[str], **_kwargs: Any) -> str:
+            if args[:2] == ["label", "list"]:
+                return json.dumps([{"name": issue_sync.LABEL}])
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([])
+            if args[:2] == ["issue", "create"]:
+                body_path = Path(args[args.index("--body-file") + 1])
+                captured_bodies.append(body_path.read_text(encoding="utf-8"))
+            return ""
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh):
+            self.assertEqual(
+                issue_sync.sync_report(
+                    report,
+                    repo="tsai82118/ffmpeg-mpv-clang23-build",
+                    owner="tsai82118",
+                    repo_root=REPO_ROOT,
+                ),
+                "created",
+            )
+            self.assertEqual(
+                issue_sync.sync_report(
+                    report,
+                    repo="tsai82118/ffmpeg-mpv-clang23-build",
+                    owner="tsai82118",
+                    repo_root=None,
+                ),
+                "created",
+            )
+        self.assertEqual(len(captured_bodies), 2)
+        self.assertIn("Planned Phase 2 toolchain image enhancements", captured_bodies[0])
+        self.assertNotIn("Planned Phase 2 toolchain image enhancements", captured_bodies[1])
+
+        watcher_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain-watch.yml").read_text(encoding="utf-8")
+        self.assertIn("--repo-root .", watcher_yml)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

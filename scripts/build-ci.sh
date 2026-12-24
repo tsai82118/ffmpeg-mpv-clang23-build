@@ -23,6 +23,7 @@ export CCACHE_DIR
 export GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT:-0}"
 export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}"
 export GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}"
+CARGO_CACHE_DIR="${CARGO_CACHE_DIR:-}"
 OUT_DIR="${OUT_DIR:-/out}"
 STAMP="${STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
 USER_JOBS_OVERRIDE="${JOBS:-}"
@@ -80,6 +81,7 @@ Options:
   --toolchain-dir <dir>       Prebuilt toolchain directory          [$CLANG_TOOLCHAIN_DIR|/opt/toolchain]
   --work-dir <dir>            Scratch build directory               [/work]
   --ccache-dir <dir>          Persisted ccache directory            [/ccache]
+  --cargo-cache-dir <dir>     Persisted Cargo registry/git cache    [none]
   --out-dir <dir>             Output artifact directory             [/out]
   --stamp <UTCSTAMP>          Release timestamp tag                 [YYYYMMDD-HHMMSS]
   --jobs <N>                  Parallel ninja/make jobs              [nproc]
@@ -137,6 +139,7 @@ parse_args() {
             --toolchain-dir) TOOLCHAIN_DIR="$2"; shift 2 ;;
             --work-dir) WORK_DIR="$2"; shift 2 ;;
             --ccache-dir) CCACHE_DIR="$2"; shift 2 ;;
+            --cargo-cache-dir) CARGO_CACHE_DIR="$2"; shift 2 ;;
             --out-dir) OUT_DIR="$2"; shift 2 ;;
             --stamp) STAMP="$2"; shift 2 ;;
             --jobs) JOBS="$2"; USER_JOBS_OVERRIDE="$2"; shift 2 ;;
@@ -225,7 +228,7 @@ fi
 fix_host_ownership() {
     [[ "$(id -u)" -eq 0 ]] || return 0
     local dir target_uid target_gid stat_uid stat_gid
-    for dir in "$OUT_DIR" "$CCACHE_DIR" "${PGO_OUT_DIR:-}"; do
+    for dir in "$OUT_DIR" "$CCACHE_DIR" "${CARGO_CACHE_DIR:-}" "${PGO_OUT_DIR:-}"; do
         [[ -n "$dir" && -d "$dir" ]] || continue
         target_uid=""
         target_gid=""
@@ -2138,6 +2141,16 @@ WRITE_PGO_DESC
     return 0
 }
 
+archive_stage_zip() {
+    local stage_root="$1" folder_name="$2" out_zip="$3"
+    rm -f "$out_zip"
+    if command -v 7z >/dev/null 2>&1; then
+        (cd "$stage_root" && 7z a -tzip -mx=7 -mmt=on -bd "$out_zip" "$folder_name" >/dev/null)
+    else
+        (cd "$stage_root" && zip -9 -r -q "$out_zip" "$folder_name")
+    fi
+}
+
 main() {
 set -euo pipefail
 parse_args "$@"
@@ -2203,6 +2216,8 @@ export CARGO_PROFILE_RELEASE_LTO="${AUTO_RUST_LTO:-thin}"
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${USER_CARGO_CODEGEN_UNITS:-$AUTO_CARGO_CODEGEN_UNITS}"
 export MIMALLOC_PURGE_DELAY="$AUTO_MIMALLOC_PURGE_DELAY"
 export CCACHE_MAXSIZE="$AUTO_CCACHE_MAXSIZE"
+export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
+export CCACHE_COMPRESSLEVEL="${CCACHE_COMPRESSLEVEL:-6}"
 if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
     if [[ -n "${RUSTFLAGS:-}" ]]; then
         export RUSTFLAGS="$RUSTFLAGS -C target-cpu=$RUST_TARGET_CPU -C opt-level=3"
@@ -2293,6 +2308,14 @@ rm -rf "$RUSTUP_DIR"
 mkdir -p "$RUSTUP_DIR"
 cp -a "$SRC_RUSTUP/.rustup" "$RUSTUP_DIR/.rustup"
 cp -a "$SRC_RUSTUP/.cargo" "$RUSTUP_DIR/.cargo"
+
+if [[ -n "$CARGO_CACHE_DIR" ]]; then
+    mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
+    rm -rf "$RUSTUP_DIR/.cargo/registry" "$RUSTUP_DIR/.cargo/git"
+    ln -sfn "$CARGO_CACHE_DIR/registry" "$RUSTUP_DIR/.cargo/registry"
+    ln -sfn "$CARGO_CACHE_DIR/git" "$RUSTUP_DIR/.cargo/git"
+    log "Linking $RUSTUP_DIR/.cargo/{registry,git} -> $CARGO_CACHE_DIR"
+fi
 
 export CLANG_ROOT
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
@@ -2822,8 +2845,19 @@ python3 "$REPO_ROOT/scripts/verify_build.py" "${VERIFY_COMMON_MPV[@]}"
 # Archive both packages independently + publish reports & hashes
 log "Archiving independent FFmpeg & mpv zip packages into $OUT_DIR"
 rm -f "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip"
-(cd "$STAGE_ROOT" && zip -9 -r -q "$OUT_DIR/${FFMPEG_NAME}.zip" "$FFMPEG_NAME")
-(cd "$STAGE_ROOT" && zip -9 -r -q "$OUT_DIR/${MPV_NAME}.zip" "$MPV_NAME")
+if command -v 7z >/dev/null 2>&1; then
+    archive_stage_zip "$STAGE_ROOT" "$FFMPEG_NAME" "$OUT_DIR/${FFMPEG_NAME}.zip"
+    archive_stage_zip "$STAGE_ROOT" "$MPV_NAME" "$OUT_DIR/${MPV_NAME}.zip"
+else
+    (archive_stage_zip "$STAGE_ROOT" "$FFMPEG_NAME" "$OUT_DIR/${FFMPEG_NAME}.zip") &
+    pid_ff=$!
+    (archive_stage_zip "$STAGE_ROOT" "$MPV_NAME" "$OUT_DIR/${MPV_NAME}.zip") &
+    pid_mpv=$!
+    archive_rc=0
+    wait "$pid_ff" || archive_rc=1
+    wait "$pid_mpv" || archive_rc=1
+    [[ "$archive_rc" -eq 0 ]] || exit 1
+fi
 
 cp -f "$REVISIONS_JSON" "$OUT_DIR/revisions.json"
 cp -f "$FFMPEG_STAGE/build-report.json" "$OUT_DIR/build-report-ffmpeg-${GCC_ARCH}.json"

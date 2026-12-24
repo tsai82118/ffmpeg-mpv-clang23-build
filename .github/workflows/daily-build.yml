@@ -348,12 +348,15 @@ jobs:
 
       - name: Free runner disk space
         run: |
-          sudo rm -rf \
+          for p in \
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /usr/local/share/boost \
-            /usr/local/.ghcup
+            /usr/local/.ghcup; do
+            sudo rm -rf "$p" &
+          done
+          wait
           sudo docker image prune -af || true
           df -h /
 
@@ -376,6 +379,15 @@ jobs:
           key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: |
             ccache-clang23-${{ matrix.arch }}-
+
+      - name: Restore Cargo registry cache (${{ matrix.arch }})
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/cargo-cache
+          key: cargo-registry-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            cargo-registry-${{ matrix.arch }}-
+            cargo-registry-
 
       - name: Pre-stage curated 25 mpv GLSL shaders (isolated from build container)
         env:
@@ -425,8 +437,8 @@ jobs:
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
           docker pull "$IMAGE"
-          mkdir -p /tmp/work /tmp/ccache /tmp/out /tmp/pgo-out
-          chmod 777 /tmp/work /tmp/ccache /tmp/out /tmp/pgo-out
+          mkdir -p /tmp/work /tmp/ccache /tmp/cargo-cache /tmp/out /tmp/pgo-out
+          chmod 777 /tmp/work /tmp/ccache /tmp/cargo-cache /tmp/out /tmp/pgo-out
           PGO_FLAGS=()
           if [[ "$SHOULD_PGO" == "true" ]]; then
             PGO_FLAGS=(--emit-pgo-profdata --pgo-out-dir /pgo-out)
@@ -439,6 +451,7 @@ jobs:
             -v "/tmp/prebuilt-shaders:/prebuilt-shaders:ro" \
             -v "/tmp/work:/work" \
             -v "/tmp/ccache:/ccache" \
+            -v "/tmp/cargo-cache:/cargo-cache" \
             -v "/tmp/out:/out" \
             -v "/tmp/pgo-out:/pgo-out" \
             "$IMAGE" \
@@ -451,6 +464,8 @@ jobs:
               --toolchain-digest "$TOOLCHAIN_DIGEST" \
               --prebuilt-shaders-dir /prebuilt-shaders \
               --full-lto-tier "$FULL_LTO_TIER" \
+              --top-jobs 2 \
+              --cargo-cache-dir /cargo-cache \
               --stamp "$BUILD_STAMP" \
               --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \
               --repo-sha "$GH_SHA" \
@@ -476,6 +491,24 @@ jobs:
         with:
           path: /tmp/ccache
           key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
+
+      - name: Prepare and check Cargo registry cache (${{ matrix.arch }})
+        id: cargo-cache-check
+        if: always()
+        run: |
+          rm -rf /tmp/cargo-cache/registry/src /tmp/cargo-cache/git/checkouts
+          if [[ -d /tmp/cargo-cache ]] && [[ -n "$(find /tmp/cargo-cache -type f -size +0c 2>/dev/null -print -quit)" ]]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Cargo registry cache (${{ matrix.arch }})
+        if: always() && steps.cargo-cache-check.outputs.has_files == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /tmp/cargo-cache
+          key: cargo-registry-${{ matrix.arch }}-${{ github.run_id }}
 
       - name: Upload build artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
@@ -866,3 +899,48 @@ jobs:
             fi
           done <<< "$ARTIFACTS_TSV"
           echo "Deleted ${deleted} superseded build artifact(s)."
+
+      - name: Prune superseded Actions caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          CACHES_JSON="$(gh api --paginate --slurp "repos/${GH_REPOSITORY}/actions/caches?per_page=100" || echo '[]')"
+          OLD_CACHES="$(CACHES_JSON="$CACHES_JSON" GH_REF_NAME="$GH_REF_NAME" python3 - <<'PY_PRUNE_CACHE'
+          import json, os, re
+          target_ref = f"refs/heads/{os.environ['GH_REF_NAME']}"
+          pattern = re.compile(r"^(ccache-clang23-(?:x86-64-v3|x86-64)|cargo-registry-(?:x86-64-v3|x86-64))-(\d+)$")
+          groups: dict[str, list[tuple[int, int, str]]] = {}
+          try:
+              pages = json.loads(os.environ.get("CACHES_JSON", "[]"))
+          except json.JSONDecodeError:
+              pages = []
+          for page in pages if isinstance(pages, list) else []:
+              for item in page.get("actions_caches", []) if isinstance(page, dict) else []:
+                  if item.get("ref") != target_ref:
+                      continue
+                  key = str(item.get("key") or "")
+                  m = pattern.fullmatch(key)
+                  if not m:
+                      continue
+                  cache_id = item.get("id")
+                  if isinstance(cache_id, int):
+                      groups.setdefault(m.group(1), []).append((int(m.group(2)), cache_id, key))
+          for prefix in sorted(groups):
+              rows = sorted(groups[prefix], key=lambda row: (row[0], row[1]), reverse=True)
+              for _run_id, cache_id, key in rows[1:]:
+                  print(f"{cache_id}\t{key}")
+          PY_PRUNE_CACHE
+          )"
+          deleted=0
+          while IFS=$'\t' read -r cache_id cache_key; do
+            [[ -n "$cache_id" ]] || continue
+            echo "Deleting superseded Actions cache: ${cache_key} (id=${cache_id})"
+            if gh api --method DELETE "repos/${GH_REPOSITORY}/actions/caches/${cache_id}"; then
+              deleted=$((deleted + 1))
+            else
+              echo "WARNING: Failed to delete cache ${cache_id} (${cache_key}); continuing." >&2
+            fi
+          done <<< "$OLD_CACHES"
+          echo "Deleted ${deleted} superseded Actions cache(s)."
