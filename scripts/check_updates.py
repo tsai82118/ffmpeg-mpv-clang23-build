@@ -10,9 +10,21 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple
+from urllib.parse import urlparse
+
+DEFAULT_GIT_TIMEOUT = 25
+DEFAULT_MAX_WORKERS = 12
+DEFAULT_GITHUB_HOST_CONCURRENCY = 6
+DEFAULT_OTHER_HOST_CONCURRENCY = 2
+DEFAULT_WAVE_TIMEOUTS: tuple[int, ...] = (30, 45, 60, 60)
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (4.0, 10.0, 20.0)
+_THREAD_STATE = threading.local()
+_sleep = time.sleep
 
 
 class RemoteQueryResult(NamedTuple):
@@ -24,9 +36,26 @@ class RemoteQueryResult(NamedTuple):
     error: str = ""
 
 
-def run_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
+def run_git(args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else getattr(_THREAD_STATE, "git_timeout", None) or DEFAULT_GIT_TIMEOUT
+    )
+    low_speed_cap = min(max(10, int(effective_timeout) - 5), max(1, int(effective_timeout) - 1))
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_HTTP_LOW_SPEED_LIMIT"] = os.environ.get("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+    inherited_low_speed_time = os.environ.get("GIT_HTTP_LOW_SPEED_TIME", "")
+    try:
+        parsed_low_speed_time = int(inherited_low_speed_time)
+    except ValueError:
+        parsed_low_speed_time = 0
+    if parsed_low_speed_time > 0:
+        effective_low_speed_time = min(parsed_low_speed_time, low_speed_cap)
+    else:
+        effective_low_speed_time = low_speed_cap
+    env["GIT_HTTP_LOW_SPEED_TIME"] = str(effective_low_speed_time)
 
     def _as_text(value: str | bytes | None) -> str:
         if value is None:
@@ -43,16 +72,16 @@ def run_git(args: list[str], timeout: int = 25) -> tuple[int, str, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=effective_timeout,
         )
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired as exc:
-        return 124, _as_text(exc.stdout), _as_text(exc.stderr) or f"git command timed out after {timeout}s"
+        return 124, _as_text(exc.stdout), _as_text(exc.stderr) or f"git command timed out after {effective_timeout}s"
     except OSError as exc:
         return 124, "", str(exc)
 
 
-def git_out(args: list[str], timeout: int = 25) -> str:
+def git_out(args: list[str], timeout: int | None = None) -> str:
     rc, out, _err = run_git(args, timeout=timeout)
     return out.strip() if rc == 0 else ""
 
@@ -212,6 +241,136 @@ def _extract_ffmpeg_ref(repo_dir: Path) -> str:
     return "master"
 
 
+def _host_key(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        host = ""
+    return host or "_default"
+
+
+def _host_concurrency_limit(host: str, *, wave_idx: int) -> int:
+    if wave_idx > 0:
+        return 1
+    if host == "github.com" or host.endswith(".github.com"):
+        return DEFAULT_GITHUB_HOST_CONCURRENCY
+    return DEFAULT_OTHER_HOST_CONCURRENCY
+
+
+def _query_remote_batch(
+    items: list[tuple[str, str, str]],
+    *,
+    wave_timeouts: tuple[int, ...] | None = None,
+    retry_delays: tuple[float, ...] | None = None,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+) -> list[RemoteQueryResult]:
+    if not items:
+        return []
+    timeouts = wave_timeouts if wave_timeouts is not None else DEFAULT_WAVE_TIMEOUTS
+    delays = retry_delays if retry_delays is not None else DEFAULT_RETRY_DELAYS
+    if not timeouts:
+        timeouts = (DEFAULT_GIT_TIMEOUT,)
+
+    item_by_name = {n: (n, u, r) for n, u, r in items}
+    pending = list(items)
+    final_results: dict[str, RemoteQueryResult] = {}
+
+    for wave_idx, wave_timeout in enumerate(timeouts):
+        if not pending:
+            break
+        if wave_idx > 0:
+            delay = delays[wave_idx - 1] if wave_idx - 1 < len(delays) else (delays[-1] if delays else 0.0)
+            summary = ", ".join(
+                f"{n} ({u} @ {r}: {final_results[n].error or 'unreachable'})"
+                for n, u, r in pending
+            )
+            print(
+                f"[check-updates] Retry wave {wave_idx + 1}/{len(timeouts)} in {delay:g}s "
+                f"(timeout={wave_timeout}s) for {len(pending)} unreachable upstream(s): {summary}",
+                file=sys.stderr,
+            )
+            if delay > 0:
+                _sleep(delay)
+
+        host_sems = {
+            host: threading.Semaphore(_host_concurrency_limit(host, wave_idx=wave_idx))
+            for host in {_host_key(u) for _, u, _ in pending}
+        }
+        if wave_idx == 0:
+            wave_workers = min(max_workers, len(pending))
+        elif wave_idx == 1:
+            wave_workers = min(4, len(pending))
+        elif wave_idx == 2:
+            wave_workers = min(2, len(pending))
+        else:
+            wave_workers = 1
+
+        def _run_one(
+            name: str,
+            url: str,
+            ref: str,
+            _sems: dict[str, threading.Semaphore] = host_sems,
+            _timeout: int = wave_timeout,
+        ) -> RemoteQueryResult:
+            sem = _sems[_host_key(url)]
+            with sem:
+                prev_timeout = getattr(_THREAD_STATE, "git_timeout", None)
+                _THREAD_STATE.git_timeout = _timeout
+                try:
+                    return query_remote(name, url, ref, strict_prefix=name in ("ffmpeg", "mpv-winbuild-cmake"))
+                except Exception as exc:
+                    return RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", str(exc))
+                finally:
+                    _THREAD_STATE.git_timeout = prev_timeout
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, wave_workers)) as ex:
+            futs = [ex.submit(_run_one, n, u, r) for n, u, r in pending]
+            for f in concurrent.futures.as_completed(futs):
+                res = f.result()
+                final_results[res.name] = res
+
+        next_pending = [
+            item_by_name[name]
+            for name, _, _ in pending
+            if final_results[name].status == "UNREACHABLE"
+        ]
+        if wave_idx > 0:
+            recovered = sorted(name for name, _, _ in pending if final_results[name].status == "OK")
+            if recovered:
+                print(
+                    f"[check-updates] Recovered {len(recovered)} upstream(s) on retry wave "
+                    f"{wave_idx + 1}/{len(timeouts)}: {', '.join(recovered)}",
+                    file=sys.stderr,
+                )
+        pending = next_pending
+
+    return sorted(final_results.values(), key=lambda x: x.name)
+
+
+def _format_error_details(
+    results: list[RemoteQueryResult],
+    repo_urls: dict[str, str],
+) -> dict[str, dict[str, str]]:
+    details: dict[str, dict[str, str]] = {}
+    for r in results:
+        if r.status != "OK":
+            details[r.name] = {
+                "url": repo_urls.get(r.name, ""),
+                "ref": r.ref,
+                "status": r.status,
+                "error": r.error or r.status,
+            }
+    return details
+
+
+def _emit_error_details(details: dict[str, dict[str, str]]) -> None:
+    for name, info in sorted(details.items()):
+        print(
+            f"  - {name} [{info['status']}] {info['url']} @ {info['ref']}: {info['error']}",
+            file=sys.stderr,
+        )
+
+
 def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[RemoteQueryResult], dict[str, str]]:
     pkgs = parse_packages(repo_dir / "packages")
     if ffmpeg_ref and "ffmpeg" in pkgs:
@@ -224,19 +383,7 @@ def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[Remot
         repo_urls[k] = v[0]
         items.append((k, v[0], v[1]))
 
-    results: list[RemoteQueryResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        futs = {
-            ex.submit(query_remote, n, u, r, strict_prefix=n in ("ffmpeg", "mpv-winbuild-cmake")): (n, r)
-            for n, u, r in items
-        }
-        for f in concurrent.futures.as_completed(futs):
-            name, ref = futs[f]
-            try:
-                results.append(f.result())
-            except Exception as exc:
-                results.append(RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", str(exc)))
-    results.sort(key=lambda x: x.name)
+    results = _query_remote_batch(items)
     return results, repo_urls
 
 
@@ -302,31 +449,32 @@ def save_snapshot(
     unreachable_packages: list[str] = []
     missing_ref_packages: list[str] = []
     ambiguous_ref_packages: list[str] = []
+    remote_results: list[RemoteQueryResult] = []
     requested_ffmpeg_commit = ffmpeg_commit.strip().lower()
     if requested_ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", requested_ffmpeg_commit):
         raise ValueError("ffmpeg_commit must be a full 40-character lowercase SHA")
     if remote_items:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-            futs = [
-                ex.submit(query_remote, n, u, r, strict_prefix=n in ("ffmpeg", "mpv-winbuild-cmake"))
-                for n, u, r in remote_items
-            ]
-            for f in concurrent.futures.as_completed(futs):
-                res = f.result()
-                if res.status == "OK":
-                    revs[res.name] = res.sha
-                    if re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
-                        full_shas[res.name] = res.full_sha
-                    if res.name == "mpv-winbuild-cmake" and not effective_recipe and re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
-                        effective_recipe = res.full_sha
-                elif res.status == "AMBIGUOUS_REF":
-                    ambiguous_ref_packages.append(res.name)
-                    if res.name in prev_revs_map:
-                        revs[res.name] = prev_revs_map[res.name]
-                else:
-                    (unreachable_packages if res.status == "UNREACHABLE" else missing_ref_packages).append(res.name)
-                    if res.name in prev_revs_map:
-                        revs[res.name] = prev_revs_map[res.name]
+        remote_results = _query_remote_batch(remote_items)
+        for res in remote_results:
+            if res.status == "OK":
+                revs[res.name] = res.sha
+                if re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
+                    full_shas[res.name] = res.full_sha
+                if res.name == "mpv-winbuild-cmake" and not effective_recipe and re.fullmatch(r"[0-9a-f]{40}", res.full_sha):
+                    effective_recipe = res.full_sha
+            elif res.status == "AMBIGUOUS_REF":
+                ambiguous_ref_packages.append(res.name)
+                if res.name in prev_revs_map:
+                    revs[res.name] = prev_revs_map[res.name]
+            else:
+                (unreachable_packages if res.status == "UNREACHABLE" else missing_ref_packages).append(res.name)
+                if res.name in prev_revs_map:
+                    revs[res.name] = prev_revs_map[res.name]
+
+    error_details = _format_error_details(remote_results, repo_urls)
+    if error_details:
+        print("[snapshot] Incomplete remote queries:", file=sys.stderr)
+        _emit_error_details(error_details)
 
     if requested_ffmpeg_commit:
         full_shas["ffmpeg"] = requested_ffmpeg_commit
@@ -350,6 +498,7 @@ def save_snapshot(
         "unreachable_packages": sorted(unreachable_packages),
         "missing_ref_packages": sorted(missing_ref_packages),
         "ambiguous_ref_packages": sorted(ambiguous_ref_packages),
+        "error_details": error_details,
     }
     if repo_sha:
         payload["repo_sha"] = repo_sha
@@ -373,12 +522,13 @@ def ci_check(
 ) -> int:
     cur_clang = detect_clang_version(repo_dir)
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
-    results, _repo_urls = query_all_upstream(repo_dir, ffmpeg_ref=effective_ffmpeg_ref)
+    results, repo_urls = query_all_upstream(repo_dir, ffmpeg_ref=effective_ffmpeg_ref)
 
     reachable_revs = {r.name: r.sha for r in results if r.status == "OK"}
     unreachable = sorted(r.name for r in results if r.status == "UNREACHABLE")
     missing_ref = sorted(r.name for r in results if r.status == "MISSING_REF")
     ambiguous = sorted(r.name for r in results if r.status == "AMBIGUOUS_REF")
+    error_details = _format_error_details(results, repo_urls)
 
     local_recipe_sha = git_out(["-C", str(repo_dir), "rev-parse", "HEAD"]).lower()
     if re.fullmatch(r"[0-9a-f]{40}", local_recipe_sha):
@@ -391,9 +541,16 @@ def ci_check(
     ffmpeg_res = next((r for r in results if r.name == "ffmpeg"), None)
     ffmpeg_commit = ffmpeg_res.full_sha if (ffmpeg_res and ffmpeg_res.status == "OK") else ""
     invalid_ffmpeg_commit = ffmpeg_res is not None and ffmpeg_res.status == "OK" and not re.fullmatch(r"[0-9a-f]{40}", ffmpeg_commit)
-    if invalid_ffmpeg_commit and "ffmpeg" not in missing_ref:
-        missing_ref.append("ffmpeg")
-        missing_ref.sort()
+    if invalid_ffmpeg_commit:
+        if "ffmpeg" not in missing_ref:
+            missing_ref.append("ffmpeg")
+            missing_ref.sort()
+        error_details["ffmpeg"] = {
+            "url": repo_urls.get("ffmpeg", ""),
+            "ref": ffmpeg_res.ref,
+            "status": "MISSING_REF",
+            "error": "ffmpeg did not resolve to a full 40-character commit SHA",
+        }
 
     verification_complete = (not unreachable) and (not missing_ref) and (not ambiguous)
 
@@ -418,6 +575,7 @@ def ci_check(
             "unreachable_packages": unreachable,
             "missing_ref_packages": missing_ref,
             "ambiguous_ref_packages": ambiguous,
+            "error_details": error_details,
             "clang_version": cur_clang,
             "ffmpeg_ref": effective_ffmpeg_ref,
             "ffmpeg_commit": ffmpeg_commit,
@@ -430,6 +588,7 @@ def ci_check(
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"ERROR: [ci-check] Verification incomplete: {reason}", file=sys.stderr)
+        _emit_error_details(error_details)
         return 1
 
     prev_data: dict = {}
@@ -490,6 +649,7 @@ def ci_check(
         "unreachable_packages": [],
         "missing_ref_packages": [],
         "ambiguous_ref_packages": [],
+        "error_details": error_details,
         "clang_version": cur_clang,
         "ffmpeg_ref": effective_ffmpeg_ref,
         "ffmpeg_commit": ffmpeg_commit,
@@ -541,7 +701,8 @@ def check_updates(repo_dir: Path, snapshot_json: Path) -> None:
     updated, unchanged, new_pkgs, failed = [], [], [], []
     for res in results:
         if res.status != "OK":
-            failed.append((res.name, f"{res.ref} ({res.status})"))
+            detail = f"{res.ref} ({res.status}: {res.error})" if res.error else f"{res.ref} ({res.status})"
+            failed.append((res.name, detail))
         elif res.name not in prev:
             new_pkgs.append((res.name, res.ref, res.sha))
         elif prev[res.name] != res.sha:

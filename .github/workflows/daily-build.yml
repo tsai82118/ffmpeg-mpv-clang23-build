@@ -170,7 +170,20 @@ jobs:
 
       - name: Clone shinchiro/mpv-winbuild-cmake (shallow)
         run: |
-          git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe
+          for attempt in 1 2 3; do
+            rm -rf /tmp/recipe
+            if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=30 \
+              git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              delay=$((attempt * 5))
+              echo "WARNING: Clone attempt ${attempt}/3 failed; retrying in ${delay}s..." >&2
+              sleep "$delay"
+            fi
+          done
+          echo "ERROR: Failed to clone shinchiro/mpv-winbuild-cmake after 3 attempts" >&2
+          exit 1
 
       - name: Fetch previous revisions.json from latest release
         env:

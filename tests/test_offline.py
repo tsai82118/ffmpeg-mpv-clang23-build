@@ -3414,6 +3414,280 @@ endif
             finally:
                 check_updates.query_remote = orig_query
 
+    def test_check_updates_resilience_retry_throttling_and_diagnostics(self) -> None:
+        import contextlib
+        import threading
+        import time
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_updates  # type: ignore
+
+        mujs_url = "https://codeberg.org/ccxvii/mujs.git"
+        ok_ffmpeg = "1" * 40
+        ok_mpv = "2" * 40
+        ok_mujs = "a968144dcf3516635e3cb02d1849ccb4401d3668"
+
+        # 1. run_git() env hardening & thread-local timeout without altering git argv.
+        captured_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, f"{ok_mujs}\tHEAD\n", "")
+
+        with mock.patch.dict(os.environ, {"GIT_HTTP_LOW_SPEED_TIME": "60"}, clear=False), \
+                mock.patch.object(check_updates.subprocess, "run", side_effect=fake_subprocess_run):
+            rc, _out, _err = check_updates.run_git(["ls-remote", mujs_url, "HEAD"], timeout=30)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_calls), 1)
+        cmd, kwargs = captured_calls[0]
+        self.assertEqual(cmd, ["git", "ls-remote", mujs_url, "HEAD"])
+        self.assertEqual(kwargs["timeout"], 30)
+        self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(kwargs["env"]["GIT_HTTP_LOW_SPEED_LIMIT"], "1")
+        self.assertLessEqual(int(kwargs["env"]["GIT_HTTP_LOW_SPEED_TIME"]), 25)
+        self.assertLess(int(kwargs["env"]["GIT_HTTP_LOW_SPEED_TIME"]), 30)
+
+        captured_calls.clear()
+        clean_env = dict(os.environ)
+        clean_env.pop("GIT_HTTP_LOW_SPEED_TIME", None)
+        clean_env.pop("GIT_HTTP_LOW_SPEED_LIMIT", None)
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(check_updates.subprocess, "run", side_effect=fake_subprocess_run):
+            check_updates._THREAD_STATE.git_timeout = 45
+            try:
+                rc, _out, _err = check_updates.run_git(["ls-remote", mujs_url, "HEAD"])
+            finally:
+                check_updates._THREAD_STATE.git_timeout = None
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_calls[0][1]["timeout"], 45)
+        self.assertEqual(captured_calls[0][1]["env"]["GIT_HTTP_LOW_SPEED_LIMIT"], "1")
+        self.assertEqual(captured_calls[0][1]["env"]["GIT_HTTP_LOW_SPEED_TIME"], "40")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe = root / "recipe"
+            (recipe / "toolchain" / "llvm").mkdir(parents=True, exist_ok=True)
+            (recipe / "toolchain" / "llvm" / "llvm.cmake").write_text('set(clang_version "23")\n', encoding="utf-8")
+            (recipe / "packages").mkdir(parents=True, exist_ok=True)
+            (recipe / "packages" / "ffmpeg.cmake").write_text(
+                "ExternalProject_Add(ffmpeg\n    GIT_REPOSITORY https://git.ffmpeg.org/ffmpeg.git\n)\n",
+                encoding="utf-8",
+            )
+            (recipe / "packages" / "mpv.cmake").write_text(
+                "ExternalProject_Add(mpv\n    DEPENDS ffmpeg mujs\n    GIT_REPOSITORY https://github.com/mpv-player/mpv.git\n)\n",
+                encoding="utf-8",
+            )
+            (recipe / "packages" / "mujs.cmake").write_text(
+                f"ExternalProject_Add(mujs\n    GIT_REPOSITORY {mujs_url}\n)\n",
+                encoding="utf-8",
+            )
+            prev_json = root / "prev.json"
+            prev_json.write_text(
+                json.dumps(
+                    {
+                        "clang_version": "23",
+                        "ffmpeg_ref": "master",
+                        "revisions": {
+                            "ffmpeg": ok_ffmpeg[:12],
+                            "mpv": ok_mpv[:12],
+                            "mujs": ok_mujs[:12],
+                            "mpv-winbuild-cmake": "3" * 12,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. Transient UNREACHABLE on wave 1 recovers on wave 2 with progressive timeouts.
+            sleeps: list[float] = []
+            mujs_timeouts: list[int | None] = []
+            mujs_attempts = 0
+            lock = threading.Lock()
+
+            def transient_git(args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
+                nonlocal mujs_attempts
+                if args[:2] == ["-C", str(recipe)]:
+                    return 0, "3" * 40 + "\n", ""
+                url = args[1]
+                eff_timeout = timeout if timeout is not None else getattr(check_updates._THREAD_STATE, "git_timeout", None)
+                if url == mujs_url:
+                    with lock:
+                        mujs_attempts += 1
+                        attempt = mujs_attempts
+                        mujs_timeouts.append(eff_timeout)
+                    if attempt == 1:
+                        return 124, "", f"git command timed out after {eff_timeout}s"
+                    return 0, f"{ok_mujs}\tHEAD\n", ""
+                if "mpv-winbuild-cmake" in url:
+                    return 0, f"{'3' * 40}\trefs/heads/master\n", ""
+                if "ffmpeg" in url:
+                    return 0, f"{ok_ffmpeg}\trefs/heads/master\n", ""
+                return 0, f"{ok_mpv}\tHEAD\n", ""
+
+            out_recovered = root / "recovered.json"
+            stderr_buf = io.StringIO()
+            with mock.patch.object(check_updates, "_sleep", side_effect=sleeps.append), \
+                    mock.patch.object(check_updates, "run_git", side_effect=transient_git), \
+                    contextlib.redirect_stderr(stderr_buf):
+                rc = check_updates.ci_check(recipe, prev_json, "sha1", out_recovered)
+            self.assertEqual(rc, 0, stderr_buf.getvalue())
+            recovered = json.loads(out_recovered.read_text(encoding="utf-8"))
+            self.assertTrue(recovered["verification_complete"])
+            self.assertEqual(recovered["unreachable_packages"], [])
+            self.assertEqual(recovered["error_details"], {})
+            self.assertEqual(sleeps, [4.0])
+            self.assertEqual(mujs_timeouts, [30, 45])
+            self.assertIn("Recovered 1 upstream(s)", stderr_buf.getvalue())
+
+            # 3. Persistent UNREACHABLE fails closed after all 4 waves with detailed diagnostics.
+            sleeps.clear()
+            mujs_timeouts.clear()
+
+            def persistent_git(args: list[str], timeout: int | None = None) -> tuple[int, str, str]:
+                if args[:2] == ["-C", str(recipe)]:
+                    return 0, "3" * 40 + "\n", ""
+                url = args[1]
+                eff_timeout = timeout if timeout is not None else getattr(check_updates._THREAD_STATE, "git_timeout", None)
+                if url == mujs_url:
+                    with lock:
+                        mujs_timeouts.append(eff_timeout)
+                    return 124, "", "git command timed out on codeberg"
+                if "mpv-winbuild-cmake" in url:
+                    return 0, f"{'3' * 40}\trefs/heads/master\n", ""
+                if "ffmpeg" in url:
+                    return 0, f"{ok_ffmpeg}\trefs/heads/master\n", ""
+                return 0, f"{ok_mpv}\tHEAD\n", ""
+
+            out_failed = root / "failed.json"
+            stderr_buf = io.StringIO()
+            with mock.patch.object(check_updates, "_sleep", side_effect=sleeps.append), \
+                    mock.patch.object(check_updates, "run_git", side_effect=persistent_git), \
+                    contextlib.redirect_stderr(stderr_buf):
+                rc = check_updates.ci_check(recipe, prev_json, "sha1", out_failed)
+            self.assertEqual(rc, 1)
+            failed = json.loads(out_failed.read_text(encoding="utf-8"))
+            self.assertFalse(failed["verification_complete"])
+            self.assertFalse(failed["should_build"])
+            self.assertEqual(failed["unreachable_packages"], ["mujs"])
+            self.assertEqual(sleeps, [4.0, 10.0, 20.0])
+            self.assertEqual(mujs_timeouts, [30, 45, 60, 60])
+            self.assertEqual(
+                failed["error_details"]["mujs"],
+                {
+                    "url": mujs_url,
+                    "ref": "HEAD",
+                    "status": "UNREACHABLE",
+                    "error": "git command timed out on codeberg",
+                },
+            )
+            stderr_text = stderr_buf.getvalue()
+            self.assertIn(mujs_url, stderr_text)
+            self.assertIn("git command timed out on codeberg", stderr_text)
+
+            # 4. Deterministic MISSING_REF / AMBIGUOUS_REF are NOT retried.
+            for det_status, list_key in (
+                ("MISSING_REF", "missing_ref_packages"),
+                ("AMBIGUOUS_REF", "ambiguous_ref_packages"),
+            ):
+                sleeps.clear()
+                calls: list[str] = []
+
+                def det_query(
+                    name: str,
+                    _url: str,
+                    ref: str,
+                    *,
+                    strict_prefix: bool = False,
+                    _status: str = det_status,
+                ) -> check_updates.RemoteQueryResult:
+                    with lock:
+                        calls.append(name)
+                    if name == "mujs":
+                        return check_updates.RemoteQueryResult(name, ref, _status, _status, "", f"det {_status}")
+                    sha = ok_ffmpeg if name == "ffmpeg" else ok_mpv
+                    return check_updates.RemoteQueryResult(name, ref, "OK", sha[:12], sha, "")
+
+                out_det = root / f"{det_status.lower()}.json"
+                with mock.patch.object(check_updates, "_sleep", side_effect=sleeps.append), \
+                        mock.patch.object(check_updates, "query_remote", side_effect=det_query):
+                    rc = check_updates.ci_check(recipe, prev_json, "sha1", out_det)
+                self.assertEqual(rc, 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(calls.count("mujs"), 1)
+                det_data = json.loads(out_det.read_text(encoding="utf-8"))
+                self.assertEqual(det_data[list_key], ["mujs"])
+                self.assertEqual(det_data["error_details"]["mujs"]["status"], det_status)
+
+            # 5. Per-host semaphore caps concurrent non-GitHub host queries.
+            active_on_codeberg = 0
+            peak_on_codeberg = 0
+            codeberg_items = [
+                (f"pkg-{i}", f"https://codeberg.org/org/repo-{i}.git", "HEAD")
+                for i in range(6)
+            ]
+
+            def slow_codeberg_query(
+                name: str, _url: str, ref: str, *, strict_prefix: bool = False
+            ) -> check_updates.RemoteQueryResult:
+                nonlocal active_on_codeberg, peak_on_codeberg
+                with lock:
+                    active_on_codeberg += 1
+                    peak_on_codeberg = max(peak_on_codeberg, active_on_codeberg)
+                try:
+                    time.sleep(0.05)
+                    return check_updates.RemoteQueryResult(name, ref, "OK", ok_mujs[:12], ok_mujs, "")
+                finally:
+                    with lock:
+                        active_on_codeberg -= 1
+
+            with mock.patch.object(check_updates, "query_remote", side_effect=slow_codeberg_query):
+                batch_results = check_updates._query_remote_batch(codeberg_items, wave_timeouts=(30,), retry_delays=())
+            self.assertEqual(len(batch_results), 6)
+            self.assertTrue(all(r.status == "OK" for r in batch_results))
+            self.assertLessEqual(peak_on_codeberg, check_updates.DEFAULT_OTHER_HOST_CONCURRENCY)
+
+            # 6. save_snapshot() also retries transient UNREACHABLE remotes cleanly.
+            sleeps.clear()
+            snap_attempts = 0
+
+            def snap_query(
+                name: str, _url: str, ref: str, *, strict_prefix: bool = False
+            ) -> check_updates.RemoteQueryResult:
+                nonlocal snap_attempts
+                if name == "mujs":
+                    with lock:
+                        snap_attempts += 1
+                        attempt = snap_attempts
+                    if attempt == 1:
+                        return check_updates.RemoteQueryResult(name, ref, "UNREACHABLE", "UNREACHABLE", "", "timeout")
+                    return check_updates.RemoteQueryResult(name, ref, "OK", ok_mujs[:12], ok_mujs, "")
+                sha = ok_ffmpeg if name == "ffmpeg" else ok_mpv
+                return check_updates.RemoteQueryResult(name, ref, "OK", sha[:12], sha, "")
+
+            snap_out = root / "snap.json"
+            with mock.patch.object(check_updates, "_sleep", side_effect=sleeps.append), \
+                    mock.patch.object(check_updates, "query_remote", side_effect=snap_query):
+                snap_rc = check_updates.save_snapshot(recipe, root / "no-src", snap_out, recipe_commit="3" * 40)
+            self.assertEqual(snap_rc, 0)
+            self.assertEqual(sleeps, [4.0])
+            snap_data = json.loads(snap_out.read_text(encoding="utf-8"))
+            self.assertTrue(snap_data["verification_complete"])
+            self.assertEqual(snap_data["unreachable_packages"], [])
+            self.assertEqual(snap_data["error_details"], {})
+
+        # 7. build-ci.sh and daily-build.yml expose git low-speed abort and clone retries.
+        build_ci = (REPO_ROOT / "scripts" / "build-ci.sh").read_text(encoding="utf-8")
+        self.assertIn('export GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT:-0}"', build_ci)
+        self.assertIn('export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}"', build_ci)
+        self.assertIn('export GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}"', build_ci)
+
+        daily_yml = (REPO_ROOT / ".github" / "workflows" / "daily-build.yml").read_text(encoding="utf-8")
+        clone_marker = "- name: Clone shinchiro/mpv-winbuild-cmake (shallow)"
+        clone_start = daily_yml.index(clone_marker)
+        clone_section = daily_yml[clone_start:clone_start + 700]
+        self.assertIn("for attempt in 1 2 3; do", clone_section)
+        self.assertIn("GIT_HTTP_LOW_SPEED_TIME=", clone_section)
+
     def test_bundle_toolchain_licenses_and_spdx_precision(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import sync_mpv_shaders  # type: ignore
