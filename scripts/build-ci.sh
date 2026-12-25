@@ -2059,7 +2059,7 @@ run_pgo_pass1_export() {
 
     python3 - "$pgo_prof_out" "$pgo_arch_json" "$GCC_ARCH" "$CLANG_VER" "$clang_full_ver" \
         "$llvm_commit_meta" "$TOOLCHAIN_DIGEST" "$RECIPE_COMMIT" "$built_utc" "$FULL_LTO_TIER" \
-        "$SRC_DIR" "$BUILD_DIR" <<'WRITE_PGO_DESC'
+        "$SRC_DIR" "$BUILD_DIR" "$REVISIONS_JSON" <<'WRITE_PGO_DESC'
 import hashlib
 import json
 from pathlib import Path
@@ -2080,19 +2080,25 @@ import sys
     full_lto_tier,
     src_dir_str,
     build_dir_str,
-) = sys.argv[1:13]
+    revisions_path,
+) = sys.argv[1:]
 
 prof_path = Path(prof_path_str)
 src_dir = Path(src_dir_str)
 build_dir = Path(build_dir_str)
+snapshot = json.loads(Path(revisions_path).read_text(encoding="utf-8"))
 
-def git_head(pkg: str) -> str:
+def upstream_commit(pkg: str) -> str:
+    base = snapshot["upstream_commits"][pkg]
+    expected = snapshot["patched_heads"].get(pkg, base)
     for cand in (src_dir / pkg, build_dir / "packages" / f"{pkg}-prefix" / "src" / pkg):
-        if cand.is_dir():
+        if (cand / ".git").exists():
             r = subprocess.run(["git", "-C", str(cand), "rev-parse", "HEAD"], capture_output=True, text=True)
             sha = r.stdout.strip().lower() if r.returncode == 0 else ""
             if re.fullmatch(r"[0-9a-f]{40}", sha):
-                return sha
+                if sha != expected:
+                    raise SystemExit(f"ERROR: PGO checkout {pkg} changed after Pass 0 ({expected} -> {sha})")
+                return base
     raise SystemExit(f"ERROR: Could not resolve 40-char git HEAD for PGO target checkout {pkg}")
 
 h = hashlib.sha256()
@@ -2117,11 +2123,11 @@ desc = {
     "built_utc": built_utc,
     "upstream_commits": {
         "mpv_winbuild_cmake": recipe_commit,
-        "ffmpeg": git_head("ffmpeg"),
-        "mpv": git_head("mpv"),
-        "x265": git_head("x265"),
-        "vmaf": git_head("vmaf"),
-        "libplacebo": git_head("libplacebo"),
+        "ffmpeg": upstream_commit("ffmpeg"),
+        "mpv": upstream_commit("mpv"),
+        "x265": upstream_commit("x265"),
+        "vmaf": upstream_commit("vmaf"),
+        "libplacebo": upstream_commit("libplacebo"),
     },
 }
 out_p = Path(desc_path_str)
@@ -2626,6 +2632,7 @@ fi
 REVISIONS_JSON="$WORK_DIR/revisions.json"
 python3 "$REPO_ROOT/scripts/check_updates.py" \
     --save "$REPO_DIR" "$SRC_DIR" "$REVISIONS_JSON" \
+    --build-dir "$BUILD_DIR" \
     --repo-sha "$REPO_SHA" \
     --repo-url "$REPO_URL" \
     --ffmpeg-ref "$FFMPEG_REF" \

@@ -15,6 +15,11 @@ import shutil
 import sys
 from typing import Any
 
+if __package__:
+    from .release_revisions import merge_revisions
+else:
+    from release_revisions import merge_revisions
+
 
 CLANG_VER_RE = re.compile(r"^[0-9]{1,3}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -256,12 +261,6 @@ def assemble_pgo_release(
         raise ValueError(f"repository must not be empty (got {repository!r})")
 
     descriptor_paths = _find_at_depth_up_to_2(in_dir, "pgo-arch-*.json")
-    if not descriptor_paths:
-        empty_res = {"count": 0, "arches": [], "files": []}
-        if result_json is not None:
-            _write_json(result_json, empty_res)
-        return 3, empty_res
-
     validated: dict[str, dict[str, Any]] = {}
     baseline_commits: dict[str, str] | None = None
     baseline_clang_full: str | None = None
@@ -280,6 +279,8 @@ def assemble_pgo_release(
             raise ValueError(f"invalid arch in {desc_path}: {arch!r}")
         if arch in validated:
             raise ValueError(f"duplicate PGO descriptor for arch {arch}")
+        if desc_path.name != f"pgo-arch-{arch}.json":
+            raise ValueError(f"PGO descriptor filename does not match arch {arch}")
 
         expected_filename = f"pgo-clang{clang_version}-{arch}.profdata"
         filename = desc.get("filename")
@@ -345,6 +346,26 @@ def assemble_pgo_release(
             "size_bytes": actual_size,
         }
 
+    # pgo-latest is shared by both architectures, including on manual runs.
+    # A single-arch build can still produce its own Actions artifact.
+    missing = sorted(set(VALID_ARCHES) - validated.keys())
+    failures = [p.name for p in _find_at_depth_up_to_2(in_dir, "pgo-status-*.json")]
+    if missing or failures:
+        incomplete = {"count": len(validated), "arches": sorted(validated), "files": [],
+                      "missing": missing, "failure_reports": failures}
+        if result_json is not None:
+            _write_json(result_json, incomplete)
+        return 3, incomplete
+
+    assert baseline_commits is not None
+    revision_paths = {arch: entry["src_path"].parent / "revisions.json" for arch, entry in validated.items()}
+    revisions = merge_revisions(revision_paths, builder=builder_commit, recipe=recipe_commit,
+                                ffmpeg=baseline_commits["ffmpeg"], digest=toolchain_digest)
+    for package, sha in baseline_commits.items():
+        name = "mpv-winbuild-cmake" if package == "mpv_winbuild_cmake" else package
+        if revisions["upstream_commits"].get(name) != sha:
+            raise ValueError(f"PGO upstream commit differs from Pass 0 for {name}")
+
     if out_dir.exists():
         for stale in list(out_dir.glob("*.profdata")) + [
             out_dir / "SHA256SUMS-pgo.txt",
@@ -369,9 +390,7 @@ def assemble_pgo_release(
         }
         sum_lines.append(f"{item['sha256']}  {fname}\n")
 
-    rev_candidates = _find_at_depth_up_to_2(in_dir, "revisions.json")
-    if rev_candidates:
-        shutil.copy2(rev_candidates[0], out_dir / "revisions-pgo.json")
+    _write_json(out_dir / "revisions-pgo.json", revisions)
 
     sums_path = out_dir / "SHA256SUMS-pgo.txt"
     sums_path.write_text("".join(sum_lines), encoding="ascii", newline="\n")
@@ -472,6 +491,9 @@ def verify_pgo_manifest(
     archives = metadata.get("archives")
     if not isinstance(archives, dict) or set(archives) != set(sums):
         raise ValueError("pgo-metadata archives keys must exactly match SHA256SUMS-pgo.txt")
+    required = {f"pgo-clang{expected_clang_ver}-{arch}.profdata" for arch in VALID_ARCHES}
+    if set(archives) != required:
+        raise ValueError(f"Incomplete pgo-latest architecture set: expected {sorted(required)}")
 
     verified: dict[str, dict[str, Any]] = {}
     for filename, manifest_digest in sums.items():

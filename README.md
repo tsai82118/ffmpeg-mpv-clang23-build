@@ -38,6 +38,10 @@
 | `ffmpeg-gpl-win64-clang-<arch>-cfg-<stamp>.zip` | `ffmpeg.exe`, `ffprobe.exe`, `ffplay.exe`, `LICENSE.txt`, `THIRD_PARTY_LICENSES.md`, `revisions.json` | `x86-64-v3`, `x86-64` |
 | `mpv-gpl-win64-clang-<arch>-cfg-<stamp>.zip` | `mpv.exe`, `mpv.com`, 25 curated GLSL shaders (`portable_config/shaders/`), `LICENSES/shaders/`, `Sync-MpvShaders.ps1`, 4 config/catalog files, clean `portable_config/mpv.conf`, `README-MPV-SHADERS.txt`, `LICENSE.txt`, `THIRD_PARTY_LICENSES.md`, `revisions.json` | `x86-64-v3`, `x86-64` |
 
+日期版 tag 固定指向該次 workflow 的 builder commit。公開 Release 前會核對 tag、每個架構的 FFmpeg 與 mpv 原生驗證報告、ZIP 內外的版本紀錄，以及跨架構的上游 commit 和已提交補丁內容。任一檢查失敗就停止發佈。
+
+壓縮包內的 `revisions.json` 用 `upstream_commits` 記錄完整上游 SHA，保留 `revisions` 短碼供更新檢查使用。`patched_heads` 記錄套用補丁後的本機 commit，`committed_patch_sha256` 以檔案模式、blob ID 和路徑比對已提交的變更。Release 附件將各架構的本機 commit 分列於 `patched_heads_by_arch`，避免 `git am` 的提交時間差觸發重建。
+
 ### 架構選擇與 x86-64-v3 硬體前提 / Architecture Selection & x86-64-v3 Prerequisites
 
 | 版本 | 必要 CPU 指令集擴充 | 建議／支援處理器世代與系統條件 | 相容性備註 |
@@ -230,8 +234,10 @@ gh workflow run toolchain.yml -R tsai82118/ffmpeg-mpv-clang23-build -f repackage
 - `SHA256SUMS-pgo.txt` & `pgo-metadata.json`：含 `clang_version`、`toolchain_digest`、熱點清單與完整 40 碼上游 commit SHA，供外部建置腳本（例如 `--pgo-reuse`）進行完整簽章與新鮮度驗證。
 - `pgo-status-<arch>.json`（僅 Pass 1 失敗時）：含 `arch`、`status: "failed"`、`reason`（例如前置檢查、stamp 重置、Ninja dry-run、`ffmpeg-patch`／`mpv-patch` 預套與驗證、插樁建置首個 `FAILED:` 目標或訓練失敗），以及選填的 `error_tail`（字串陣列，最多 30 行／4000 字元；僅在擷取到 `dump_failed_logs` 區段或 patch／Ninja 失敗日誌尾部時寫入）；`publish-pgo` 會將其內容寫入 Step Summary 與日誌，同時保留既有 `pgo-latest` 不更新且不阻斷每日 GPLv3 發佈。
 
+只有同一次執行的兩個架構都完成訓練、通過雜湊驗證，且來源符合 Pass 0 的紀錄，才會更新 `pgo-latest`。手動只建置單一架構時，仍可從該次 Actions 的 `pgo-<arch>` artifact 下載成功產生的 profile。若缺少架構或有失敗報告，Step Summary 會列出原因，既有的共用版本維持不變。
+
 ```powershell
-# 手動立即強制重訓並更新 pgo-latest
+# 手動強制重訓兩個架構，通過驗證後更新 pgo-latest
 gh workflow run daily-build.yml -R tsai82118/ffmpeg-mpv-clang23-build -f force_build=true -f archs=both -f pgo_mode=always
 ```
 

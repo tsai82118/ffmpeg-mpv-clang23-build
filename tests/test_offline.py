@@ -18,6 +18,7 @@ import tarfile
 import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 import zipfile
@@ -465,6 +466,102 @@ def create_compliant_mpv_stage(stage_dir: Path, clang_ver: str = "23") -> Path:
 
 
 class OfflineSuiteTests(unittest.TestCase):
+    def test_native_windows_steps_require_fresh_complete_reports(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        steps = re.findall(r"^      - name: Verify [^\n]+natively on Windows\n.*?^        run: \|\n"
+                           r"((?:          [^\n]*\n)+)", workflow, re.M | re.S)
+        self.assertEqual(len(steps), 2)
+        for pkg, body in zip(("ffmpeg", "mpv"), steps):
+            self.assertIn(f"-License gpl -Package {pkg}", body)
+            self.assertNotIn("$LASTEXITCODE", body)
+        self.assertIn("-ExpectCuratedShaders", steps[1])
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh required to exercise native workflow steps")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            artifacts = root / "artifacts/x86-64"
+            artifacts.mkdir(parents=True)
+            for pkg in ("ffmpeg", "mpv"):
+                (artifacts / f"{pkg}-gpl-win64-clang-x86-64-cfg-test.zip").touch()
+            (root / "scripts/Verify-WindowsBuild.ps1").write_text("""
+param($Target, $License, $Package, [switch]$AllowOpenCL, [switch]$ExpectCuratedShaders, $ReportPath)
+if ($env:CASE -eq 'missing') { return }
+$data = @{ Package=$Package; License=$License; Versions=@{ffmpeg='test'}; RequiredFlagsOk=$true
+           RegistrationsOk=$true; SmokeTests=@{x265='PASS'; aac='PASS (packets=1)'}
+           Mpv=@{Verified=$true}; CuratedShaders=@{CleanMpvConf=$true; GlslCount=25} }
+if ($env:CASE -eq 'partial') { $data.CuratedShaders.GlslCount=24; $data.SmokeTests.aac='FAIL' }
+$data | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath
+if ($env:CASE -eq 'error') { exit 1 }
+""", encoding="utf-8")
+            for body in steps:
+                for case in ("ok", "missing", "partial", "error"):
+                    result = subprocess.run(
+                        [pwsh, "-NoProfile", "-NonInteractive", "-Command", textwrap.dedent(body)], cwd=tmp,
+                        env=dict(os.environ, MATRIX_ARCH="x86-64", RUNNER_TEMP=tmp, CASE=case),
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode == 0, case == "ok", (case, result.stderr))
+
+    def test_dated_release_pins_and_checks_tag_before_publish(self) -> None:
+        daily = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        step = daily.split("- name: Publish dated release as Latest", 1)[1].split("\n      - name:", 1)[0]
+        body = textwrap.dedent(step.split("run: |\n", 1)[1])
+        self.assertNotIn("--target \"main\"", body)
+        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
+        mocks = r"""
+set -e
+git() { echo "$CHECKOUT"; }
+find() { echo 'a.zip'; }
+gh() {
+    echo "$*" >&2
+    case "$1 $2" in
+        'release view') echo 'a.zip' ;;
+        'api --method') return "$CREATE_RC" ;;
+        'api '*) echo "$TAG_SHA_MOCK" ;;
+    esac
+}
+"""
+        for size, mode in ((40, "ok"), (64, "ok"), (64, "checkout"), (64, "403"), (64, "drift")):
+            sha = "a" * size
+            env = dict(os.environ, GH_SHA=sha, BUILD_STAMP="20260101-0000", GH_REPOSITORY="fixture/repo",
+                       CHECKOUT="b" * size if mode == "checkout" else sha, CREATE_RC="1" if mode == "403" else "0",
+                       TAG_SHA_MOCK="c" * size if mode == "drift" else sha)
+            result = subprocess.run([bash, "-c", mocks + body], capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual(result.returncode == 0, mode == "ok", (mode, result.stderr))
+            self.assertEqual("release edit " in result.stderr, mode == "ok", result.stderr)
+            if mode == "checkout":
+                self.assertNotIn("release create", result.stderr)
+            else:
+                self.assertIn(f"--target {sha} --draft", result.stderr)
+                self.assertIn(f"ref=refs/tags/build-20260101-0000 -f sha={sha}", result.stderr)
+
+    def test_daily_cache_restore_and_prune_arch_boundaries(self) -> None:
+        daily = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        prefixes = re.findall(r"restore-keys: \|\n((?:            .+\n)+)", daily)
+        self.assertEqual(len(prefixes), 2)
+        rows = []
+        expected = set()
+        for template in prefixes:
+            self.assertEqual(len(template.strip().splitlines()), 1)
+            prefix = template.strip()
+            self.assertEqual(daily.count("key: " + prefix + "${{ github.run_id }}"), 2)
+            baseline, v3 = (prefix.replace("${{ matrix.arch }}", arch) for arch in ("x86-64", "x86-64-v3"))
+            self.assertFalse(v3.startswith(baseline) or baseline.startswith(v3))
+            for key in (baseline, v3):
+                for suffix, ref in (("9", "main"), ("10", "main"), ("8", "other")):
+                    row = {"id": len(rows) + 1, "key": key + suffix, "ref": "refs/heads/" + ref}
+                    rows.append(row)
+                    if suffix == "9":
+                        expected.add(f"{row['id']}\t{row['key']}")
+        rows.append({"id": 99, "key": "ccache-clang23-x86-64-1", "ref": "refs/heads/main"})
+        code = daily.split("<<'PY_PRUNE_CACHE'\n", 1)[1].split("\n          PY_PRUNE_CACHE", 1)[0]
+        pages = [{"actions_caches": rows[::2]}, {"actions_caches": rows[1::2]}]
+        output = subprocess.check_output([sys.executable, "-c", textwrap.dedent(code)], text=True,
+                                         env=dict(os.environ, GH_REF_NAME="main", CACHES_JSON=json.dumps(pages)))
+        self.assertEqual(set(output.splitlines()), expected)
+
     def test_detect_vm_resources_profiles(self) -> None:
         vm = load_script_module(REPO_ROOT / "scripts" / "detect_vm_resources.py", "test_detect_vm_resources")
         cases = [
@@ -1905,7 +2002,7 @@ MOCK_C_EOF
             "Not Relicensed Under MIT or GPL-3.0",
         ):
             self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
-        self.assertIn('--target "main"', daily_yml)
+        self.assertIn('--target "$GH_SHA"', daily_yml.split("\n  release:\n", 1)[1])
         self.assertIn('--target "main"', toolchain_yml)
         self.assertNotIn('--target "${{ github.sha }}"', daily_yml)
         self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
@@ -2099,7 +2196,8 @@ MOCK_C_EOF
         self.assertIn("sysroot-x86-64(?:-v3)?", toolchain_yml)
         self.assertIn("""awk '$1 == "Digest:" && !found { print $2; found=1 }'""", daily_yml)
         self.assertIn("find /tmp/ccache -type f -size +0c 2>/dev/null -print -quit", daily_yml)
-        self.assertIn("find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' -print -quit", daily_yml)
+        self.assertNotIn("-name 'revisions.json' -print -quit", daily_yml)
+        self.assertIn('scripts/release_revisions.py --dist /tmp/dist --matrix "$MATRIX_JSON"', daily_yml)
         self.assertNotIn("| head -n1", daily_yml)
         self.assertIn('- "off"', daily_yml)
         self.assertNotRegex(daily_yml, r"(?m)^\s+- off$")
@@ -3249,6 +3347,158 @@ endif
             self.assertFalse(incomplete["verification_complete"])
             self.assertEqual(incomplete["ambiguous_ref_packages"], ["ffmpeg"])
 
+    def test_prepatch_snapshot_and_cross_arch_release(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_updates as updates
+        import release_revisions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packages = root / "recipe/packages"
+            packages.mkdir(parents=True)
+            (packages / "ffmpeg.cmake").write_text("""
+set(codec_choice "codec-10bit")
+set(codec_choice "codec-8+10+12bit")
+ExternalProject_Add(ffmpeg
+    DEPENDS ${codec_choice}
+    GIT_REPOSITORY https://example.test/ffmpeg.git
+)
+ExternalProject_Add(codec-10bit
+    DEPENDS x265 optional
+)
+ExternalProject_Add(codec-8+10+12bit
+    DEPENDS x265
+)
+ExternalProject_Add(optional
+    GIT_REPOSITORY https://example.test/optional.git
+)
+""", encoding="utf-8")
+            (packages / "x265.cmake").write_text("""
+ExternalProject_Add(x265
+    GIT_REPOSITORY https://example.test/x265.git
+    PATCH_COMMAND safe_git_patch.sh
+)
+""", encoding="utf-8")
+            self.assertEqual(set(updates.parse_packages(packages)), {"x265", "ffmpeg"})
+            src = root / "src"
+            checkout = src / "x265"
+            checkout.mkdir(parents=True)
+            stamp = root / "build/packages/x265-prefix/src/x265-stamp/HEAD"
+            stamp.parent.mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="test@example.test",
+                           GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="test@example.test")
+                return subprocess.check_output(["git", "-c", "core.autocrlf=false", *args],
+                                               cwd=checkout, env=env, text=True).strip()
+
+            git("init", "--quiet", "--object-format=sha1")
+            source = checkout / "file.bin"
+            source.write_bytes(b"\0base")
+            git("add", "file.bin")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            stamp.write_text(base, encoding="ascii")
+            opts = dict(builder="a" * 64, recipe="b" * 40, ffmpeg="c" * 40, digest="sha256:" + "d" * 64)
+            paths = {arch: root / f"build-{arch}" / "revisions.json" for arch in ("x86-64", "x86-64-v3")}
+            remote = updates.RemoteQueryResult("ffmpeg", "master", "OK", "c" * 12, opts["ffmpeg"])
+
+            def snapshot(arch: str, content: bytes) -> None:
+                source.write_bytes(content)
+                git("add", "file.bin")
+                # Different local commit IDs with the same parent and optional identical content.
+                head = git("commit-tree", git("write-tree"), "-p", base, "-m", arch)
+                git("update-ref", "HEAD", head)
+                with mock.patch.object(updates, "_query_remote_batch", return_value=[remote]):
+                    rc = updates.save_snapshot(
+                        packages.parent, src, paths[arch], repo_sha=opts["builder"], recipe_commit=opts["recipe"],
+                        toolchain_digest=opts["digest"], ffmpeg_ref="master", build_dir=root / "build",
+                    )
+                self.assertEqual(rc, 0)
+                data = json.loads(paths[arch].read_text(encoding="utf-8"))
+                self.assertEqual(data["upstream_commits"]["x265"], base)
+                self.assertEqual(data["patched_heads"]["x265"], head)
+
+            for arch in paths:
+                snapshot(arch, b"\0patch\xff")
+            merged = release_revisions.merge_revisions(paths, **opts)
+            self.assertEqual(merged["revisions"]["x265"], base[:12])
+            self.assertEqual(len({h["x265"] for h in merged["patched_heads_by_arch"].values()}), 2)
+            previous = root / "previous.json"
+            for arch, path in paths.items():
+                for pkg in ("ffmpeg", "mpv"):
+                    archive = path.parent / f"{pkg}-gpl-win64-clang-{arch}-cfg-test.zip"
+                    with zipfile.ZipFile(archive, "w") as zf:
+                        zf.writestr(f"{pkg}/revisions.json", path.read_bytes())
+            (root / "pgo-x86-64").mkdir()
+            (root / "pgo-x86-64/revisions.json").write_text("{}", encoding="utf-8")
+            subprocess.run([sys.executable, release_revisions.__file__, "--dist", str(root),
+                            "--matrix", json.dumps(list(paths)), "--out", str(previous),
+                            "--builder", opts["builder"], "--recipe", opts["recipe"],
+                            "--ffmpeg", opts["ffmpeg"], "--digest", opts["digest"]], check=True)
+            self.assertEqual(json.loads(previous.read_text(encoding="utf-8")), merged)
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("mpv/revisions.json", "{}")
+            with self.assertRaisesRegex(ValueError, "Bundled revisions.json mismatch"):
+                release_revisions.check_archives(paths)
+            release_revisions.check_archives({"x86-64": paths["x86-64"]})
+            result = root / "result.json"
+            for sha, expected in ((base, []), ("f" * 40, ["x265"])):
+                upstream = updates.RemoteQueryResult("x265", "HEAD", "OK", sha[:12], sha)
+                with mock.patch.object(updates, "query_all_upstream", return_value=([remote, upstream], {})), \
+                        mock.patch.object(updates, "git_out", return_value=opts["recipe"]):
+                    self.assertEqual(updates.ci_check(packages.parent, previous, opts["builder"], result,
+                                                     "master", opts["digest"]), 0)
+                decision = json.loads(result.read_text(encoding="utf-8"))
+                self.assertEqual(decision["changed_packages"], expected)
+                self.assertEqual(decision["should_build"], bool(expected))
+
+            snapshot("x86-64", b"\0patch\xfe")
+            with self.assertRaisesRegex(ValueError, "committed_patch_sha256"):
+                release_revisions.merge_revisions(paths, **opts)
+            for key, value in (("verification_complete", False), ("repo_sha", "b" * 64), ("upstream_commits", {})):
+                data = json.loads(paths["x86-64-v3"].read_text(encoding="utf-8"))
+                data[key] = value
+                paths["x86-64"].write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    release_revisions.merge_revisions({"x86-64": paths["x86-64"]}, **opts)
+            for invalid, error in (("bad", "invalid"), ("1" * 40, "not an ancestor"), ("", "missing")):
+                if invalid:
+                    stamp.write_text(invalid, encoding="ascii")
+                else:
+                    stamp.unlink()
+                with self.assertRaisesRegex(ValueError, error):
+                    snapshot("x86-64", b"\0patch")
+
+    def test_pgo_descriptor_checks_pass_zero_and_records_upstream(self) -> None:
+        build = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
+        code = build.split("<<'WRITE_PGO_DESC'\n", 1)[1].split("\nWRITE_PGO_DESC", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = root / "pgo-clang23-x86-64.profdata"
+            prof.write_bytes(b"fixture")
+            desc = root / "pgo-arch-x86-64.json"
+            snapshot = root / "revisions.json"
+            packages = ("x265", "ffmpeg", "mpv", "vmaf", "libplacebo")
+            base = {name: str(i) * 40 for i, name in enumerate(packages)}
+            heads = {**base, "x265": "a" * 40}
+            for name in packages:
+                (root / name / ".git").mkdir(parents=True)
+            snapshot.write_text(json.dumps({"upstream_commits": base, "patched_heads": {"x265": heads["x265"]}}),
+                                encoding="utf-8")
+            args = ["-", str(prof), str(desc), "x86-64", "23", "23.1.8", "", "sha256:" + "d" * 64, "b" * 40,
+                    "2026-12-16T12:00:00Z", "0", tmp, tmp, str(snapshot)]
+
+            def rev_parse(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(argv, 0, heads[Path(argv[2]).name], "")
+
+            with mock.patch.object(sys, "argv", args), mock.patch.object(subprocess, "run", side_effect=rev_parse):
+                exec(code, {})
+                self.assertEqual(json.loads(desc.read_text(encoding="utf-8"))["upstream_commits"]["x265"], base["x265"])
+                heads["mpv"] = "e" * 40
+                with self.assertRaisesRegex(SystemExit, "mpv changed after Pass 0"):
+                    exec(code, {})
+
     def test_check_updates_ci_check(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import check_updates  # type: ignore
@@ -3414,7 +3664,9 @@ endif
             finally:
                 check_updates.query_remote = orig_query
 
-    def test_check_updates_resilience_retry_throttling_and_diagnostics(self) -> None:
+    @mock.patch.object(os, "putenv", side_effect=AssertionError("must not rewrite native Git environment"))
+    @mock.patch.object(os, "unsetenv", side_effect=AssertionError("must not clear native Git environment"))
+    def test_check_updates_resilience_retry_throttling_and_diagnostics(self, _unset: Any, _put: Any) -> None:
         import contextlib
         import threading
         import time
@@ -3434,7 +3686,10 @@ endif
             captured_calls.append((cmd, kwargs))
             return subprocess.CompletedProcess(cmd, 0, f"{ok_mujs}\tHEAD\n", "")
 
-        with mock.patch.dict(os.environ, {"GIT_HTTP_LOW_SPEED_TIME": "60"}, clear=False), \
+        # Restoring os.environ wholesale on Windows can drop empty Git config values
+        # from the native environment inherited by later subprocesses.
+        inherited = dict(os.environ, GIT_HTTP_LOW_SPEED_TIME="60")
+        with mock.patch.object(check_updates, "os", SimpleNamespace(environ=inherited)), \
                 mock.patch.object(check_updates.subprocess, "run", side_effect=fake_subprocess_run):
             rc, _out, _err = check_updates.run_git(["ls-remote", mujs_url, "HEAD"], timeout=30)
         self.assertEqual(rc, 0)
@@ -3451,7 +3706,7 @@ endif
         clean_env = dict(os.environ)
         clean_env.pop("GIT_HTTP_LOW_SPEED_TIME", None)
         clean_env.pop("GIT_HTTP_LOW_SPEED_LIMIT", None)
-        with mock.patch.dict(os.environ, clean_env, clear=True), \
+        with mock.patch.object(check_updates, "os", SimpleNamespace(environ=clean_env)), \
                 mock.patch.object(check_updates.subprocess, "run", side_effect=fake_subprocess_run):
             check_updates._THREAD_STATE.git_timeout = 45
             try:
@@ -3871,6 +4126,7 @@ endif
             self.assertTrue(any("wineserver" in cmd[0] and "-k" in cmd for cmd in seen_cmds))
 
     def test_pgo_release_decide_assemble_and_verify(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
         pgo_rel = load_script_module(REPO_ROOT / "scripts" / "pgo_release.py", "test_pgo_release_module")
         digest_a = "sha256:" + "a" * 64
         digest_b = "sha256:" + "b" * 64
@@ -4038,8 +4294,47 @@ endif
 
             v3_dir = write_arch_artifact("x86-64-v3", b"PROF-V3")
             x64_dir = write_arch_artifact("x86-64", b"PROF-X64")
-            (v3_dir / "revisions.json").write_text('{"revisions":{"ffmpeg":"333333333333"}}\n', encoding="utf-8")
 
+            def write_snapshots(builder: str) -> None:
+                upstream = {("mpv-winbuild-cmake" if k == "mpv_winbuild_cmake" else k): v for k, v in commits.items()}
+                for directory in (v3_dir, x64_dir):
+                    (directory / "revisions.json").write_text(json.dumps({
+                        "saved_utc": "2026-12-16T11:00:00Z", "repo_sha": builder,
+                        "recipe_commit": recipe_sha, "ffmpeg_commit": commits["ffmpeg"],
+                        "verification_complete": True, "toolchain_digest": digest_a,
+                        "upstream_commits": upstream, "revisions": {k: v[:12] for k, v in upstream.items()},
+                    }), encoding="utf-8")
+
+            write_snapshots(builder_sha)
+
+            def assemble(source: Path) -> tuple[int, dict[str, Any]]:
+                return pgo_rel.assemble_pgo_release(
+                    in_dir=source, out_dir=out_dir, repository="tsai82118/ffmpeg-mpv-clang23-build",
+                    clang_version="23", toolchain_digest=digest_a, recipe_commit=recipe_sha,
+                    builder_commit=builder_sha, date_tag="20261216", built_utc="2026-12-16T12:00:00Z",
+                )
+
+            out_dir.mkdir()
+            sentinel = out_dir / "pgo-metadata.json"
+            sentinel.write_bytes(b"previous")
+            for source, missing in ((v3_dir, "x86-64"), (x64_dir, "x86-64-v3")):
+                rc, partial = assemble(source)
+                self.assertEqual((rc, partial["missing"], partial["files"]), (3, [missing], []))
+            failure = x64_dir / "pgo-status-x86-64.json"
+            failure.write_text('{"reason":"training failed"}', encoding="utf-8")
+            rc, partial = assemble(in_dir)
+            self.assertEqual((rc, partial["failure_reports"]), (3, [failure.name]))
+            failure.unlink()
+            for directory in (v3_dir, x64_dir):
+                path = directory / "revisions.json"
+                snap = json.loads(path.read_text(encoding="utf-8"))
+                snap["upstream_commits"]["mpv"] = "e" * 40
+                snap["revisions"]["mpv"] = "e" * 12
+                path.write_text(json.dumps(snap), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "differs from Pass 0"):
+                assemble(in_dir)
+            self.assertEqual(sentinel.read_bytes(), b"previous")
+            write_snapshots(builder_sha)
             res_json = root / "assemble-ok.json"
             ok_rc = pgo_rel.main([
                 "assemble",
@@ -4074,8 +4369,24 @@ endif
             ])
             self.assertEqual(verify_rc, 0)
 
+            # Even mutually consistent sums and metadata cannot omit an arch.
+            removed = "pgo-clang23-x86-64.profdata"
+            meta["archives"].pop(removed)
+            partial_meta = root / "partial-meta.json"
+            partial_meta.write_text(json.dumps(meta), encoding="utf-8")
+            partial_sums = root / "partial-sums.txt"
+            sums = (out_dir / "SHA256SUMS-pgo.txt").read_text(encoding="ascii")
+            partial_sums.write_text("".join(line for line in sums.splitlines(True) if removed not in line), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "Incomplete pgo-latest"):
+                pgo_rel.verify_pgo_manifest(
+                    stage_dir=out_dir, sums_file=partial_sums, metadata_file=partial_meta,
+                    repo="tsai82118/ffmpeg-mpv-clang23-build", expected_clang_ver="23",
+                    expected_toolchain_digest=digest_a,
+                )
+
             # Git SHA-256 (64-char) builder_commit must also assemble and verify cleanly
             builder_sha256 = "54bbadd0e012420418eaa1f4567f5aa093abb7f9ab83d6b17b7331371babaad4"
+            write_snapshots(builder_sha256)
             out_dir_sha256 = root / "pgo-out-sha256"
             ok_sha256_rc = pgo_rel.main([
                 "assemble",
@@ -4106,6 +4417,7 @@ endif
             )
 
             # Negative: cross-arch commit mismatch
+            write_snapshots(builder_sha)
             write_arch_artifact(
                 "x86-64",
                 b"PROF-X64",
@@ -5643,7 +5955,7 @@ endif
         self.assertIn("wait", free_section)
 
         self.assertIn("- name: Restore Cargo registry cache (${{ matrix.arch }})", daily_yml)
-        self.assertIn("cargo-registry-${{ matrix.arch }}-${{ github.run_id }}", daily_yml)
+        self.assertIn("cargo-registry-${{ matrix.arch }}-run-${{ github.run_id }}", daily_yml)
         self.assertIn('-v "/tmp/cargo-cache:/cargo-cache"', daily_yml)
         self.assertIn("--cargo-cache-dir /cargo-cache", daily_yml)
         self.assertIn("--top-jobs 2", daily_yml)
@@ -5659,8 +5971,7 @@ endif
         self.assertIn("actions/caches?per_page=100", prune_seg)
         self.assertIn("actions/caches/${cache_id}", prune_seg)
         self.assertIn("rows[1:]", prune_seg)
-        self.assertIn("ccache-clang23-", prune_seg)
-        self.assertIn("cargo-registry-", prune_seg)
+        self.assertIn("ccache-clang23|cargo-registry", prune_seg)
 
         # Functional test of archive_stage_zip (7z path + zip fallback)
         bash_bin = shutil.which("bash")

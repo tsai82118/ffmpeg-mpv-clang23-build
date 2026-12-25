@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -91,16 +92,21 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
     pkgs: dict[str, tuple[str, str]] = {}
     dependencies: dict[str, set[str]] = {}
     declared_depends: set[str] = set()
+    aliases: dict[str, set[str]] = {}
 
     def dependency_tokens(value: str) -> set[str]:
         return {
             token.strip('"\'')
             for token in re.split(r"[\s;]+", value.strip())
-            if token and "${" not in token and "$<" not in token
+            if token and "$<" not in token
         }
 
     for cm in sorted(pkg_dir.glob("*.cmake")):
         txt = cm.read_text(encoding="utf-8", errors="ignore")
+        # A dependency may select a build variant via set(ffmpeg_x265 "...").
+        # Resolve literal target aliases after reading all package definitions.
+        for key, target in re.findall(r'(?m)^\s*set\((\w+)\s+"?([\w.+-]+)"?\s*\)', txt):
+            aliases.setdefault("${" + key + "}", set()).add(target)
         for m in re.finditer(r"ExternalProject_Add\(\s*([^\s\)]+)([\s\S]*?)\n\)", txt):
             name, body = m.group(1), m.group(2)
 
@@ -140,14 +146,21 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
             pkgs[name] = (url, ref)
 
     if declared_depends.intersection({"mpv", "ffmpeg"}):
-        reachable: set[str] = set()
-        pending = ["mpv", "ffmpeg"]
-        while pending:
-            target = pending.pop()
-            if target in reachable:
-                continue
-            reachable.add(target)
-            pending.extend(dependencies.get(target, set()) - reachable)
+        def closure(roots: list[str]) -> set[str]:
+            reachable: set[str] = set()
+            pending = list(roots)
+            while pending:
+                target = pending.pop()
+                if target not in reachable:
+                    reachable.add(target)
+                    pending.extend(dependencies.get(target, set()) - reachable)
+            return reachable
+
+        # Only include dependencies common to every choice. Do not mix
+        # features or licenses from mutually exclusive CMake branches.
+        for key, variants in aliases.items():
+            dependencies[key] = set.intersection(*(closure([v]) for v in variants))
+        reachable = closure(["mpv", "ffmpeg"])
         pkgs = {name: recipe for name, recipe in pkgs.items() if name in reachable}
     return pkgs
 
@@ -387,6 +400,27 @@ def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[Remot
     return results, repo_urls
 
 
+def _checkout_revision(checkout: Path, head: str, stamp: Path, name: str) -> tuple[str, str]:
+    """Return the pre-patch commit and a stable digest of committed changes."""
+    # force_rebuild_git writes this before PATCH_COMMAND. @{u} can move
+    # between download and packaging and is absent on detached checkouts.
+    base = stamp.read_text(encoding="ascii").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise ValueError(f"{name}: invalid pre-patch revision stamp {stamp}")
+    if base == head:
+        return head, ""
+    git = ["-C", str(checkout)]
+    if run_git([*git, "merge-base", "--is-ancestor", base, head])[0]:
+        raise ValueError(f"{name}: pre-patch revision {base} is not an ancestor of {head}")
+    # Hash file modes, full blob IDs and NUL-delimited paths, independent of
+    # git am committer dates, text encodings and diff rendering preferences.
+    delta = subprocess.run(
+        ["git", *git, "diff", "--raw", "--no-abbrev", "-z", "--no-renames", base, head, "--"],
+        capture_output=True, check=True, timeout=DEFAULT_GIT_TIMEOUT,
+    )
+    return base, hashlib.sha256(delta.stdout).hexdigest()
+
+
 def save_snapshot(
     repo_dir: Path,
     src_dir: Path,
@@ -398,6 +432,7 @@ def save_snapshot(
     toolchain_digest: str = "",
     prev_revisions: Path | None = None,
     ffmpeg_commit: str = "",
+    build_dir: Path | None = None,
 ) -> int:
     pkgs = parse_packages(repo_dir / "packages")
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
@@ -409,18 +444,41 @@ def save_snapshot(
     }
     revs: dict[str, str] = {}
     full_shas: dict[str, str] = {}
+    patched_heads: dict[str, str] = {}
+    patch_digests: dict[str, str] = {}
     remote_items: list[tuple[str, str, str]] = []
 
     for name, (url, ref) in sorted(pkgs.items()):
         repo_urls[name] = url
         local_checkout = src_dir / name
-        if local_checkout.is_dir():
+        stamp = None
+        if build_dir is not None:
+            prefix_src = build_dir / "packages" / f"{name}-prefix" / "src"
+            if not (local_checkout / ".git").exists():
+                local_checkout = prefix_src / name
+            candidate = prefix_src / f"{name}-stamp" / "HEAD"
+            recipe = repo_dir / "packages" / f"{name}.cmake"
+            if candidate.is_file():
+                stamp = candidate
+            elif recipe.is_file() and "safe_git_patch.sh" in recipe.read_text(encoding="utf-8"):
+                raise ValueError(f"{name}: missing pre-patch revision stamp {candidate}")
+        if (local_checkout / ".git").exists():
             rc, out, _ = run_git(["-C", str(local_checkout), "rev-parse", "HEAD"])
             local_full = out.strip().lower() if rc == 0 else ""
             if re.fullmatch(r"[0-9a-f]{40}", local_full):
+                if stamp is not None:
+                    base, digest = _checkout_revision(local_checkout, local_full, stamp, name)
+                    if base != local_full:
+                        patched_heads[name] = local_full
+                        patch_digests[name] = digest
+                        local_full = base
                 revs[name] = local_full[:12]
                 full_shas[name] = local_full
                 continue
+            if build_dir is not None:
+                raise ValueError(f"{name}: invalid Git HEAD in {local_checkout}")
+        if stamp is not None:
+            raise ValueError(f"{name}: cannot resolve checkout for pre-patch stamp {stamp}")
         remote_items.append((name, url, ref))
 
     effective_recipe = recipe_commit.strip().lower()
@@ -453,6 +511,8 @@ def save_snapshot(
     requested_ffmpeg_commit = ffmpeg_commit.strip().lower()
     if requested_ffmpeg_commit and not re.fullmatch(r"[0-9a-f]{40}", requested_ffmpeg_commit):
         raise ValueError("ffmpeg_commit must be a full 40-character lowercase SHA")
+    if requested_ffmpeg_commit and "ffmpeg" in full_shas and full_shas["ffmpeg"] != requested_ffmpeg_commit:
+        raise ValueError("FFmpeg source checkout differs from the requested commit")
     if remote_items:
         remote_results = _query_remote_batch(remote_items)
         for res in remote_results:
@@ -493,6 +553,9 @@ def save_snapshot(
         "recipe_commit": full_shas.get("mpv-winbuild-cmake", ""),
         "toolchain_digest": toolchain_digest,
         "revisions": dict(sorted(revs.items())),
+        "upstream_commits": full_shas,
+        "patched_heads": patched_heads,
+        "committed_patch_sha256": patch_digests,
         "repo_urls": {k: repo_urls[k] for k in sorted(revs) if k in repo_urls},
         "verification_complete": not unreachable_packages and not missing_ref_packages and not ambiguous_ref_packages,
         "unreachable_packages": sorted(unreachable_packages),
@@ -749,6 +812,7 @@ def main() -> int:
         parser.add_argument("--recipe-commit", default="")
         parser.add_argument("--toolchain-digest", default="")
         parser.add_argument("--prev-revisions", type=Path, default=None)
+        parser.add_argument("--build-dir", type=Path, help="CMake build tree with pre-patch HEAD stamps")
         ns = parser.parse_args()
         return save_snapshot(
             Path(ns.save[0]),
@@ -760,6 +824,7 @@ def main() -> int:
             recipe_commit=ns.recipe_commit,
             toolchain_digest=ns.toolchain_digest,
             prev_revisions=ns.prev_revisions,
+            build_dir=ns.build_dir,
             ffmpeg_commit=ns.ffmpeg_commit,
         )
     elif mode == "--ci-check":

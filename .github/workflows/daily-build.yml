@@ -376,18 +376,17 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: /tmp/ccache
-          key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
+          key: ccache-clang23-${{ matrix.arch }}-run-${{ github.run_id }}
           restore-keys: |
-            ccache-clang23-${{ matrix.arch }}-
+            ccache-clang23-${{ matrix.arch }}-run-
 
       - name: Restore Cargo registry cache (${{ matrix.arch }})
         uses: actions/cache/restore@v6
         with:
           path: /tmp/cargo-cache
-          key: cargo-registry-${{ matrix.arch }}-${{ github.run_id }}
+          key: cargo-registry-${{ matrix.arch }}-run-${{ github.run_id }}
           restore-keys: |
-            cargo-registry-${{ matrix.arch }}-
-            cargo-registry-
+            cargo-registry-${{ matrix.arch }}-run-
 
       - name: Pre-stage curated 25 mpv GLSL shaders (isolated from build container)
         env:
@@ -490,7 +489,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: /tmp/ccache
-          key: ccache-clang23-${{ matrix.arch }}-${{ github.run_id }}
+          key: ccache-clang23-${{ matrix.arch }}-run-${{ github.run_id }}
 
       - name: Prepare and check Cargo registry cache (${{ matrix.arch }})
         id: cargo-cache-check
@@ -508,7 +507,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: /tmp/cargo-cache
-          key: cargo-registry-${{ matrix.arch }}-${{ github.run_id }}
+          key: cargo-registry-${{ matrix.arch }}-run-${{ github.run_id }}
 
       - name: Upload build artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
@@ -549,25 +548,42 @@ jobs:
           name: build-${{ matrix.arch }}
           path: artifacts/${{ matrix.arch }}
 
-      - name: Verify both FFmpeg and mpv archives natively on Windows
+      - name: Verify FFmpeg archive natively on Windows
         shell: pwsh
         env:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = "artifacts/$($env:MATRIX_ARCH)"
-          $ffmpegZip = Get-ChildItem -Path $dir -Filter "ffmpeg-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip" | Select-Object -First 1
-          $mpvZip    = Get-ChildItem -Path $dir -Filter "mpv-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip"    | Select-Object -First 1
-          if (-not $ffmpegZip) { throw "Missing FFmpeg GPL archive in $dir" }
-          if (-not $mpvZip)    { throw "Missing mpv GPL archive in $dir" }
+          $zips = @(Get-ChildItem -Path $dir -File -Filter "ffmpeg-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip")
+          if ($zips.Count -ne 1) { throw "Expected one FFmpeg GPL archive in $dir" }
+          $report = Join-Path $env:RUNNER_TEMP "ffmpeg-$([guid]::NewGuid()).json"
+          & ./scripts/Verify-WindowsBuild.ps1 -Target $zips[0].FullName -License gpl -Package ffmpeg -AllowOpenCL -ReportPath $report
+          if (!$?) { throw 'Native FFmpeg verification failed' }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($result.Package -ne 'ffmpeg' -or $result.License -ne 'gpl' -or !$result.Versions.ffmpeg -or
+              !$result.RequiredFlagsOk -or !$result.RegistrationsOk -or $result.SmokeTests.x265 -ne 'PASS' -or
+              ($result.SmokeTests.psobject.Properties.Value -notmatch '^PASS\b')) {
+            throw 'Incomplete native FFmpeg verification'
+          }
 
-          Write-Host "=== Verifying FFmpeg archive: $($ffmpegZip.Name) ==="
-          & ./scripts/Verify-WindowsBuild.ps1 -Target $ffmpegZip.FullName -License gpl -Package ffmpeg -AllowOpenCL -NoReport
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Write-Host "=== Verifying mpv archive: $($mpvZip.Name) ==="
-          & ./scripts/Verify-WindowsBuild.ps1 -Target $mpvZip.FullName -License gpl -Package mpv -ExpectCuratedShaders -NoReport
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify mpv archive and curated shaders natively on Windows
+        shell: pwsh
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "artifacts/$($env:MATRIX_ARCH)"
+          $zips = @(Get-ChildItem -Path $dir -File -Filter "mpv-gpl-win64-clang-$($env:MATRIX_ARCH)-cfg-*.zip")
+          if ($zips.Count -ne 1) { throw "Expected one mpv GPL archive in $dir" }
+          $report = Join-Path $env:RUNNER_TEMP "mpv-$([guid]::NewGuid()).json"
+          & ./scripts/Verify-WindowsBuild.ps1 -Target $zips[0].FullName -License gpl -Package mpv -ExpectCuratedShaders -ReportPath $report
+          if (!$?) { throw 'Native mpv verification failed' }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($result.Package -ne 'mpv' -or $result.License -ne 'gpl' -or !$result.Mpv.Verified -or
+              !$result.CuratedShaders.CleanMpvConf -or $result.CuratedShaders.GlslCount -ne 25) {
+            throw 'Incomplete native mpv or curated shader verification'
+          }
 
   publish-pgo:
     name: Publish Pre-Trained PGO Profiles (pgo-latest)
@@ -620,10 +636,13 @@ jobs:
           set -e
 
           if [[ "$ASSEMBLE_RC" -eq 3 ]]; then
-            echo "WARNING: Zero valid .profdata profiles assembled; leaving existing pgo-latest release untouched." >&2
+            echo "::warning::Incomplete PGO profile set. Keeping pgo-latest unchanged."
             {
               printf '### Pre-Trained PGO Profiles (`pgo-latest`)\n'
-              printf '%s\n' '- **Status:** Skipped `pgo-latest` update (0 valid profiles produced; existing release left untouched).'
+              printf '%s\n' '- **Status:** Skipped `pgo-latest` update. Both architectures must succeed in the same run.'
+              printf '```json\n'
+              cat /tmp/pgo-assemble.json
+              printf '\n```\n'
               printf '\n'
               printf '%s\n' '#### PGO failure reasons (`pgo-status-*.json`)'
               found_status=0
@@ -689,6 +708,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
           CLANG_VER: ${{ needs.check-updates.outputs.clang_version }}
           DATE_TAG: ${{ steps.assemble.outputs.date_tag }}
         run: |
@@ -715,7 +735,7 @@ jobs:
             done <<<"$EXPECTED_ASSETS"
           else
             gh release create pgo-latest -R "$GH_REPOSITORY" \
-              --target "main" --draft --latest=false \
+              --target "$GH_SHA" --draft --latest=false \
               --title "Pre-Trained LLVM/Clang ${CLANG_VER} GPLv3 PGO Profiles (${DATE_TAG})" \
               --notes-file /tmp/pgo-release-notes.md
             gh release upload pgo-latest "${PROFILES[@]}" -R "$GH_REPOSITORY" --clobber
@@ -745,6 +765,7 @@ jobs:
       - name: Download all architecture artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: build-*
           path: /tmp/dist
 
       - name: Collect assets, generate checksums & release notes
@@ -754,6 +775,8 @@ jobs:
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_SUMMARY: ${{ needs.check-updates.outputs.summary }}
           MATRIX_JSON: ${{ needs.check-updates.outputs.matrix }}
+          RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
+          FFMPEG_COMMIT: ${{ needs.check-updates.outputs.ffmpeg_commit }}
           GH_SERVER_URL: ${{ github.server_url }}
           GH_REPOSITORY: ${{ github.repository }}
           GH_SHA: ${{ github.sha }}
@@ -763,10 +786,9 @@ jobs:
           mkdir -p "$ASSETS"
 
           find /tmp/dist -maxdepth 2 -type f \( -name '*.zip' -o -name 'build-report-*.json' \) -exec cp -f {} "$ASSETS/" \;
-          REV_SRC="$(find /tmp/dist -maxdepth 2 -type f -name 'revisions.json' -print -quit)"
-          if [[ -n "$REV_SRC" ]]; then
-            cp -f "$REV_SRC" "$ASSETS/revisions.json"
-          fi
+          python3 scripts/release_revisions.py --dist /tmp/dist --matrix "$MATRIX_JSON" \
+            --builder "$GH_SHA" --recipe "$RECIPE_COMMIT" --ffmpeg "$FFMPEG_COMMIT" \
+            --digest "$TOOLCHAIN_DIGEST" --out "$ASSETS/revisions.json"
 
           (cd "$ASSETS" && sha256sum *.zip build-report-*.json revisions.json > SHA256SUMS.txt)
           (cd "$ASSETS" && sha256sum -c SHA256SUMS.txt)
@@ -842,10 +864,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
           GH_REPOSITORY: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
         run: |
           TAG="build-${BUILD_STAMP}"
+          [[ "$GH_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && "$(git rev-parse HEAD)" == "$GH_SHA" ]] || {
+            echo "ERROR: release checkout differs from the workflow commit" >&2
+            exit 1
+          }
           gh release create "$TAG" -R "$GH_REPOSITORY" \
-            --target "main" \
+            --target "$GH_SHA" \
             --draft \
             --latest=false \
             --title "Clang 23 GPLv3 Build (${BUILD_STAMP})" \
@@ -856,6 +883,14 @@ jobs:
           if [[ "$EXPECTED_ASSETS" != "$ACTUAL_ASSETS" ]]; then
             echo "ERROR: Uploaded release asset names do not match local assets." >&2
             diff -u <(printf '%s\n' "$EXPECTED_ASSETS") <(printf '%s\n' "$ACTUAL_ASSETS") || true
+            exit 1
+          fi
+          # A draft alone does not materialize a tag. Never move an existing ref.
+          gh api --method POST "repos/$GH_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GH_SHA" --silent
+          TAG_SHA="$(gh api "repos/$GH_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
+          if [[ "$TAG_SHA" != "$GH_SHA" ]]; then
+            echo "ERROR: $TAG resolves to $TAG_SHA, expected $GH_SHA. Leaving release in draft." >&2
             exit 1
           fi
           gh release edit "$TAG" -R "$GH_REPOSITORY" --draft=false --latest
@@ -910,7 +945,7 @@ jobs:
           OLD_CACHES="$(CACHES_JSON="$CACHES_JSON" GH_REF_NAME="$GH_REF_NAME" python3 - <<'PY_PRUNE_CACHE'
           import json, os, re
           target_ref = f"refs/heads/{os.environ['GH_REF_NAME']}"
-          pattern = re.compile(r"^(ccache-clang23-(?:x86-64-v3|x86-64)|cargo-registry-(?:x86-64-v3|x86-64))-(\d+)$")
+          pattern = re.compile(r"^((?:ccache-clang23|cargo-registry)-(?:x86-64-v3|x86-64))-run-(\d+)$")
           groups: dict[str, list[tuple[int, int, str]]] = {}
           try:
               pages = json.loads(os.environ.get("CACHES_JSON", "[]"))
