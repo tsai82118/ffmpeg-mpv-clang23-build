@@ -161,18 +161,18 @@ parse_args() {
             --pgo-step-timeout) PGO_STEP_TIMEOUT="$2"; shift 2 ;;
             --pgo-strict) PGO_STRICT=1; shift ;;
             -h|--help) show_help; exit 0 ;;
-            *) echo "Unknown arg: $1" >&2; exit 2 ;;
+            *) echo "Unknown arg: $1" >&2; build_exit 2 ;;
         esac
     done
 
     case "$GCC_ARCH" in
         x86-64|x86-64-v3) ;;
-        *) echo "ERROR: Invalid --arch '$GCC_ARCH' (expected x86-64 or x86-64-v3)" >&2; exit 2 ;;
+        *) echo "ERROR: Invalid --arch '$GCC_ARCH' (expected x86-64 or x86-64-v3)" >&2; build_exit 2 ;;
     esac
 
     case "$LICENSE" in
         gpl|nonfree) ;;
-        *) echo "ERROR: Invalid --license '$LICENSE' (expected gpl or nonfree)" >&2; exit 2 ;;
+        *) echo "ERROR: Invalid --license '$LICENSE' (expected gpl or nonfree)" >&2; build_exit 2 ;;
     esac
 
     validate_ffmpeg_ref "$FFMPEG_REF"
@@ -252,12 +252,39 @@ fix_host_ownership() {
     done
 }
 
+build_exit() {
+    CI_ERROR_LINE="${BASH_LINENO[0]}"
+    exit "$1"
+}
+
+report_failure() {
+    printf '\n[ci-failure] stage=%s file=build-ci.sh line=%s exit_code=%s\n' "$CI_STAGE" "$2" "$1" >&2
+    python3 "$SCRIPT_DIR/build_diagnostics.py" resources "$WORK_DIR" "$CI_RETRY_LOG" >&2 ||
+        echo "[ci] Resource diagnostics unavailable." >&2
+}
+
 on_exit() {
+    local rc="$1" line="${CI_ERROR_LINE:-$2}"
+    trap - ERR EXIT
+    # Diagnostics and cleanup must not replace the original command's status.
+    if (( rc != 0 )); then set +e; fi
     stop_ci_heartbeat
+    if (( rc != 0 )); then
+        report_failure "$rc" "$line"
+        if [[ "$CI_STAGE" == ninja && -n "${NINJA_LOG:-}" ]]; then
+            dump_failed_logs "$BUILD_DIR" "$NINJA_LOG" "${BUILD_START_STAMP:-}" >&2
+            cleanup_thinlto_cache
+            report_ccache_stats || true
+        fi
+    fi
     if [[ "$FULL_LTO_WRAPPERS_ACTIVE" -eq 1 ]]; then
         restore_full_lto_clang_wrappers
     fi
-    fix_host_ownership
+    [[ -z "$CI_RETRY_LOG" ]] || rm -f -- "$CI_RETRY_LOG"
+    if [[ "$CI_STAGE" != arguments ]]; then
+        fix_host_ownership
+    fi
+    exit "$rc"
 }
 
 log() { printf '\n==> [ci:%s:%s] %s\n' "$LICENSE" "$GCC_ARCH" "$*"; }
@@ -340,119 +367,8 @@ FIXSYM
 }
 
 dump_failed_logs() {
-    local bdir="$1"
-    local ninja_log="${2:-}"
-    python3 - "$bdir" "$ninja_log" <<'DUMPLOG'
-import glob
-import re
-import sys
-from pathlib import Path
-
-bdir = Path(sys.argv[1])
-ninja_log = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
-if not bdir.is_dir():
-    sys.exit(0)
-
-LOG_SUFFIXES = (
-    "-configure-out.log",
-    "-configure-err.log",
-    "-build-out.log",
-    "-build-err.log",
-    "-install-out.log",
-    "-install-err.log",
-)
-
-def is_nonempty_file(p: Path) -> bool:
-    try:
-        return p.is_file() and p.stat().st_size > 0
-    except OSError:
-        return False
-
-selected: list[tuple[str, Path]] = []
-seen: set[Path] = set()
-
-def add_candidate(tag: str, p: Path) -> None:
-    if not is_nonempty_file(p):
-        return
-    try:
-        key = p.resolve()
-    except OSError:
-        key = p
-    if key in seen:
-        return
-    seen.add(key)
-    selected.append((tag, p))
-
-# Priority 1: Exact failed target / See also logs from ninja output
-if ninja_log is not None and ninja_log.is_file():
-    try:
-        ntxt = ninja_log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        ntxt = ""
-
-    for pat in re.findall(r"(/[^ \t\r\n]+-stamp/[^ \t\r\n]+\.log)", ntxt):
-        for matched in sorted(glob.glob(pat)):
-            add_candidate("FAILED TARGET", Path(matched))
-
-    for ln in ntxt.splitlines():
-        if not ln.startswith("FAILED:"):
-            continue
-        for pkg, step in re.findall(r"(?:^|\s)(?:[^\s]*/)?packages/([^/\s]+)-prefix/src/\1-stamp/([A-Za-z0-9_.+-]+)", ln):
-            stamp_dir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
-            pkg_build_dir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-build"
-            add_candidate("FAILED TARGET", stamp_dir / f"{step}-out.log")
-            add_candidate("FAILED TARGET", stamp_dir / f"{step}-err.log")
-            add_candidate("FAILED TARGET", pkg_build_dir / "meson-logs" / "meson-log.txt")
-            add_candidate("FAILED TARGET", pkg_build_dir / "ffbuild" / "config.log")
-            add_candidate("FAILED TARGET", pkg_build_dir / "config.log")
-
-# Priority 2: Unfinished step logs where matching stamp file does not exist
-if not selected:
-    pkg_root = bdir / "packages"
-    all_logs: list[tuple[float, Path]] = []
-    unfinished_logs: list[tuple[float, Path]] = []
-    scan_root = pkg_root if pkg_root.is_dir() else bdir
-    for p in scan_root.rglob("*"):
-        if not is_nonempty_file(p):
-            continue
-        name = p.name
-        matched_suffix = next((suf for suf in LOG_SUFFIXES if name.endswith(suf)), None)
-        if (
-            matched_suffix is None
-            and name != "meson-log.txt"
-            and not (name == "config.log" and (p.parent.name == "ffbuild" or p.parent.name.endswith("-build")))
-        ):
-            continue
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            continue
-        all_logs.append((mtime, p))
-        if matched_suffix is not None:
-            base_stem = name[: -len("-out.log" if matched_suffix.endswith("-out.log") else "-err.log")]
-            if not (p.parent / base_stem).exists():
-                unfinished_logs.append((mtime, p))
-
-    unfinished_logs.sort(key=lambda item: item[0], reverse=True)
-    for _mtime, lp in unfinished_logs:
-        add_candidate("UNFINISHED STEP", lp)
-
-    # Priority 3: Recent non-empty fallback only if Priority 1 & 2 found nothing
-    if not selected:
-        all_logs.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, lp in all_logs[:4]:
-            add_candidate("RECENT", lp)
-
-for tag, lp in selected[:8]:
-    print(f"\n--- [{tag}] Tail of {lp} ---")
-    try:
-        lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError as exc:
-        print(f"(unable to read: {exc})")
-        continue
-    for ln in lines[-100:]:
-        print(ln)
-DUMPLOG
+    python3 "$SCRIPT_DIR/build_diagnostics.py" logs "$1" "${2:-}" "${3:-}" ||
+        echo "[ci] Log diagnostics unavailable." >&2
 }
 
 ensure_host_deps() {
@@ -479,6 +395,7 @@ bin_to_apt = [
     ("glib-compile-resources", "libglib2.0-dev-bin"),
     ("gdk-pixbuf-pixdata", "libgdk-pixbuf2.0-bin"),
     ("ps", "procps"),
+    ("flock", "util-linux"),
     ("wget", "wget"),
     ("jq", "jq"),
     ("gawk", "gawk"),
@@ -526,18 +443,18 @@ CHKDEPS
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
         else
             echo "ERROR: Missing host dependencies (${missing[*]}) and cannot elevate to install. Run: sudo apt-get install -y --no-install-recommends ${missing[*]}" >&2
-            exit 1
+            build_exit 1
         fi
     fi
 
     if ! python3 -c 'import jinja2, mako, jsonschema, yaml, packaging, setuptools, docutils, lxml'; then
         echo "ERROR: Required Python build modules failed import verification." >&2
-        exit 1
+        build_exit 1
     fi
 
     if [[ ! -f /usr/share/aclocal/ltdl.m4 ]]; then
         echo "ERROR: Missing /usr/share/aclocal/ltdl.m4 (libltdl-dev) required by libffi autoreconf." >&2
-        exit 1
+        build_exit 1
     fi
 }
 
@@ -1447,73 +1364,7 @@ VERIFY_PGO_NINJA_PLAN
 }
 
 extract_pgo_error_tail() {
-    local dump_text="${1:-}"
-    local fallback_log="${2:-}"
-    PGO_DUMP_TEXT="$dump_text" python3 - "$fallback_log" <<'EXTRACT_PGO_TAIL'
-import os
-from pathlib import Path
-import re
-import sys
-
-dump_text = os.environ.get("PGO_DUMP_TEXT", "").replace("\r\n", "\n").replace("\r", "\n")
-fallback_path = Path(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
-
-header_re = re.compile(r"^--- \[[^\]]+\] Tail of .+ ---$")
-selected: list[str] = []
-
-raw_lines = [ln.rstrip() for ln in dump_text.splitlines() if ln.strip()]
-if raw_lines:
-    sections: list[tuple[str, list[str]]] = []
-    cur_hdr = ""
-    cur_body: list[str] = []
-    for ln in raw_lines:
-        if header_re.match(ln):
-            if cur_hdr:
-                sections.append((cur_hdr, cur_body))
-            cur_hdr = ln
-            cur_body = []
-        elif cur_hdr:
-            cur_body.append(ln)
-    if cur_hdr:
-        sections.append((cur_hdr, cur_body))
-    if sections:
-        per_sec = 10 if len(sections) <= 3 else 6
-        for hdr, body in sections[:4]:
-            selected.append(hdr)
-            selected.extend(body[-per_sec:])
-    else:
-        selected = raw_lines[-25:]
-elif fallback_path is not None and fallback_path.is_file():
-    try:
-        fb_lines = [
-            ln.rstrip()
-            for ln in fallback_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if ln.strip()
-        ]
-    except OSError:
-        fb_lines = []
-    if fb_lines:
-        failed_idx = next((i for i, ln in enumerate(fb_lines) if ln.startswith("FAILED:")), None)
-        selected = fb_lines[failed_idx : failed_idx + 25] if failed_idx is not None else fb_lines[-25:]
-
-capped: list[str] = []
-total_chars = 0
-for ln in selected:
-    if len(capped) >= 30:
-        break
-    trimmed = ln if len(ln) <= 400 else ln[:397] + "..."
-    projected = total_chars + len(trimmed) + (1 if capped else 0)
-    if projected > 4000:
-        remaining = 4000 - total_chars - (1 if capped else 0)
-        if remaining >= 20:
-            capped.append(trimmed[: remaining - 3] + "...")
-        break
-    capped.append(trimmed)
-    total_chars = projected
-
-if capped:
-    print("\n".join(capped))
-EXTRACT_PGO_TAIL
+    printf '%s\n' "$1" | python3 "$SCRIPT_DIR/build_diagnostics.py" pgo-tail "${2:-}" || true
 }
 
 reapply_pgo_hot_target_patch() {
@@ -1580,7 +1431,7 @@ CHK_PATCH_CMD
         (cd "$BUILD_DIR" && CCACHE_DISABLE=1 sh -c "$patch_cmd") || patch_rc=$?
     fi
     if [[ "$patch_rc" -ne 0 ]]; then
-        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" 2>&1 || true)"
+        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" "$patch_log" "$patch_log" 2>&1 || true)"
         if [[ -n "$pgo_dump_out" ]]; then
             printf '%s\n' "$pgo_dump_out"
         fi
@@ -1895,7 +1746,8 @@ PGOCOM
 
 run_pgo_pass1_export() {
     local pgo_dir pgo_inst_bin pgo_prof_out pgo_arch_json pgo_stamp mpv_meson
-    local pgo_ninja_log cand_bin active_clang_wrapper failed_target="" pgo_dump_out=""
+    local pgo_ninja_log pgo_ninja_line cand_bin active_clang_wrapper failed_target="" pgo_dump_out=""
+    local -a failed_steps
     local clang_full_ver llvm_commit_meta built_utc desc_rc=0 pgo_train_args=()
 
     if [[ "$LICENSE" != "gpl" ]]; then
@@ -1967,12 +1819,15 @@ run_pgo_pass1_export() {
     touch "$pgo_stamp"
     log "Building PGO Pass 1 instrumented hot targets via env injection (${PGO_RESET_TARGETS[*]}) with CCACHE_DISABLE=1"
     start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:pgo:${GCC_ARCH}"
+    pgo_ninja_line=$((LINENO + 1))
     if ! CI_PGO_CLANG_FLAGS="-fprofile-generate" \
         CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" \
         CCACHE_DISABLE=1 \
         ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
+        failed_steps=("${PIPESTATUS[@]}")
+        PGO_FAIL_LINE="$pgo_ninja_line"
         stop_ci_heartbeat
-        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log" 2>&1 || true)"
+        pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log" "$pgo_stamp" 2>&1 || true)"
         if [[ -n "$pgo_dump_out" ]]; then
             printf '%s\n' "$pgo_dump_out"
         fi
@@ -1983,7 +1838,8 @@ run_pgo_pass1_export() {
             PGO_FAIL_REASON="Pass 1 instrumented build failed (see ninja-${GCC_ARCH}-pgo-gen.log)"
         fi
         PGO_FAIL_ERROR_TAIL="$(extract_pgo_error_tail "$pgo_dump_out" "$pgo_ninja_log")"
-        return 1
+        if (( failed_steps[0] != 0 )); then return "${failed_steps[0]}"; fi
+        return "${failed_steps[1]}"
     fi
     stop_ci_heartbeat
 
@@ -2158,9 +2014,14 @@ archive_stage_zip() {
 }
 
 main() {
-set -euo pipefail
+set -Eeuo pipefail
+CI_STAGE=arguments
+CI_ERROR_LINE=""
+CI_RETRY_LOG=""
+trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR
+trap 'on_exit "$?" "$LINENO"' EXIT
 parse_args "$@"
-trap on_exit EXIT
+CI_STAGE=workspace
 
 mkdir -p "$WORK_DIR" "$WORK_DIR/src" "$WORK_DIR/build64-clang-${GCC_ARCH}" "$WORK_DIR/build64-clang-${GCC_ARCH}/x86_64-w64-mingw32" "$CCACHE_DIR" "$OUT_DIR"
 
@@ -2176,8 +2037,18 @@ BUILD_DIR="$WORK_DIR/build64-clang-${GCC_ARCH}"
 MINGW_PREFIX="$BUILD_DIR/x86_64-w64-mingw32"
 RUSTUP_DIR="$WORK_DIR/rustup"
 
+CI_RETRY_LOG="$(mktemp "$WORK_DIR/.ci-retry.XXXXXXXX")" || CI_RETRY_LOG=""
+export CI_RETRY_LOG
+CI_STAGE=host-dependencies
 ensure_host_deps
+if ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: util-linux flock is required for shared prefix installs." >&2
+    build_exit 1
+fi
+export CI_INSTALL_LOCK_FILE="$MINGW_PREFIX/.ci-install.lock"
+unset CI_INSTALL_LOCK_HELD
 
+CI_STAGE=toolchain-fetch
 if [[ "$AUTO_FETCH_TOOLCHAIN" -eq 1 ]] && {
     [[ ! -f "$TOOLCHAIN_DIR/clang-version.txt" ]] || ! compgen -G "$TOOLCHAIN_DIR/clang_root_*" >/dev/null;
 }; then
@@ -2189,20 +2060,24 @@ if [[ "$AUTO_FETCH_TOOLCHAIN" -eq 1 ]] && {
     bash "$SCRIPT_DIR/fetch-toolchain.sh" "${FETCH_ARGS[@]}"
 fi
 
+CI_STAGE=resource-profile
 PROFILE_ARGS=(
     --work-dir "$WORK_DIR"
     --license "$LICENSE"
     --full-lto-tier "$USER_FULL_LTO_TIER"
     --report "$WORK_DIR/vm-resource-report.json"
 )
+if [[ -n "$USER_TOP_JOBS_OVERRIDE" ]]; then
+    PROFILE_ARGS+=(--top-jobs "$USER_TOP_JOBS_OVERRIDE")
+fi
 PROFILE_SHELL="$(python3 "$REPO_ROOT/scripts/detect_vm_resources.py" "${PROFILE_ARGS[@]}" --shell)" || {
     echo "ERROR: VM resource profile detection failed." >&2
-    exit 1
+    build_exit 1
 }
 eval "$PROFILE_SHELL"
 if [[ ! "${AUTO_FULL_LTO_PARTITIONS:-}" =~ ^(0|1)$ ]]; then
     echo "ERROR: AUTO_FULL_LTO_PARTITIONS must be 0 or 1 (LLD COFF SplitModule conflicts with MinGW-w64 UCRT vsprintf above 1)." >&2
-    exit 2
+    build_exit 2
 fi
 TOP_NINJA_JOBS="${USER_TOP_JOBS_OVERRIDE:-$AUTO_TOP_NINJA_JOBS}"
 SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-$AUTO_SUB_MAKEJOBS}"
@@ -2217,6 +2092,7 @@ RUST_TARGET_CPU="x86-64"
 [[ "$GCC_ARCH" == "x86-64-v3" ]] && RUST_TARGET_CPU="x86-64-v3"
 
 export CARGO_BUILD_JOBS
+export CMAKE_BUILD_PARALLEL_LEVEL="$SUB_MAKEJOBS"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 export CARGO_PROFILE_RELEASE_LTO="${AUTO_RUST_LTO:-thin}"
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${USER_CARGO_CODEGEN_UNITS:-$AUTO_CARGO_CODEGEN_UNITS}"
@@ -2232,12 +2108,14 @@ if [[ "$ENABLE_FAST_OPT" -eq 1 ]]; then
     fi
 fi
 log "VM profile=$AUTO_VM_TIER cpus=$AUTO_EFF_CPUS ram=${AUTO_EFF_RAM_GB}GiB jobs(top/sub/lto/cargo)=$TOP_NINJA_JOBS/$SUB_MAKEJOBS/$THINLTO_JOBS/$CARGO_BUILD_JOBS FullLTO=$FULL_LTO_TIER"
+log "Available memory=${AUTO_AVAIL_RAM_GB}GiB automatic job budget=$AUTO_JOB_BUDGET"
 
 if [[ "$ENABLE_VMAF" -eq 1 ]] && ! command -v xxd >/dev/null 2>&1; then
     echo "ERROR: Missing 'xxd' (required by libvmaf -Dbuilt_in_models=true)." >&2
-    exit 1
+    build_exit 1
 fi
 
+CI_STAGE=recipe-checkout
 if [[ -n "$PINNED_RECIPE_COMMIT" ]]; then
     log "Pinning shinchiro/mpv-winbuild-cmake to exact commit $PINNED_RECIPE_COMMIT"
     if [[ ! -d "$REPO_DIR/.git" ]]; then
@@ -2249,7 +2127,14 @@ if [[ -n "$PINNED_RECIPE_COMMIT" ]]; then
         git -C "$REPO_DIR" clean -fd
     fi
     if ! git -C "$REPO_DIR" cat-file -e "${PINNED_RECIPE_COMMIT}^{commit}" 2>/dev/null; then
-        git -C "$REPO_DIR" fetch --depth 1 origin "$PINNED_RECIPE_COMMIT" || git -C "$REPO_DIR" fetch origin
+        git -C "$REPO_DIR" fetch --depth 1 origin "$PINNED_RECIPE_COMMIT" || {
+            fetch_rc=$?
+            echo "[retry] recipe fetch first_exit=$fetch_rc retry=fetch-origin" >&2
+            fetch_rc=0
+            git -C "$REPO_DIR" fetch origin || fetch_rc=$?
+            echo "[retry] recipe fetch retry_exit=$fetch_rc" >&2
+            (( fetch_rc == 0 )) || build_exit "$fetch_rc"
+        }
     fi
     git -C "$REPO_DIR" checkout --detach "$PINNED_RECIPE_COMMIT"
 elif [[ ! -d "$REPO_DIR/.git" ]]; then
@@ -2263,9 +2148,10 @@ fi
 RECIPE_COMMIT="$(git -C "$REPO_DIR" rev-parse HEAD)"
 if [[ -n "$PINNED_RECIPE_COMMIT" && "$RECIPE_COMMIT" != "$PINNED_RECIPE_COMMIT" ]]; then
     echo "ERROR: Pinned recipe commit mismatch (expected $PINNED_RECIPE_COMMIT, got $RECIPE_COMMIT)" >&2
-    exit 1
+    build_exit 1
 fi
 
+CI_STAGE=toolchain-setup
 CLANG_VER=""
 if [[ -f "$TOOLCHAIN_DIR/clang-version.txt" ]]; then
     CLANG_VER="$(tr -d '[:space:]' < "$TOOLCHAIN_DIR/clang-version.txt")"
@@ -2276,7 +2162,7 @@ fi
 CLANG_VER="${CLANG_VER:-23}"
 if [[ ! "$CLANG_VER" =~ ^[0-9]{1,3}$ ]]; then
     echo "ERROR: Invalid Clang major version '${CLANG_VER}' (expected 1-3 decimal digits)." >&2
-    exit 1
+    build_exit 1
 fi
 
 # Wire prebuilt Clang + sysroot + Rust toolchain from image
@@ -2287,7 +2173,7 @@ SRC_RUSTUP="$TOOLCHAIN_DIR/rustup"
 for req_dir in "$SRC_CLANG_ROOT" "$SRC_SYSROOT" "$SRC_RUSTUP"; do
     if [[ ! -d "$req_dir" ]]; then
         echo "ERROR: Required prebuilt toolchain directory missing: $req_dir" >&2
-        exit 1
+        build_exit 1
     fi
 done
 
@@ -2333,7 +2219,7 @@ HOST_CLANG="$CLANG_ROOT/bin/clang"
 CROSS_CLANG="$CLANG_ROOT/bin/x86_64-w64-mingw32-clang"
 if [[ ! -x "$HOST_CLANG" ]]; then
     echo "ERROR: Missing Clang compiler: $HOST_CLANG" >&2
-    exit 1
+    build_exit 1
 fi
 if ! CCACHE_DISABLE=1 "$HOST_CLANG" --version 2>&1 | python3 -c '
 import re, sys
@@ -2350,7 +2236,7 @@ if m.group(1) != expected:
 print(f"Clang major version verified: {m.group(1)}")
 ' "$CLANG_VER"; then
     echo "ERROR: Failed to validate $HOST_CLANG version." >&2
-    exit 1
+    build_exit 1
 fi
 
 # Verify prebuilt toolchain completeness before touching packages
@@ -2363,19 +2249,19 @@ if [[ ! -x "$CLANG_ROOT/bin/clang" ]] \
     || [[ ! -f "$MINGW_PREFIX/lib/libwinpthread.a" ]] \
     || [[ ! -f "$MINGW_PREFIX/.llvm-clang-toolchain-complete" ]]; then
     echo "ERROR: Prebuilt toolchain verification failed for Clang ${CLANG_VER} (${GCC_ARCH})" >&2
-    exit 1
+    build_exit 1
 fi
 for cross_bin in x86_64-w64-mingw32-ar x86_64-w64-mingw32-ranlib x86_64-w64-mingw32-strip x86_64-w64-mingw32-windres x86_64-w64-mingw32-dlltool x86_64-w64-mingw32-pkgconf; do
     if [[ ! -x "$CLANG_ROOT/bin/$cross_bin" ]]; then
         echo "ERROR: Broken or missing cross tool symlink: $CLANG_ROOT/bin/$cross_bin" >&2
         ls -la "$CLANG_ROOT/bin/$cross_bin" >&2 || true
-        exit 1
+        build_exit 1
     fi
 done
 
 if [[ ! -x "$RUSTUP_DIR/.cargo/bin/cargo" || ! -x "$RUSTUP_DIR/.cargo/bin/rustc" ]]; then
     echo "ERROR: Prebuilt Rust toolchain incomplete in $RUSTUP_DIR" >&2
-    exit 1
+    build_exit 1
 fi
 
 if [[ -f "$REPO_DIR/toolchain/rustup.cmake" ]]; then
@@ -2397,6 +2283,7 @@ fi
 log "Using prebuilt LLVM/Clang: $("$CLANG_ROOT/bin/clang" --version | head -n1)"
 
 # Apply all 5 overlays cleanly in dependency order
+CI_STAGE=overlays
 log "Applying Wave 1+1b + Wave 2 + Compat + VMAF + Wave 3 overlays (license=$LICENSE, ffmpeg_ref=$FFMPEG_REF)"
 OVERLAY_ARGS=(--repo "$REPO_DIR" --license "$LICENSE" --ffmpeg-ref "$FFMPEG_REF")
 if [[ -n "$FFMPEG_COMMIT" ]]; then
@@ -2432,7 +2319,9 @@ if [[ "$WHISPER_CPU_ONLY" -eq 1 ]]; then
     WAVE3_ARGS+=(--whisper-cpu-only)
 fi
 python3 "$REPO_ROOT/overlays/apply_wave3_parity.py" "${WAVE3_ARGS[@]}"
+python3 "$REPO_ROOT/overlays/apply_build_limits.py" --repo "$REPO_DIR"
 
+CI_STAGE=lto-setup
 log "Applying selective Full LTO recipe tiers (tier=$FULL_LTO_TIER, C='$ACTIVE_FULL_LTO_C_PKGS', Rust='$ACTIVE_FULL_LTO_RUST_PKGS')"
 python3 "$REPO_ROOT/overlays/apply_full_lto_tiers.py" \
     --repo "$REPO_DIR" \
@@ -2486,6 +2375,7 @@ CMAKE_EXTRA+=("-DCLANG_FLAGS=$CLANG_FLAGS" "-DLLD_FLAGS=$LLD_FLAGS")
 
 patch_llvm_ld_template
 patch_llvm_compiler_template
+CI_STAGE=configure
 log "Configuring CMake (arch=$GCC_ARCH, ccache=$CCACHE_DIR, jobs=$SUB_MAKEJOBS, top_jobs=$TOP_NINJA_JOBS)"
 cmake -G Ninja \
     -B "$BUILD_DIR" \
@@ -2511,9 +2401,10 @@ fi
 
 if ! ninja -C "$BUILD_DIR" -t query llvm-wrapper >/dev/null 2>&1; then
     echo "ERROR: Required 'llvm-wrapper' ninja target not found in $BUILD_DIR; refusing to build with stale prebuilt cross-compiler wrappers." >&2
-    exit 1
+    build_exit 1
 fi
 discard_stale_full_lto_backups
+CI_STAGE=compiler-wrappers
 log "Building llvm-wrapper target to generate live cross-compiler wrappers"
 ninja -C "$BUILD_DIR" -j "$SUB_MAKEJOBS" llvm-wrapper
 relocate_clang_symlinks "$CLANG_ROOT/bin"
@@ -2521,11 +2412,11 @@ sanitize_llvm_ld_wrapper
 if [[ -f "$CROSS_CLANG" ]] && grep -q '^#!' "$CROSS_CLANG"; then
     if ! grep -Fq -- "-march=$GCC_ARCH" "$CROSS_CLANG"; then
         echo "ERROR: Regenerated cross-compiler wrapper $CROSS_CLANG does not reference -march=$GCC_ARCH; refusing to build with stale wrappers." >&2
-        exit 1
+        build_exit 1
     fi
     if ! grep -Fq -- "$MINGW_PREFIX" "$CROSS_CLANG"; then
         echo "ERROR: Regenerated cross-compiler wrapper $CROSS_CLANG does not reference active MINGW_PREFIX $MINGW_PREFIX; refusing to build with stale wrappers." >&2
-        exit 1
+        build_exit 1
     fi
 fi
 
@@ -2534,7 +2425,7 @@ verify_ccache_setup
 for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
     if [[ ! -x "$compiler" ]]; then
         echo "ERROR: Missing Clang compiler: $compiler" >&2
-        exit 1
+        build_exit 1
     fi
 done
 for compiler in "$HOST_CLANG" "$CROSS_CLANG"; do
@@ -2553,12 +2444,13 @@ if m.group(1) != expected:
 print(f"Clang major version verified: {m.group(1)}")
 ' "$CLANG_VER"; then
         echo "ERROR: Failed to validate $compiler version." >&2
-        exit 1
+        build_exit 1
     fi
 done
 
 if [[ "$FULL_LTO_TIER" != "off" ]]; then
     if [[ -w "$CLANG_ROOT/bin" ]]; then
+        CI_STAGE=lto-preflight
         log "Running hybrid Full LTO preflight (tier=$FULL_LTO_TIER, partitions=$FULL_LTO_PARTITIONS)"
         if preflight_hybrid_full_lto && install_full_lto_clang_wrappers; then
             log "Hybrid Full LTO preflight passed; compiler wrappers are active"
@@ -2585,24 +2477,27 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
     fi
 fi
 
+CI_STAGE=ninja
+local -a failed_steps
 NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"
 rm -f "$NINJA_LOG"
 log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
+ninja_line=$((LINENO + 1))
 if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
-    stop_ci_heartbeat
-    cleanup_thinlto_cache
-    report_ccache_stats || true
-    dump_failed_logs "$BUILD_DIR" "$NINJA_LOG"
-    exit 1
+    failed_steps=("${PIPESTATUS[@]}")
+    CI_ERROR_LINE="$ninja_line"
+    if (( failed_steps[0] != 0 )); then exit "${failed_steps[0]}"; fi
+    exit "${failed_steps[1]}"
 fi
 BUILD_INCREMENTAL_OK=1
 stop_ci_heartbeat
 cleanup_thinlto_cache
 report_ccache_stats || true
 
+CI_STAGE=revision-check
 ACTUAL_FFMPEG_HEAD=""
 FFMPEG_SRC_DIR=""
 for candidate in "$SRC_DIR/ffmpeg" "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg"; do
@@ -2614,17 +2509,17 @@ done
 if [[ -n "$FFMPEG_SRC_DIR" ]]; then
     if ! ACTUAL_FFMPEG_HEAD="$(git -C "$FFMPEG_SRC_DIR" rev-parse HEAD)"; then
         echo "ERROR: Could not resolve HEAD in the built FFmpeg source checkout: $FFMPEG_SRC_DIR." >&2
-        exit 1
+        build_exit 1
     fi
 fi
 if [[ -n "$FFMPEG_COMMIT" ]]; then
     if [[ ! "$ACTUAL_FFMPEG_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
         echo "ERROR: Could not read a full FFmpeg git commit from the built source checkout." >&2
-        exit 1
+        build_exit 1
     fi
     if [[ "$ACTUAL_FFMPEG_HEAD" != "$FFMPEG_COMMIT" ]]; then
         echo "ERROR: Built FFmpeg commit mismatch: expected $FFMPEG_COMMIT, got $ACTUAL_FFMPEG_HEAD ($FFMPEG_SRC_DIR)." >&2
-        exit 1
+        build_exit 1
     fi
 fi
 
@@ -2640,6 +2535,7 @@ python3 "$REPO_ROOT/scripts/check_updates.py" \
     --recipe-commit "$RECIPE_COMMIT" \
     --toolchain-digest "$TOOLCHAIN_DIGEST"
 
+CI_STAGE=stage-ffmpeg
 # Stage TWO independent archives: ffmpeg and mpv
 STAGE_ROOT="$WORK_DIR/stage"
 FFMPEG_NAME="ffmpeg-${LICENSE}-win64-clang-${GCC_ARCH}-cfg-${STAMP}"
@@ -2661,14 +2557,15 @@ for exe in ffmpeg.exe ffprobe.exe ffplay.exe; do
         "$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build"; then
         if [[ "$exe" == "ffplay.exe" ]]; then
             echo "ERROR: Required FFmpeg binary missing: ffplay.exe" >&2
-            exit 1
+            build_exit 1
         else
             echo "ERROR: Required FFmpeg binary missing: $exe" >&2
-            exit 1
+            build_exit 1
         fi
     fi
 done
 
+CI_STAGE=licenses-ffmpeg
 python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --repo-license "$REPO_ROOT/licenses/GPL-3.0.txt" \
     --revisions "$REVISIONS_JSON" \
@@ -2679,12 +2576,13 @@ python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --repo-sha "$REPO_SHA" \
     --src-dir "$SRC_DIR"
 
+CI_STAGE=stage-mpv
 log "Staging mpv archive: $MPV_NAME"
 MPV_CAND_DIRS=()
 for d in "$BUILD_DIR"/mpv-x86_64* "$BUILD_DIR/packages/mpv-prefix/src/mpv-build"; do
     [[ -d "$d" ]] && MPV_CAND_DIRS+=("$d")
 done
-copy_exe "mpv.exe" "$MPV_STAGE/mpv.exe" "${MPV_CAND_DIRS[@]}" || { echo "ERROR: Missing mpv.exe" >&2; exit 1; }
+copy_exe "mpv.exe" "$MPV_STAGE/mpv.exe" "${MPV_CAND_DIRS[@]}" || { echo "ERROR: Missing mpv.exe" >&2; build_exit 1; }
 copy_exe "mpv.com" "$MPV_STAGE/mpv.com" "${MPV_CAND_DIRS[@]}" || echo "WARNING: mpv.com not found (continuing)" >&2
 
 cp -f "$REPO_ROOT/scripts/Sync-MpvShaders.ps1" "$MPV_STAGE/Sync-MpvShaders.ps1"
@@ -2697,22 +2595,23 @@ gpu-api=auto
 hwdec=auto-safe
 MPVCONF_EOF
 
+CI_STAGE=curated-shaders
 if [[ -n "$PREBUILT_SHADERS_DIR" ]]; then
     log "Using pre-staged curated shaders from $PREBUILT_SHADERS_DIR (isolated from build container)"
     if [[ ! -d "$PREBUILT_SHADERS_DIR/portable_config/shaders" ]] \
         || [[ ! -f "$PREBUILT_SHADERS_DIR/LICENSES/shaders/SHADER_LICENSES_MANIFEST.md" ]]; then
         echo "ERROR: Incomplete --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
-        exit 1
+        build_exit 1
     fi
     if [[ -e "$PREBUILT_SHADERS_DIR/portable_config/shaders/PlayKit" ]] \
         || [[ -e "$PREBUILT_SHADERS_DIR/portable_config/scripts/input_plus.lua" ]]; then
         echo "ERROR: Forbidden PlayKit/input_plus artifact found in --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
-        exit 1
+        build_exit 1
     fi
     for req_cfg in SHADERS_CATALOG.md mpv-shaders-presets.conf input-shaders.conf shaders-lock.json; do
         if [[ ! -f "$PREBUILT_SHADERS_DIR/portable_config/$req_cfg" ]]; then
             echo "ERROR: Missing $req_cfg in --prebuilt-shaders-dir: $PREBUILT_SHADERS_DIR" >&2
-            exit 1
+            build_exit 1
         fi
         cp -f "$PREBUILT_SHADERS_DIR/portable_config/$req_cfg" "$MPV_STAGE/portable_config/$req_cfg"
     done
@@ -2770,6 +2669,7 @@ norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\n", "\r\n")
 Path(sys.argv[1]).write_bytes(b"\xef\xbb\xbf" + norm.encode("utf-8"))
 README_EOF
 
+CI_STAGE=licenses-mpv
 python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --repo-license "$REPO_ROOT/licenses/GPL-3.0.txt" \
     --revisions "$REVISIONS_JSON" \
@@ -2781,6 +2681,7 @@ python3 "$REPO_ROOT/scripts/bundle_licenses.py" \
     --src-dir "$SRC_DIR"
 
 # Verify both stages independently with verify_build.py
+CI_STAGE=verification-setup
 FFMPEG_CONFIG_MAK="$BUILD_DIR/packages/ffmpeg-prefix/src/ffmpeg-build/ffbuild/config.mak"
 VERIFY_COMMON_FFMPEG=(
     --stage-dir "$FFMPEG_STAGE"
@@ -2822,6 +2723,7 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     VERIFY_COMMON_FFMPEG+=(--smoke)
 fi
 
+CI_STAGE=verify-ffmpeg
 log "Verifying FFmpeg stage (${FFMPEG_NAME})"
 python3 "$REPO_ROOT/scripts/verify_build.py" "${VERIFY_COMMON_FFMPEG[@]}"
 
@@ -2846,9 +2748,11 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     VERIFY_COMMON_MPV+=(--smoke)
 fi
 
+CI_STAGE=verify-mpv
 log "Verifying mpv stage (${MPV_NAME})"
 python3 "$REPO_ROOT/scripts/verify_build.py" "${VERIFY_COMMON_MPV[@]}"
 
+CI_STAGE=archive
 # Archive both packages independently + publish reports & hashes
 log "Archiving independent FFmpeg & mpv zip packages into $OUT_DIR"
 rm -f "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip"
@@ -2861,11 +2765,12 @@ else
     (archive_stage_zip "$STAGE_ROOT" "$MPV_NAME" "$OUT_DIR/${MPV_NAME}.zip") &
     pid_mpv=$!
     archive_rc=0
-    wait "$pid_ff" || archive_rc=1
-    wait "$pid_mpv" || archive_rc=1
-    [[ "$archive_rc" -eq 0 ]] || exit 1
+    wait "$pid_ff" || archive_rc=$?
+    wait "$pid_mpv" || { second_rc=$?; if (( ! archive_rc )); then archive_rc=$second_rc; fi; }
+    [[ "$archive_rc" -eq 0 ]] || build_exit "$archive_rc"
 fi
 
+CI_STAGE=publish-reports
 cp -f "$REVISIONS_JSON" "$OUT_DIR/revisions.json"
 cp -f "$FFMPEG_STAGE/build-report.json" "$OUT_DIR/build-report-ffmpeg-${GCC_ARCH}.json"
 cp -f "$MPV_STAGE/build-report.json" "$OUT_DIR/build-report-mpv-${GCC_ARCH}.json"
@@ -2875,31 +2780,25 @@ log "Completed! Outputs in $OUT_DIR:"
 ls -lh "$OUT_DIR/${FFMPEG_NAME}.zip" "$OUT_DIR/${MPV_NAME}.zip" "$OUT_DIR/SHA256SUMS-${GCC_ARCH}.txt"
 
 if [[ "$EMIT_PGO_PROFDATA" -eq 1 ]]; then
+    CI_STAGE=pgo
     log "Running isolated post-packaging PGO Pass 1 training (${GCC_ARCH})"
     PGO_FAIL_REASON=""
     PGO_FAIL_ERROR_TAIL=""
-    if ! run_pgo_pass1_export; then
+    pgo_rc=0
+    PGO_FAIL_LINE=$((LINENO + 1))
+    run_pgo_pass1_export || pgo_rc=$?
+    if (( pgo_rc != 0 )); then
         PGO_OUT_DIR="${PGO_OUT_DIR:-$OUT_DIR/pgo}"
         mkdir -p "$PGO_OUT_DIR"
         rm -f "$PGO_OUT_DIR/pgo-arch-${GCC_ARCH}.json" "$PGO_OUT_DIR/pgo-clang${CLANG_VER}-${GCC_ARCH}.profdata"
-        PGO_FAIL_ERROR_TAIL="${PGO_FAIL_ERROR_TAIL:-}" python3 - "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" "${PGO_FAIL_REASON:-}" <<'PGO_FAIL_STATUS'
-import json, os, sys
-from pathlib import Path
-reason = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "unknown"
-payload = {"arch": sys.argv[2], "status": "failed", "reason": reason}
-error_tail = [ln for ln in os.environ.get("PGO_FAIL_ERROR_TAIL", "").splitlines() if ln.strip()]
-if error_tail:
-    payload["error_tail"] = error_tail[-30:]
-Path(sys.argv[1]).write_text(
-    json.dumps(payload, indent=2) + "\n",
-    encoding="utf-8",
-    newline="\n",
-)
-PGO_FAIL_STATUS
+        PGO_FAIL_ERROR_TAIL="${PGO_FAIL_ERROR_TAIL:-}" python3 "$SCRIPT_DIR/build_diagnostics.py" pgo-status \
+            "$PGO_OUT_DIR/pgo-status-${GCC_ARCH}.json" "$GCC_ARCH" "${PGO_FAIL_REASON:-}"
         if [[ "$PGO_STRICT" -eq 1 ]]; then
             echo "ERROR: PGO Pass 1 generation failed under --pgo-strict (${PGO_FAIL_REASON:-unknown})." >&2
-            exit 1
+            CI_ERROR_LINE="$PGO_FAIL_LINE"
+            exit "$pgo_rc"
         fi
+        report_failure "$pgo_rc" "$PGO_FAIL_LINE"
         echo "WARNING: Optional PGO Pass 1 generation failed for ${GCC_ARCH}; Pass-0 GPLv3 archives remain valid and unaffected." >&2
     fi
 fi

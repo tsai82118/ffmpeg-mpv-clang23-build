@@ -173,8 +173,12 @@ jobs:
           for attempt in 1 2 3; do
             rm -rf /tmp/recipe
             if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=30 \
-              git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe; then
+              python3 scripts/build_diagnostics.py run recipe-clone git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe; then
+              if [[ "$attempt" -gt 1 ]]; then echo "[retry] recipe clone attempt=$attempt exit_code=0"; fi
               exit 0
+            else
+              clone_rc=$?
+              echo "[retry] recipe clone attempt=$attempt exit_code=$clone_rc" >&2
             fi
             if [[ "$attempt" -lt 3 ]]; then
               delay=$((attempt * 5))
@@ -183,7 +187,7 @@ jobs:
             fi
           done
           echo "ERROR: Failed to clone shinchiro/mpv-winbuild-cmake after 3 attempts" >&2
-          exit 1
+          exit "$clone_rc"
 
       - name: Fetch previous revisions.json from latest release
         env:
@@ -235,7 +239,7 @@ jobs:
             PREV_ARG="/tmp/prev/empty-revisions.json"
           fi
 
-          python3 scripts/check_updates.py \
+          python3 scripts/build_diagnostics.py run upstream-check python3 scripts/check_updates.py \
             --ci-check /tmp/recipe "$PREV_ARG" \
             --repo-sha "$GH_SHA" \
             --ffmpeg-ref "$FFMPEG_REF" \
@@ -394,7 +398,7 @@ jobs:
         run: |
           rm -rf /tmp/prebuilt-shaders
           mkdir -p /tmp/prebuilt-shaders
-          python3 scripts/sync_mpv_shaders.py \
+          python3 scripts/build_diagnostics.py run curated-shaders python3 scripts/sync_mpv_shaders.py \
             --mpv-dir /tmp/prebuilt-shaders \
             --mode Official \
             --skip-input-plus \
@@ -435,14 +439,15 @@ jobs:
           fi
           REPO_LOWER="$(printf '%s' "$GH_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"
-          docker pull "$IMAGE"
+          python3 scripts/build_diagnostics.py run image-pull docker pull "$IMAGE"
           mkdir -p /tmp/work /tmp/ccache /tmp/cargo-cache /tmp/out /tmp/pgo-out
           chmod 777 /tmp/work /tmp/ccache /tmp/cargo-cache /tmp/out /tmp/pgo-out
           PGO_FLAGS=()
           if [[ "$SHOULD_PGO" == "true" ]]; then
             PGO_FLAGS=(--emit-pgo-profdata --pgo-out-dir /pgo-out)
           fi
-          docker run --rm \
+          # Filter both streams before they reach Actions. Return Docker's status.
+          python3 scripts/build_diagnostics.py run container docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
@@ -463,7 +468,6 @@ jobs:
               --toolchain-digest "$TOOLCHAIN_DIGEST" \
               --prebuilt-shaders-dir /prebuilt-shaders \
               --full-lto-tier "$FULL_LTO_TIER" \
-              --top-jobs 2 \
               --cargo-cache-dir /cargo-cache \
               --stamp "$BUILD_STAMP" \
               --repo-url "${GH_SERVER_URL}/${GH_REPOSITORY}" \

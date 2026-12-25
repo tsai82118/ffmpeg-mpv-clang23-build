@@ -566,7 +566,7 @@ gh() {
         vm = load_script_module(REPO_ROOT / "scripts" / "detect_vm_resources.py", "test_detect_vm_resources")
         cases = [
             (2, 12.7, 0.0, "TIGHT_FREE", 1, 2, 1, 1, "0"),
-            (4, 15.6, 9.0, "CI_STANDARD_16G", 1, 4, 2, 2, "0"),
+            (4, 15.6, 9.0, "CI_STANDARD_16G", 2, 2, 2, 2, "0"),
             (8, 24.0, 0.0, "MID_PRO", 2, None, None, None, "1"),
             (16, 52.0, 0.0, "HIGH_RAM", None, None, None, None, "2"),
             (32, 128.0, 0.0, "BEAST_TPU", None, None, None, None, "3"),
@@ -592,7 +592,8 @@ gh() {
         self.assertEqual(ci["AUTO_FULL_LTO_PARTITIONS"], 1)
         clean_gha = vm.compute_profile(4, 15.6, 12.5, 6.0, 140.0)
         self.assertEqual(clean_gha["AUTO_VM_TIER"], "CI_STANDARD_16G")
-        self.assertEqual(clean_gha["AUTO_SUB_MAKEJOBS"], 4)
+        self.assertEqual(clean_gha["AUTO_TOP_NINJA_JOBS"], 2)
+        self.assertEqual(clean_gha["AUTO_SUB_MAKEJOBS"], 2)
         self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_CARGO_BUILD_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_FULL_LTO_TIER"], "0")
@@ -604,6 +605,18 @@ gh() {
         self.assertEqual(busy_wsl["AUTO_FULL_LTO_TIER"], "0")
         starved = vm.compute_profile(4, 16.0, 4.0, 0.0, 140.0)
         self.assertEqual(starved["AUTO_FULL_LTO_TIER"], "off")
+        for cpus, ram, available in ((4, 15.61, 14), (4, 15.61, 7), (4, 15.61, 0), (3, 32, 32),
+                                     (8, 24, 11), (16, 52, 50), (1, 100, 98), (32, 128, 120)):
+            profile = vm.compute_profile(cpus, ram, available, 6, 100)
+            top = profile["AUTO_TOP_NINJA_JOBS"]
+            if available < 10:
+                self.assertEqual(top, 1)
+            for key in ("AUTO_SUB_MAKEJOBS", "AUTO_THINLTO_JOBS", "AUTO_CARGO_BUILD_JOBS"):
+                self.assertGreaterEqual(profile[key], 1)
+                self.assertLessEqual(top * profile[key], profile["AUTO_JOB_BUDGET"])
+            self.assertLessEqual(profile["AUTO_JOB_BUDGET"], cpus)
+        manual = vm.compute_profile(4, 15.6, 14, 6, 100, top_jobs=1)
+        self.assertEqual((manual["AUTO_TOP_NINJA_JOBS"], manual["AUTO_SUB_MAKEJOBS"]), (1, 4))
         mid = vm.compute_profile(8, 24.0, 24.0, 0.0, 140.0)
         high = vm.compute_profile(16, 52.0, 52.0, 0.0, 140.0)
         beast = vm.compute_profile(32, 128.0, 128.0, 0.0, 140.0)
@@ -640,6 +653,13 @@ gh() {
             detect_cpus.assert_called_once()
             self.assertEqual(json.loads(output.getvalue())["swap_gb"], 2.0)
             output = io.StringIO()
+            with mock.patch.object(vm, "detect_memory", return_value={**memory, "avail_ram_gb": 0.0}), \
+                    mock.patch("sys.stdout", output):
+                vm.main(["--work-dir", str(missing_work_dir), "--json"])
+            exhausted = json.loads(output.getvalue())["profile"]
+            self.assertEqual(exhausted["AUTO_AVAIL_RAM_GB"], 0)
+            self.assertEqual(exhausted["AUTO_JOB_BUDGET"], 1)
+            output = io.StringIO()
             with mock.patch("sys.stdout", output):
                 rc = vm.main([
                     "--work-dir", str(missing_work_dir), "--full-lto-tier", "disabled",
@@ -648,6 +668,195 @@ gh() {
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(output.getvalue())["profile"]["AUTO_FULL_LTO_TIER"], "off")
+
+    def test_build_failure_context_and_redaction(self) -> None:
+        diag = [sys.executable, str(REPO_ROOT / "scripts/build_diagnostics.py")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            stamp = build / "packages/pkg-prefix/src/pkg-stamp"
+            stamp.mkdir(parents=True)
+            out = stamp / "pkg-build-out.log"
+            err = stamp / "pkg-build-err.log"
+            out.write_text("make: *** [all] Error 2\n", encoding="utf-8")
+            err.write_text("\n".join([
+                "checking conftest.c: error: expected probe failure",
+                *[f"before-{i:03d}" for i in range(45)],
+                "file.c:10:7: \x1b[31mfatal error:\x1b[0m missing header",
+                *[f"after-{i:03d}" for i in range(150)],
+                "error: later failure", "Authorization: Bearer SECRET_MARKER",
+                "::add-mask::fake", "tail-marker",
+            ]), encoding="utf-8")
+            outside = root / "outside-stamp"
+            outside.mkdir()
+            (outside / "p-build-err.log").write_text("outside-marker", encoding="utf-8")
+            ninja = root / "ninja.log"
+            ninja.write_text("FAILED: packages/pkg-prefix/src/pkg-stamp/pkg-build\n"
+                             f"See also {outside.as_posix()}/p-build-err.log\n", encoding="utf-8")
+            result = subprocess.run([*diag, "logs", str(build), str(ninja)], check=True,
+                                    capture_output=True, text=True, timeout=10)
+            summary, tail = result.stdout.split("--- [FAILED TARGET] Tail of", 1)
+            self.assertIn("pkg-build-err.log:47", summary)
+            self.assertIn("before-015", summary)
+            self.assertNotIn("before-014", summary)
+            self.assertIn("after-029", summary)
+            self.assertNotIn("after-030", summary)
+            self.assertNotIn("later failure", summary)
+            self.assertIn("after-054", tail)
+            self.assertNotIn("after-053", tail)
+            self.assertIn("tail-marker", tail)
+            self.assertNotIn("outside-marker", result.stdout)
+            self.assertNotIn("SECRET_MARKER", result.stdout)
+            self.assertNotIn("\n::", result.stdout)
+            # Ignore a stale log on incremental builds and use the failing Ninja command instead.
+            marker = root / "start"
+            marker.touch()
+            for path in (out, err):
+                os.utime(path, (1, 1))
+            ninja.write_text("FAILED: packages/pkg-prefix/src/pkg-stamp/pkg-build\n"
+                             "error[E0425]: unknown name\nninja: build stopped.\n", encoding="utf-8")
+            stale = subprocess.run([*diag, "logs", str(build), str(ninja), str(marker)],
+                                   capture_output=True, text=True, check=True, timeout=10)
+            self.assertNotIn("tail-marker", stale.stdout)
+            self.assertIn("[FIRST ERROR] build console:2", stale.stdout)
+            self.assertIn("ninja: build stopped", stale.stdout)
+
+    def test_failure_diagnostics_retry_and_resource_fallbacks(self) -> None:
+        diag = load_script_module(REPO_ROOT / "scripts/build_diagnostics.py", "test_build_diagnostics")
+        window = diag.Excerpt()
+        for i, line in enumerate([
+            "Text file busy", "[safe-make] Serial -j1 retry succeeded in /work",
+            "FAILED: pkg", "make: *** [all] Error 2", "ld.lld: error: undefined symbol: symbol",
+        ], 1):
+            window.add(i, line)
+        self.assertEqual(window.line, 5)
+        self.assertEqual(len(list(diag.safe_lines(io.BytesIO(b"x" * 150000 + b"\nnext\n")))), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "memory.events").write_text("oom 4\noom_kill 2\noom_group_kill 1\n", encoding="ascii")
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                diag.resource_summary(root, root)
+                self.assertIn("oom=4 oom_kill=2 oom_group_kill=1", output.getvalue())
+            (root / "memory.events").unlink()
+            (root / "memory").mkdir()
+            (root / "memory/memory.oom_control").write_text("oom_kill 3\n", encoding="ascii")
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                diag.resource_summary(root, root)
+                self.assertIn("oom=n/a oom_kill=3", output.getvalue())
+            stamp = root / "packages/pkg-prefix/src/pkg-stamp"
+            stamp.mkdir(parents=True)
+            (stamp / "pkg-install-out.log").write_text("error: stale success", encoding="utf-8")
+            (stamp / "pkg-install").touch()
+            (stamp / "pkg-build-err.log").write_text("error: relevant failure", encoding="utf-8")
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                diag.dump_logs(root, None)
+                self.assertIn("UNFINISHED STEP", output.getvalue())
+                self.assertNotIn("stale success", output.getvalue())
+
+    def test_build_console_filter_and_status(self) -> None:
+        diag = [sys.executable, str(REPO_ROOT / "scripts/build_diagnostics.py")]
+        lines = [
+            "https://name:SECRET_MARKER@example.com/repo", "https://example.com/a?sig=SECRET_MARKER",
+            "Authorization: Basic SECRET_MARKER", 'config = {"password": "SECRET_MARKER"}',
+            "ghp_SECRET_MARKER", "github_pat_SECRET_MARKER", "--token SECRET_MARKER",
+            "credential=SECRET_MARKER", "ENV_VALUE_MARKER", "cookie: s=SECRET_MARKER",
+            "-----BEGIN OPENSSH PRIVATE KEY-----", "PRIVATE_MARKER", "-----END OPENSSH PRIVATE KEY-----",
+            "::error::unexpected", "##[warning]unexpected",
+        ]
+        env = dict(os.environ, TEST_API_KEY="ENV_VALUE_MARKER", PGO_FAIL_ERROR_TAIL="\n".join(lines))
+        child = ("import sys; print('normal progress'); print(" + repr("\n".join(lines)) + "); "
+                 "print('ld.lld: error: missing definition', file=sys.stderr); sys.exit(37)")
+        failed = subprocess.run([*diag, "run", "upstream-check", sys.executable, "-c", child], env=env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(failed.returncode, 37, failed.stderr)
+        self.assertIn("normal progress", failed.stdout)
+        self.assertIn("[ci-failure] stage=upstream-check exit_code=37", failed.stdout)
+        self.assertIn("[FIRST ERROR]", failed.stdout)
+        self.assertIn("ld.lld: error: missing definition", failed.stdout)
+        for key in ("RAM available/total", "swap free/total", "disk free/total", "oom_kill=", "exit_code=37"):
+            self.assertIn(key, failed.stdout)
+        self.assertNotRegex(failed.stdout + failed.stderr, r"_MARKER|(?m:^\s*::)|##\[")
+        success = subprocess.run([*diag, "run", "container", sys.executable, "-c", "print('ok')"],
+                                 capture_output=True, text=True, timeout=15, check=True)
+        self.assertEqual(success.stdout.strip(), "ok")
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "pgo.json"
+            subprocess.run([*diag, "pgo-status", str(status), "x86-64", "token=SECRET_MARKER"],
+                           check=True, env=env, timeout=10)
+            self.assertNotIn("_MARKER", status.read_text(encoding="utf-8"))
+        workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/build_diagnostics.py run container docker run", workflow)
+        self.assertIn("scripts/build_diagnostics.py run upstream-check python3 scripts/check_updates.py", workflow)
+        self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 2)
+
+    def test_package_job_limits_and_install_locks(self) -> None:
+        limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "test_build_limits")
+        tiers = load_script_module(REPO_ROOT / "overlays/apply_full_lto_tiers.py", "test_limit_lto")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "packages"
+            pkg.mkdir()
+            top = root / "CMakeLists.txt"
+            top.write_text("""cmake_minimum_required(VERSION 3.19)
+project(offline NONE)
+include(ExternalProject)
+set(CPU_COUNT 32)
+set(MAKEJOBS ${CPU_COUNT})
+set(MINGW_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/shared prefix")
+include(packages/opus.cmake)
+""", encoding="utf-8")
+            recipe = pkg / "opus.cmake"
+            recipe.write_text("""ExternalProject_Add(opus
+    DOWNLOAD_COMMAND ""
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ninja -C <BINARY_DIR>
+    INSTALL_COMMAND ninja -C <BINARY_DIR> install
+        COMMAND ${CMAKE_COMMAND} -E echo installed
+    LOG_BUILD 1 LOG_INSTALL 1
+)
+""", encoding="utf-8")
+            other = pkg / "other.cmake"
+            other.write_text("""ExternalProject_Add(mixed
+    BUILD_COMMAND ${EXEC}
+        cargo -C <SOURCE_DIR> xtask install
+        --prefix ${MINGW_INSTALL_PREFIX}
+    INSTALL_COMMAND ""
+)
+ExternalProject_Add(nested
+    BUILD_COMMAND ninja -C <BINARY_DIR> -j1
+    INSTALL_COMMAND
+        ${MAKE} install
+        COMMAND python3 post_install.py
+)
+""", encoding="utf-8")
+            for idx in range(2):
+                self.assertEqual(limits.apply(root), 5)
+                tiers.patch_packages(root, "gpl", ["opus"], [], False)
+                actual = [p.read_text(encoding="utf-8") for p in (top, recipe, other)]
+                if idx:
+                    self.assertEqual(actual, previous)
+                previous = actual
+            self.assertIn("BUILD_COMMAND env FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto ninja -j${MAKEJOBS}", actual[1])
+            self.assertIn("INSTALL_COMMAND " + limits.GUARD + " env FULL_LTO_PROMOTE=1", actual[1])
+            self.assertIn("COMMAND " + limits.GUARD + " ${CMAKE_COMMAND}", actual[1])
+            self.assertIn('INSTALL_COMMAND ""', actual[2])
+            self.assertIn("BUILD_COMMAND " + limits.GUARD + " ${EXEC}", actual[2])
+            self.assertIn("BUILD_COMMAND ninja -C <BINARY_DIR> -j1", actual[2])
+            self.assertIn("INSTALL_COMMAND " + limits.GUARD + " ${MAKE} install", actual[2])
+            self.assertIn("COMMAND " + limits.GUARD + " python3 post_install.py", actual[2])
+            if shutil.which("cmake") and shutil.which("ninja"):
+                build = root / "build"
+                for jobs in (2, 1):
+                    subprocess.run(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja", f"-DMAKEJOBS={jobs}"],
+                                   check=True, capture_output=True, timeout=30)
+                    command = next(build.rglob("opus-install-*.cmake")).read_text(encoding="utf-8")
+                    self.assertIn("CI_INSTALL_LOCK_HELD=1", command)
+                    self.assertIn(f"-j{jobs}", command)
+                    self.assertIn("shared prefix/.ci-install.lock", command)
+        build_script = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
+        self.assertLess(build_script.index("apply_wave3_parity.py"), build_script.index("apply_build_limits.py"))
+        self.assertLess(build_script.index("apply_build_limits.py"), build_script.index("apply_full_lto_tiers.py"))
+        self.assertIn('export CI_INSTALL_LOCK_FILE="$MINGW_PREFIX/.ci-install.lock"', build_script)
 
     def test_extract_whisper_version_fallbacks(self) -> None:
         helper = load_script_module(REPO_ROOT / "overlays" / "wave3_helper.py", "test_wave3_whisper_version")
@@ -1502,6 +1711,11 @@ MOCK_C_EOF
             llvm_updates = checker.check_llvm(lock)
         self.assertEqual({item["severity"] for item in llvm_updates}, {"CRITICAL/RELEASE", "MAJOR"})
         self.assertEqual({item["latest"] for item in llvm_updates}, {"23.1.9", "24.1.0"})
+        with mock.patch.object(checker, "git_output", return_value=llvm_tags.rsplit("\n", 1)[0]):
+            self.assertEqual([u["latest"] for u in checker.check_llvm(lock)], ["23.1.9"])
+        upgraded = {**lock, "clang_version": "24", "clang_full_version": "24.1.0"}
+        with mock.patch.object(checker, "git_output", return_value=llvm_tags):
+            self.assertEqual(checker.check_llvm(upgraded), [])
         with mock.patch.object(checker, "git_output", return_value=rust_tags):
             self.assertEqual(checker.check_rust(lock), [])
         with mock.patch.object(checker, "git_output", return_value="a" * 40 + "\trefs/tags/v14.0.0\n"):
@@ -4981,16 +5195,13 @@ ExternalProject_Add(x265
         self.assertIn("preflight failed: ld --version/-v broke under CI_PGO_LLD_FLAGS", build_ci)
         self.assertIn("preflight failed: -nostartfiles -nodefaultlibs PDB=1 link failed", build_ci)
         self.assertIn("x86_64-pc-windows-gnu/libclang_rt.profile.a", build_ci)
-        self.assertIn('"reason": reason', build_ci)
+        self.assertIn('build_diagnostics.py" pgo-status', build_ci)
         self.assertIn("extract_pgo_error_tail", build_ci)
         self.assertIn("PGO_FAIL_ERROR_TAIL", build_ci)
 
-        dumplog_py = extract_heredoc("<<'DUMPLOG'\n", "DUMPLOG")
-        tail_py = extract_heredoc("<<'EXTRACT_PGO_TAIL'\n", "EXTRACT_PGO_TAIL")
+        diagnostics = [sys.executable, str(REPO_ROOT / "scripts/build_diagnostics.py")]
         with tempfile.TemporaryDirectory() as tmp:
             troot = Path(tmp)
-            dump_script = troot / "dumplog.py"
-            dump_script.write_text(dumplog_py, encoding="utf-8", newline="\n")
             fb_bdir = troot / "build"
             ff_stamp = fb_bdir / "packages" / "ffmpeg-prefix" / "src" / "ffmpeg-stamp"
             ff_cfg = fb_bdir / "packages" / "ffmpeg-prefix" / "src" / "ffmpeg-build" / "ffbuild"
@@ -5005,13 +5216,11 @@ ExternalProject_Add(x265
                 encoding="utf-8",
                 newline="\n",
             )
-            r_dump = subprocess.run([sys.executable, str(dump_script), str(fb_bdir), str(ninja_log)], capture_output=True, text=True)
+            r_dump = subprocess.run([*diagnostics, "logs", str(fb_bdir), str(ninja_log)], capture_output=True, text=True)
             self.assertEqual(r_dump.returncode, 0, r_dump.stdout + r_dump.stderr)
             self.assertIn("ffbuild/config.log", r_dump.stdout.replace("\\", "/"))
             self.assertIn("undefined symbol: __llvm_profile_runtime", r_dump.stdout)
 
-            tail_script = troot / "extract_tail.py"
-            tail_script.write_text(tail_py, encoding="utf-8", newline="\n")
             four_sec = "\n".join(
                 [
                     "--- [FAILED TARGET] Tail of /work/a.log ---",
@@ -5025,10 +5234,10 @@ ExternalProject_Add(x265
                 ]
             )
             r_tail4 = subprocess.run(
-                [sys.executable, str(tail_script)],
+                [*diagnostics, "pgo-tail", ""],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "PGO_DUMP_TEXT": four_sec},
+                input=four_sec,
             )
             self.assertEqual(r_tail4.returncode, 0, r_tail4.stdout + r_tail4.stderr)
             self.assertIn("ffbuild/config.log", r_tail4.stdout)
@@ -5036,15 +5245,12 @@ ExternalProject_Add(x265
         readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("pgo-status-<arch>.json", readme_txt)
         self.assertIn("error_tail", readme_txt)
-        pgo_status_py = extract_heredoc("<<'PGO_FAIL_STATUS'\n", "PGO_FAIL_STATUS")
         with tempfile.TemporaryDirectory() as tmp:
-            status_script = Path(tmp) / "write_pgo_status.py"
-            status_script.write_text(pgo_status_py, encoding="utf-8", newline="\n")
             base_env = {k: v for k, v in os.environ.items() if k != "PGO_FAIL_ERROR_TAIL"}
 
             out_no_tail = Path(tmp) / "pgo-status-plain.json"
             r_plain = subprocess.run(
-                [sys.executable, str(status_script), str(out_no_tail), "x86-64-v3", "preflight failed"],
+                [*diagnostics, "pgo-status", str(out_no_tail), "x86-64-v3", "preflight failed"],
                 capture_output=True,
                 text=True,
                 env=base_env,
@@ -5060,7 +5266,7 @@ ExternalProject_Add(x265
             out_with_tail = Path(tmp) / "pgo-status-tail.json"
             noisy_lines = [f"err line {i}" for i in range(1, 36)] + ["", "   "]
             r_tail = subprocess.run(
-                [sys.executable, str(status_script), str(out_with_tail), "x86-64", "Pass 1 instrumented build failed at ffmpeg-configure"],
+                [*diagnostics, "pgo-status", str(out_with_tail), "x86-64", "Pass 1 instrumented build failed at ffmpeg-configure"],
                 capture_output=True,
                 text=True,
                 env={**base_env, "PGO_FAIL_ERROR_TAIL": "\n".join(noisy_lines)},
@@ -5832,6 +6038,7 @@ ExternalProject_Add(x265
                 '  printf "|MF:%s\\n" "${MAKEFLAGS:-}"\n'
                 '} >> "$MOCK_LOG"\n'
                 'rc_key="MOCK_RC_${c}"\n'
+                'if [[ $c == 1 ]]; then printf "%s\\n" "${MOCK_ERROR:-}" >&2; fi\n'
                 'exit "${!rc_key:-0}"\n',
                 encoding="utf-8",
                 newline="\n",
@@ -5853,20 +6060,28 @@ ExternalProject_Add(x265
               reset_mock
               MOCK_RC_1=0 bash "$SAFE_MAKE" -j4
               [[ "$(cat "$MOCK_COUNT")" == "1" ]] || exit 11
-              grep -Fq 'CALL1:<-j4>' "$MOCK_LOG" || exit 12
+              grep -Fq 'CALL1:<--eval=.DELETE_ON_ERROR:><-j4>' "$MOCK_LOG" || exit 12
 
               # Case 2: parallel race recovery (-j4 rc=2 -> -j1 rc=0; preserves -C dir, CFLAGS=..., empty SHARED_LIB=)
               reset_mock
-              err2="$(MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 -C dir CFLAGS=-D_FORTIFY_SOURCE=0 SHARED_LIB= 2>&1)"
+              err2="$(MOCK_ERROR='generator: Text file busy' MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 -C dir CFLAGS=-D_FORTIFY_SOURCE=0 SHARED_LIB= 2>&1)"
               [[ "$(cat "$MOCK_COUNT")" == "2" ]] || exit 21
-              grep -Fq 'CALL1:<-j4><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 22
-              grep -Fq 'CALL2:<-j1><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 23
+              grep -Fq 'CALL1:<--eval=.DELETE_ON_ERROR:><-j4><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 22
+              grep -Fq 'CALL2:<--eval=.DELETE_ON_ERROR:><-B><-j1><-C><dir><CFLAGS=-D_FORTIFY_SOURCE=0><SHARED_LIB=>' "$MOCK_LOG" || exit 23
               [[ "$err2" == *"Serial -j1 retry succeeded"* ]] || exit 24
 
-              # Case 3: real compile error (-j4 rc=2, -j1 rc=2; bounded to 2 calls)
+              # Case 3: deterministic failures never become successful stale builds.
+              for msg in '' 'fatal error: bad source' 'Killed' 'No space left on device' $'Text file busy\nerror: bad source'; do
+                  reset_mock
+                  rc3=0; MOCK_ERROR="$msg" MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 2>/dev/null || rc3=$?
+                  [[ "$rc3" -eq 2 && "$(cat "$MOCK_COUNT")" == "1" ]] || exit 31
+              done
               reset_mock
-              rc3=0; MOCK_RC_1=2 MOCK_RC_2=2 bash "$SAFE_MAKE" -j4 2>/dev/null || rc3=$?
-              [[ "$rc3" -eq 2 && "$(cat "$MOCK_COUNT")" == "2" ]] || exit 31
+              rc3=0; MOCK_ERROR=ETXTBSY MOCK_RC_1=2 MOCK_RC_2=17 bash "$SAFE_MAKE" -j4 2>/dev/null || rc3=$?
+              [[ "$rc3" -eq 17 && "$(cat "$MOCK_COUNT")" == "2" ]] || exit 32
+              reset_mock
+              rc3=0; CI_SAFE_MAKE_NO_RETRY=1 MOCK_ERROR=ETXTBSY MOCK_RC_1=2 bash "$SAFE_MAKE" -j4 2>/dev/null || rc3=$?
+              [[ "$rc3" -eq 2 && "$(cat "$MOCK_COUNT")" == "1" ]] || exit 33
 
               # Case 4: signal/OOM death (rc=137; NO retry, 1 call only)
               reset_mock
@@ -5888,7 +6103,7 @@ ExternalProject_Add(x265
                 # shellcheck disable=SC2086
                 MOCK_RC_1=0 bash "$SAFE_MAKE" $spec
                 [[ "$(cat "$MOCK_COUNT")" == "1" ]] || exit 61
-                grep -Fq 'CALL1:<-j4>' "$MOCK_LOG" || { echo "CASE6_J4:$spec:$(cat "$MOCK_LOG")"; exit 62; }
+                grep -Fq '<-j4>' "$MOCK_LOG" || { echo "CASE6_J4:$spec:$(cat "$MOCK_LOG")"; exit 62; }
               done
 
               # Case 7: already-serial (-j1 and -j4 -j1) failing with rc=2 do NOT retry
@@ -5907,7 +6122,7 @@ ExternalProject_Add(x265
 
               # Case 9: MAKEFLAGS jobserver/-j4 stripped on serial -j1 retry while preserving -w
               reset_mock
-              MAKEFLAGS="--jobserver-auth=3,4 -j4 -w" MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 2>/dev/null
+              MAKEFLAGS="--jobserver-auth=3,4 -j4 -w" MOCK_ERROR=ETXTBSY MOCK_RC_1=2 MOCK_RC_2=0 bash "$SAFE_MAKE" -j4 2>/dev/null
               [[ "$(cat "$MOCK_COUNT")" == "2" ]] || exit 91
               call2="$(grep '^CALL2:' "$MOCK_LOG")"
               [[ "$call2" != *"--jobserver-auth"* && "$call2" != *"-j4"* && "$call2" == *"|MF:-w" ]] || { echo "CASE9:$call2"; exit 92; }
@@ -5958,7 +6173,8 @@ ExternalProject_Add(x265
         self.assertIn("cargo-registry-${{ matrix.arch }}-run-${{ github.run_id }}", daily_yml)
         self.assertIn('-v "/tmp/cargo-cache:/cargo-cache"', daily_yml)
         self.assertIn("--cargo-cache-dir /cargo-cache", daily_yml)
-        self.assertIn("--top-jobs 2", daily_yml)
+        self.assertNotIn("--top-jobs", daily_yml)
+        self.assertIn('PROFILE_ARGS+=(--top-jobs "$USER_TOP_JOBS_OVERRIDE")', build_ci)
         self.assertIn("- name: Prepare and check Cargo registry cache (${{ matrix.arch }})", daily_yml)
         self.assertIn("rm -rf /tmp/cargo-cache/registry/src /tmp/cargo-cache/git/checkouts", daily_yml)
         self.assertIn("- name: Save Cargo registry cache (${{ matrix.arch }})", daily_yml)
@@ -6055,7 +6271,16 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
         import check_toolchain_updates as checker  # type: ignore
         import sync_toolchain_watch_issue as issue_sync  # type: ignore
 
-        pending_live = issue_sync.detect_pending_phase2_enhancements(REPO_ROOT)
+        tmp_repo = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_repo.cleanup)
+        root = Path(tmp_repo.name)
+        (root / "scripts").mkdir()
+        (root / "docker").mkdir()
+        builder = root / "scripts/build-toolchain.sh"
+        image = root / "docker/Dockerfile.toolchain"
+        builder.write_text("# -DCOMPILER_RT_BUILD_PROFILE=ON\ncmake -DCOMPILER_RT_BUILD_PROFILE=OFF\n", encoding="utf-8")
+        image.write_text("# install sccache\nRUN echo sccache\n", encoding="utf-8")
+        pending_live = issue_sync.detect_pending_phase2_enhancements(root)
         self.assertEqual(
             [item["id"] for item in pending_live],
             ["prebuild-libclang-rt-profile", "preinstall-sccache"],
@@ -6074,11 +6299,14 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
             [],
         )
         marker = f"<!-- toolchain-watch-fingerprint: {report['fingerprint']} -->"
-        enriched = issue_sync.render_issue_body(report, repo_root=REPO_ROOT)
+        enriched = issue_sync.render_issue_body(report, repo_root=root)
         self.assertIn(marker, enriched)
         self.assertIn("Planned Phase 2 toolchain image enhancements", enriched)
         self.assertIn("libclang_rt.profile", enriched)
         self.assertIn("sccache", enriched)
+        for expected in ("lib/windows/libclang_rt.profile-x86_64.a",
+                         "lib/x86_64-pc-windows-gnu/libclang_rt.profile.a", "update_lockfile=true"):
+            self.assertIn(expected, enriched)
         self.assertEqual(issue_sync.render_issue_body(report, repo_root=None), report["markdown_body"])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -6089,7 +6317,7 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
                 "-DCOMPILER_RT_BUILD_PROFILE=ON\n", encoding="utf-8"
             )
             (done_repo / "docker" / "Dockerfile.toolchain").write_text(
-                "RUN echo sccache\n", encoding="utf-8"
+                "RUN apt-get install -y sccache\n", encoding="utf-8"
             )
             self.assertEqual(issue_sync.detect_pending_phase2_enhancements(done_repo), [])
             self.assertEqual(issue_sync.render_issue_body(report, repo_root=done_repo), report["markdown_body"])
@@ -6112,7 +6340,7 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
                     report,
                     repo="tsai82118/ffmpeg-mpv-clang23-build",
                     owner="tsai82118",
-                    repo_root=REPO_ROOT,
+                    repo_root=root,
                 ),
                 "created",
             )
@@ -6129,8 +6357,46 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
         self.assertIn("Planned Phase 2 toolchain image enhancements", captured_bodies[0])
         self.assertNotIn("Planned Phase 2 toolchain image enhancements", captured_bodies[1])
 
+        # The same release fingerprint can outlive one or both image changes.
+        original_body = report["markdown_body"] + "\n\nOperator note"
+        issue = {"number": 7, "title": "existing", "body": original_body}
+        edits = []
+
+        def existing(args: list[str], **_kwargs: Any) -> str:
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([issue])
+            if args[:2] == ["issue", "edit"]:
+                self.assertNotIn("--title", args)
+                issue["body"] = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+                edits.append(issue["body"])
+                return ""
+            self.assertEqual(args[:2], ["label", "list"])
+            return json.dumps([{"name": issue_sync.LABEL}])
+
+        def sync() -> str:
+            return issue_sync.sync_report(report, repo="owner/test", owner="owner", repo_root=root)
+
+        with mock.patch.object(issue_sync, "run_gh", side_effect=existing), mock.patch.object(issue_sync, "send_webhook") as webhook:
+            self.assertEqual(sync(), "refreshed")
+            self.assertEqual(sync(), "unchanged")
+            self.assertEqual(issue["body"].count(marker), 1)
+            builder.write_text("cmake \\\n -DCOMPILER_RT_BUILD_PROFILE:BOOL=ON\n", encoding="utf-8")
+            self.assertEqual(sync(), "refreshed")
+            self.assertNotIn("libclang_rt.profile", issue["body"])
+            self.assertIn("sccache", issue["body"])
+            image.write_text("RUN apt-get update && apt-get install -y \\\n    sccache \\\n    ninja-build\n", encoding="utf-8")
+            self.assertEqual(sync(), "refreshed")
+            self.assertEqual(issue["body"], original_body)
+            self.assertEqual(sync(), "unchanged")
+            self.assertEqual(len(edits), 3)
+            issue["body"] = (original_body + "\n\n" + issue_sync.PHASE2_HEADER
+                             + "\n\nBundle these pending improvements before triggering ...\n\n- [ ] **Old** reminder")
+            self.assertEqual(sync(), "refreshed")
+            self.assertEqual(issue["body"], original_body)
+            webhook.assert_not_called()
+
         watcher_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain-watch.yml").read_text(encoding="utf-8")
-        self.assertIn("--repo-root .", watcher_yml)
+        self.assertIn("--repo-root .", watcher_yml.split("scripts/sync_toolchain_watch_issue.py", 1)[1])
 
 
 if __name__ == "__main__":

@@ -186,6 +186,7 @@ def compute_profile(
     disk_free_gb: float,
     full_lto_override: str = "auto",
     license_mode: str = "gpl",
+    top_jobs: int | None = None,
 ) -> dict[str, object]:
     eff_cpus = max(1, int(eff_cpus))
     mem_cap_jobs = max(1, int(math.floor(max(0.0, eff_ram_gb - 3.0) / 1.8)))
@@ -203,7 +204,7 @@ def compute_profile(
         auto_prune_build = 1
     elif eff_ram_gb < 16.0:
         tier = "CI_STANDARD_16G"
-        top_ninja_jobs = 1
+        top_ninja_jobs = 2 if eff_cpus >= 4 else 1
         sub_makejobs = max(2, min(eff_cpus, 4))
         thinlto_jobs = max(1, min(eff_cpus, 2))
         cargo_build_jobs = max(1, min(eff_cpus, 2))
@@ -252,13 +253,19 @@ def compute_profile(
         ccache_gb = 16
         auto_prune_build = 1 if disk_free_gb < 110.0 else 0
 
+    # Share a single CPU and memory budget across simultaneous ExternalProjects.
+    # Retain explicit local overrides, but scale the remaining automatic limits.
     avail_mem_jobs = max(1, int(math.floor(max(0.0, avail_ram_gb - 2.0) / 1.8)))
-    if avail_ram_gb < eff_ram_gb * 0.75:
-        sub_makejobs = max(1, min(sub_makejobs, avail_mem_jobs))
-        if avail_ram_gb < 10.0:
-            top_ninja_jobs = 1
-            thinlto_jobs = max(1, min(thinlto_jobs, max(1, avail_mem_jobs // 2)))
-            cargo_build_jobs = max(1, min(cargo_build_jobs, max(1, avail_mem_jobs // 2)))
+    budget = min(eff_cpus, mem_cap_jobs, avail_mem_jobs)
+    if avail_ram_gb < 10.0:
+        top_ninja_jobs = 1
+        thinlto_jobs = min(thinlto_jobs, max(1, avail_mem_jobs // 2))
+        cargo_build_jobs = min(cargo_build_jobs, max(1, avail_mem_jobs // 2))
+    top_ninja_jobs = top_jobs or min(top_ninja_jobs, max(1, budget // 2))
+    per_project = max(1, budget // top_ninja_jobs)
+    sub_makejobs = min(sub_makejobs, per_project)
+    thinlto_jobs = min(thinlto_jobs, per_project)
+    cargo_build_jobs = min(cargo_build_jobs, per_project)
 
     disk_capped_ccache = max(1, min(ccache_gb, int(math.floor(max(1.0, disk_free_gb * 0.15)))))
     full_lto = select_full_lto_plan(
@@ -270,6 +277,7 @@ def compute_profile(
         "EFF_CPUS": eff_cpus,
         "EFF_RAM_GB": round(float(eff_ram_gb), 2),
         "AVAIL_RAM_GB": round(float(avail_ram_gb), 2),
+        "JOB_BUDGET": budget,
         "DISK_FREE_GB": round(float(disk_free_gb), 2),
         "TOP_NINJA_JOBS": top_ninja_jobs,
         "SUB_MAKEJOBS": sub_makejobs,
@@ -309,12 +317,15 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "off", "none", "disable", "disabled", "0", "1", "2", "3"],
     )
     parser.add_argument("--simulate-cpus", type=int)
+    parser.add_argument("--top-jobs", type=int, help="Account for a manual top-level Ninja override")
     parser.add_argument("--simulate-ram-gb", type=float)
     parser.add_argument("--simulate-swap-gb", type=float)
     parser.add_argument("--simulate-disk-gb", type=float)
     args = parser.parse_args(argv)
     if args.simulate_cpus is not None and args.simulate_cpus < 1:
         parser.error("--simulate-cpus must be positive")
+    if args.top_jobs is not None and args.top_jobs < 1:
+        parser.error("--top-jobs must be positive")
     if any(v is not None and v < 0 for v in (args.simulate_ram_gb, args.simulate_swap_gb, args.simulate_disk_gb)):
         parser.error("simulated resource values cannot be negative")
 
@@ -323,7 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     disk_total, disk_free = detect_disk(args.work_dir)
     cpus = args.simulate_cpus or detected_cpus
     ram = args.simulate_ram_gb if args.simulate_ram_gb is not None else float(memory["eff_ram_gb"] or 0.0)
-    avail_ram = min(ram, float(memory["avail_ram_gb"] or ram)) if args.simulate_ram_gb is None else ram
+    available = memory["avail_ram_gb"]
+    avail_ram = min(ram, float(available)) if args.simulate_ram_gb is None and available is not None else ram
     if args.simulate_swap_gb is not None:
         swap = args.simulate_swap_gb
     else:
@@ -332,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         swap = min(host_swap, float(cgroup_swap)) if cgroup_swap is not None else host_swap
     if args.simulate_disk_gb is not None:
         disk_free = args.simulate_disk_gb
-    profile = compute_profile(cpus, ram, avail_ram, swap, disk_free, args.full_lto_tier, args.license)
+    profile = compute_profile(cpus, ram, avail_ram, swap, disk_free, args.full_lto_tier, args.license, args.top_jobs)
     report: dict[str, Any] = {
         "physical_cpus": physical_cpus,
         "affinity_cpus": affinity_cpus,
@@ -351,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.shell:
         for key in (
             "AUTO_VM_TIER", "AUTO_EFF_CPUS", "AUTO_EFF_RAM_GB", "AUTO_DISK_FREE_GB", "AUTO_TOP_NINJA_JOBS",
+            "AUTO_JOB_BUDGET", "AUTO_AVAIL_RAM_GB",
             "AUTO_SUB_MAKEJOBS", "AUTO_THINLTO_JOBS", "AUTO_LLD_LTO_ALL_THREADS", "AUTO_CARGO_BUILD_JOBS",
             "AUTO_CARGO_CODEGEN_UNITS", "AUTO_RUST_LTO", "AUTO_LLVM_PARALLEL_LINK_JOBS", "AUTO_USE_MIMALLOC",
             "AUTO_MIMALLOC_PURGE_DELAY", "AUTO_CCACHE_MAXSIZE", "AUTO_AUTO_PRUNE_BUILD", "AUTO_FULL_LTO_TIER",

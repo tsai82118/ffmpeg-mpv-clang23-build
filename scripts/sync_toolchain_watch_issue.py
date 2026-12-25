@@ -17,6 +17,9 @@ LABEL = "toolchain-update"
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+PHASE2_HEADER = "### Planned Phase 2 toolchain image enhancements (bundle before rebuilding)"
+PHASE2_START = "<!-- toolchain-watch-phase2:start -->"
+PHASE2_END = "<!-- toolchain-watch-phase2:end -->"
 
 
 class IssueSyncError(RuntimeError):
@@ -135,56 +138,77 @@ def _open_issues(repo: str) -> list[dict[str, Any]]:
     return sorted((item for item in payload if isinstance(item, dict)), key=lambda item: int(item.get("number", 0)))
 
 
+def _recipe_lines(path: Path) -> str:
+    # Ignore commented examples and join Dockerfile / shell continuations.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return "\n".join(re.sub(r"(?:^|\s)#.*$", "", line) for line in lines
+                     if not line.lstrip().startswith("#")).replace("\\\n", " ")
+
+
 def detect_pending_phase2_enhancements(repo_root: Path | None) -> list[dict[str, str]]:
     if repo_root is None:
         return []
     pending: list[dict[str, str]] = []
     build_toolchain = repo_root / "scripts" / "build-toolchain.sh"
     if build_toolchain.is_file():
-        bt_text = build_toolchain.read_text(encoding="utf-8", errors="replace")
-        if "COMPILER_RT_BUILD_PROFILE=ON" not in bt_text:
+        bt_text = _recipe_lines(build_toolchain)
+        if not re.search(r"""(?m)^(?!\s*(?:echo|printf)\b).*?(?:^|[\s("'=])(?:-D\s*)?COMPILER_RT_BUILD_PROFILE(?::BOOL)?=["']?ON\b""", bt_text):
             pending.append({
                 "id": "prebuild-libclang-rt-profile",
                 "title": "Prebuild `libclang_rt.profile` (<1 MB)",
                 "file": "scripts/build-toolchain.sh",
                 "details": (
-                    "Build `compiler-rt` profile runtime on the baseline `x86-64` sysroot and install to both "
+                    "Enable `-DCOMPILER_RT_BUILD_PROFILE=ON` for the baseline `x86-64` sysroot and install to both "
                     "`lib/windows/libclang_rt.profile-x86_64.a` and `lib/x86_64-pc-windows-gnu/libclang_rt.profile.a` "
-                    "(removes the per-build PGO `llvm-project` sparse clone and saves ~17-22s on PGO runs)."
+                    "in the Clang resource directory. Verify both with the PGO link and Wine smoke tests."
                 ),
             })
     dockerfile = repo_root / "docker" / "Dockerfile.toolchain"
     if dockerfile.is_file():
-        df_text = dockerfile.read_text(encoding="utf-8", errors="replace")
-        if "sccache" not in df_text:
+        df_text = _recipe_lines(dockerfile)
+        if not re.search(r"(?im)^\s*(?:RUN\s+.*?\b(?:install|add|cp|mv)\b|COPY\b)[^;&|]*?(?:\s|/)sccache(?=[\s;&|=]|$)", df_text):
             pending.append({
                 "id": "preinstall-sccache",
                 "title": "Preinstall `sccache` (~15 MB)",
                 "file": "docker/Dockerfile.toolchain",
                 "details": (
-                    "Install `sccache` into the toolchain image to enable Rust compilation caching "
-                    "for `librsvg`, `rav1e`, `subrandr`, and `libdovi`."
+                    "Install `sccache` for Rust builds and verify `sccache --version`. "
+                    "Check `RUSTC_WRAPPER` and cache persistence before measuring cache hits."
                 ),
             })
     return pending
 
 
-def render_issue_body(report: dict[str, Any], repo_root: Path | None = None) -> str:
-    body = str(report["markdown_body"])
+def _refresh_checklist(body: str, repo_root: Path | None) -> str:
+    if repo_root is None:
+        return body
     pending = detect_pending_phase2_enhancements(repo_root)
+    # Preserve operator notes and the update fingerprint. Also migrate the
+    # original unmarked checklist on already-open issues.
+    body = re.sub(r"\n\n" + re.escape(PHASE2_START) + r".*?" + re.escape(PHASE2_END), "", body, flags=re.S)
+    body = re.sub(r"\n\n" + re.escape(PHASE2_HEADER)
+                  + r"\n\nBundle these pending improvements[^\n]*\n(?:\n- \[[ xX]\] \*\*[^\n]+)+", "", body)
     if not pending:
         return body
     lines = [
         "",
         "",
-        "### Planned Phase 2 toolchain image enhancements (bundle before rebuilding)",
+        PHASE2_START,
+        PHASE2_HEADER,
         "",
-        "Bundle these pending improvements before triggering `toolchain.yml` so `definition_sha256` and `toolchain.lock.json` are updated in a single rebuild (items disappear automatically once merged):",
+        "Merge the pending changes together before the next routine upgrade. Run `toolchain.yml` once "
+        "with `repackage_only=false` and `update_lockfile=true`. Verify the new image digest and "
+        "`definition_sha256` in `toolchain.lock.json`.",
         "",
     ]
     for item in pending:
-        lines.append(f"- [ ] **{item['title']}** (`{item['file']}`): {item['details']}")
+        lines.append(f"- [ ] **{item['title']}** (`{item['file']}`) — {item['details']}")
+    lines.append(PHASE2_END)
     return body + "\n".join(lines)
+
+
+def render_issue_body(report: dict[str, Any], repo_root: Path | None = None) -> str:
+    return _refresh_checklist(str(report["markdown_body"]), repo_root)
 
 
 def sync_report(
@@ -214,8 +238,18 @@ def sync_report(
         return "closed" if issues else "current"
 
     marker = f"<!-- toolchain-watch-fingerprint: {fingerprint} -->"
-    if any(marker in str(issue.get("body") or "") for issue in issues):
-        return "unchanged"
+    matching = next((i for i in issues if marker in str(i.get("body") or "")), None)
+    if matching is not None:
+        old = str(matching["body"]).replace("\r\n", "\n")
+        body = _refresh_checklist(old, repo_root)
+        if body == old:
+            return "unchanged"
+        # A checklist-only change must not send another release alert.
+        with tempfile.TemporaryDirectory(prefix="toolchain-watch-issue-") as temp_dir:
+            path = Path(temp_dir) / "issue-body.md"
+            path.write_text(body, encoding="utf-8", newline="\n")
+            run_gh(["issue", "edit", str(int(matching["number"])), "--repo", repo, "--body-file", str(path)])
+        return "refreshed"
 
     title = _issue_title(updates)
     body = render_issue_body(report, repo_root=repo_root)

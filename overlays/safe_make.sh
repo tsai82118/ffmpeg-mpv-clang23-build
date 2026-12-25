@@ -16,8 +16,9 @@ _sanitize_makeflags_serial() {
     local raw="${MAKEFLAGS:-}"
     local -a kept=()
     local tok="" skip_next=0
-    # shellcheck disable=SC2086
-    for tok in $raw; do
+    local -a tokens=()
+    read -r -a tokens <<<"$raw"
+    for tok in "${tokens[@]}"; do
         if [[ "$skip_next" -eq 1 ]]; then
             skip_next=0
             if [[ "$tok" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -120,43 +121,78 @@ if [[ -n "$effective_jobs" ]] && (( 10#$effective_jobs == 0 || 10#$effective_job
 fi
 
 is_install_only=0
+has_install=0
 if [[ ${#targets[@]} -gt 0 ]]; then
     is_install_only=1
     for t in "${targets[@]}"; do
         case "$t" in
             install|install-*|install_*)
+                has_install=1
                 ;;
             *)
                 is_install_only=0
-                break
                 ;;
         esac
     done
 fi
 
-# Rule A: Serialize pure install* targets to prevent concurrent mkdir/install/libtool races.
-if [[ "$is_install_only" -eq 1 && "$is_parallel" -eq 1 && "${CI_SAFE_MAKE_SERIAL_INSTALL:-1}" != "0" ]]; then
+# The outer ExternalProject step normally owns this lock. Also protect direct
+# invocations and mixed targets without taking the same lock recursively.
+if [[ "$has_install" -eq 1 && -n "${CI_INSTALL_LOCK_FILE:-}" && "${CI_INSTALL_LOCK_HELD:-0}" != 1 ]]; then
+    exec flock -x -o -- "$CI_INSTALL_LOCK_FILE" env CI_INSTALL_LOCK_HELD=1 bash "$0" "$@"
+fi
+if [[ "$is_install_only" -eq 1 && "${CI_SAFE_MAKE_SERIAL_INSTALL:-1}" != "0" ]]; then
     clean_mf="$(_sanitize_makeflags_serial)"
     MAKEFLAGS="$clean_mf" MFLAGS="" CI_SAFE_MAKE_ACTIVE=1 exec "$make_bin" "${serial_args[@]}"
 fi
 
-# Rule B: Run full parallel build first; on recipe error (rc=2), retry once serially (-j1).
-rc=0
-CI_SAFE_MAKE_ACTIVE=1 "$make_bin" "$@" || rc=$?
-if [[ "$rc" -eq 0 ]]; then
-    exit 0
+# Never replay an install or a serial failure. GNU make returns 2 for all
+# recipe failures, including compiler errors, OOM kills and disk exhaustion.
+export CI_SAFE_MAKE_ACTIVE=1
+if [[ "$is_parallel" != 1 || "$has_install" == 1 || "${CI_SAFE_MAKE_NO_RETRY:-0}" == 1 ]]; then
+    exec "$make_bin" "$@"
 fi
 
-if [[ "$is_parallel" -eq 1 && "$rc" -eq 2 && "${CI_SAFE_MAKE_NO_RETRY:-0}" != "1" ]]; then
-    echo "[safe-make] Parallel make (rc=${rc}) failed in ${PWD}; retrying once serially with -j1 to recover from Makefile races..." >&2
-    clean_mf="$(_sanitize_makeflags_serial)"
-    retry_rc=0
-    MAKEFLAGS="$clean_mf" MFLAGS="" CI_SAFE_MAKE_ACTIVE=1 "$make_bin" "${serial_args[@]}" || retry_rc=$?
-    if [[ "$retry_rc" -eq 0 ]]; then
-        echo "[safe-make] Serial -j1 retry succeeded in ${PWD} (recovered from parallel make race)" >&2
+# Keep stdout untouched and stream stderr live. Wait for tee before reading
+# the diagnostics. A failed log capture cannot establish a transient error.
+diagnostics="$(mktemp "${TMPDIR:-/tmp}/safe-make.XXXXXXXX")"
+trap 'rm -f -- "$diagnostics"' EXIT
+{
+    if "$make_bin" --eval='.DELETE_ON_ERROR:' "$@" 2>&1 >&3 | tee "$diagnostics" >&2; then
         exit 0
+    else
+        status=("${PIPESTATUS[@]}")
     fi
+} 3>&1
+rc="${status[0]}"
+if (( status[1] != 0 )); then
+    (( rc != 0 )) || rc=1
+    exit "$rc"
+fi
+if (( rc != 2 )) || ! grep -Eiq 'Text file busy|(^|[^[:alnum:]_])ETXTBSY([^[:alnum:]_]|$)' "$diagnostics"; then
+    exit "$rc"
+fi
+if grep -Eiv 'Text file busy|ETXTBSY' "$diagnostics" |
+    grep -Ei '(^|[ :])(fatal )?error:|killed|out of memory|cannot allocate memory|no space left|undefined reference|no rule to make target|segmentation fault|permission denied' >/dev/null; then
+    exit "$rc"
+fi
+
+# A failed recipe can leave a target newer than its inputs. Force the
+# requested build graph to run again, even if a partial output survived.
+trace_retry() {
+    # One short append per event. No command arguments or environment dump.
+    if [[ -n "${CI_RETRY_LOG:-}" ]]; then
+        printf 'id=%s package=%s %s\n' "$BASHPID" "${PWD##*/}" "$1" >>"$CI_RETRY_LOG" || true
+    fi
+}
+trace_retry "first_exit=$rc reason=ETXTBSY retry=-B,-j1"
+echo "[safe-make] Text file busy in $PWD, forcing one serial rebuild (-B -j1)" >&2
+clean_mf="$(_sanitize_makeflags_serial)"
+retry_rc=0
+MAKEFLAGS="$clean_mf" MFLAGS="" "$make_bin" --eval='.DELETE_ON_ERROR:' -B "${serial_args[@]}" || retry_rc=$?
+trace_retry "retry_exit=$retry_rc"
+if (( retry_rc != 0 )); then
+    echo "[safe-make] Serial -j1 retry failed (exit=$retry_rc)" >&2
     exit "$retry_rc"
 fi
-
-exit "$rc"
+echo "[safe-make] Serial -j1 retry succeeded in $PWD" >&2

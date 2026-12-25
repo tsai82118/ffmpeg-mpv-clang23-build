@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
 import hashlib
 import hmac
 import glob
@@ -429,6 +430,19 @@ def cmd_install_ladspa(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def install_lock():
+    """Share the ExternalProject lock only while writing the target sysroot."""
+    path = os.environ.get("CI_INSTALL_LOCK_FILE")
+    if not path or os.environ.get("CI_INSTALL_LOCK_HELD") == "1":
+        yield
+        return
+    import fcntl
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def cmd_build_quirc(args: argparse.Namespace) -> int:
     lib_dir_src = args.src / "lib"
     c_files = sorted(lib_dir_src.glob("*.c"))
@@ -455,6 +469,11 @@ def cmd_build_quirc(args: argparse.Namespace) -> int:
     subprocess.run([*ar_cmd, "rcs", str(archive), *objs], check=True)
     subprocess.run([*ranlib_cmd, str(archive)], check=True)
 
+    return _install_quirc(args, archive, lib_dir_src)
+
+
+@install_lock()
+def _install_quirc(args: argparse.Namespace, archive: Path, lib_dir_src: Path) -> int:
     dst_lib = args.prefix / "lib" / "libquirc.a"
     dst_hdr = args.prefix / "include" / "quirc.h"
     dst_lib.parent.mkdir(parents=True, exist_ok=True)
@@ -517,13 +536,15 @@ def cmd_build_flite(args: argparse.Namespace) -> int:
 
     jobs = str(max(1, args.jobs))
     for subdir in ("include", "src", "lang"):
-        mk_cmd = ["make", f"-j{jobs}", "-C", subdir]
+        mk_cmd = ["bash", str(Path(__file__).with_name("safe_make.sh")), f"-j{jobs}", "-C", subdir]
         log(f"Building flite/{subdir} ({' '.join(mk_cmd)})")
-        res = subprocess.run(mk_cmd, cwd=work_src, env=env)
-        if res.returncode != 0:
-            log(f"flite/{subdir} parallel build hit race; retrying cleanly with -j1")
-            subprocess.run(["make", "-j1", "-C", subdir], cwd=work_src, env=env, check=True)
+        subprocess.run(mk_cmd, cwd=work_src, env=env, check=True)
 
+    return _install_flite(args, work_src, ranlib)
+
+
+@install_lock()
+def _install_flite(args: argparse.Namespace, work_src: Path, ranlib: str) -> int:
     req_libs = [
         "libflite.a",
         "libflite_cmulex.a",
@@ -580,6 +601,11 @@ def cmd_build_pystring(args: argparse.Namespace) -> int:
     subprocess.run([*ar_cmd, "rcs", str(archive), str(obj)], check=True)
     subprocess.run([*ranlib_cmd, str(archive)], check=True)
 
+    return _install_pystring(args, archive, hdr_src)
+
+
+@install_lock()
+def _install_pystring(args: argparse.Namespace, archive: Path, hdr_src: Path) -> int:
     (args.prefix / "lib").mkdir(parents=True, exist_ok=True)
     (args.prefix / "include" / "pystring").mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, args.prefix / "lib" / "libpystring.a")
@@ -731,6 +757,11 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
 
     jobs = str(effective_jobs)
     subprocess.run(["meson", "compile", "-C", str(args.build), "-j", jobs], env=env, check=True)
+    return _install_librsvg(args, env)
+
+
+@install_lock()
+def _install_librsvg(args: argparse.Namespace, env: dict[str, str]) -> int:
     subprocess.run(["meson", "install", "-C", str(args.build), "--no-rebuild"], env=env, check=True)
 
     strip_shared_artifacts(args.prefix, ["*rsvg*.dll", "*rsvg*.dll.a"])
@@ -861,7 +892,12 @@ set(CMAKE_EXE_LINKER_FLAGS "" CACHE STRING "" FORCE)
 
     jobs = str(max(1, args.jobs))
     subprocess.run(["ninja", "-C", str(args.build), "-j", jobs], check=True)
-    subprocess.run(["ninja", "-C", str(args.build), "install"], check=True)
+    return _install_whisper(args, lib_dir)
+
+
+@install_lock()
+def _install_whisper(args: argparse.Namespace, lib_dir: Path) -> int:
+    subprocess.run(["ninja", "-C", str(args.build), "-j1", "install"], check=True)
 
     strip_shared_artifacts(args.prefix, ["*whisper*.dll*", "*ggml*.dll*"])
 

@@ -153,7 +153,26 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 鎖檔記錄 2026-12-09 成功建置的不可變映像 digest，`definition_sha256` 也與目前的 Dockerfile 和建置腳本相符。手動工具鏈建置產生的新鎖檔會記錄實際定義雜湊及最新穩定 Rust、MinGW-w64、cargo-c 標籤。
 
-外部 VM、Colab 與 WSL2 可用 `scripts/detect_vm_resources.py` 依 cgroup、可用記憶體與磁碟空間選擇平行度；`scripts/build-ci.sh --full-lto-tier auto` 會按 RAM 選擇保守的 Full LTO 套件層級，並在需要時退回 ThinLTO。若已有工具鏈目錄不完整，可加 `--auto-fetch-toolchain`，並用 `--toolchain-sums-sha256` 固定下載 manifest。
+外部 VM、Colab 與 WSL2 可用 `scripts/detect_vm_resources.py` 依 cgroup、可用記憶體與磁碟空間選擇平行度。`scripts/build-ci.sh --full-lto-tier auto` 會按 RAM 選擇保守的 Full LTO 套件層級，並在需要時退回 ThinLTO。若已有工具鏈目錄不完整，可加 `--auto-fetch-toolchain`，並用 `--toolchain-sums-sha256` 固定下載 manifest。
+
+**平行建置與失敗重試**
+
+- 建置啟動時會依 CPU 配額與可用 RAM 分配平行工作數，並寫入 `vm-resource-report.json`。4 CPU、15.6 GiB RAM、6 GiB swap 且可用 RAM 充足時，預設同時建置兩個套件，每個套件分得兩個編譯工作。可用 RAM 低於 10 GiB 時，預設只建置一個套件。手動指定 `--top-jobs` 會重新分配子工作預算，明確指定的 `--jobs`、`--lto-jobs` 與 `--cargo-jobs` 優先。
+- 寫入同一個 MinGW prefix 的安裝命令會共用 `.ci-install.lock`，主機需提供 util-linux 的 `flock`。Wave 3 helper 在編譯完成後才取鎖。無法拆開編譯與安裝的命令會在整個執行期間持鎖。
+- `safe_make.sh` 只在平行編譯回傳 2 且 stderr 出現 `Text file busy` 或 `ETXTBSY` 時考慮重試。已知的編譯、記憶體或磁碟錯誤會停止建置。重試使用 `-B -j1` 強制重建一次，安裝命令不會重試。可用 `CI_SAFE_MAKE_NO_RETRY=1` 停用重試。
+
+**Daily Build 失敗診斷**
+
+- 在 Actions 的建置步驟搜尋 `[ci-failure]`，可查看失敗階段、`build-ci.sh` 行號和退出碼。`[FIRST ERROR]` 標出第一個可辨識的錯誤及前後各 30 行。失敗套件最多列出 8 份日誌，每份保留最後 100 行。找不到明確錯誤時可從 `Tail of` 追查。
+- `[resources]` 列出失敗時的 RAM、swap、磁碟與 cgroup OOM 累計數。計數不代表本次一定發生 OOM。容器若被直接終止而無法執行 EXIT，會改列 runner 端的資源快照。
+- `[retry]` 記錄首次失敗與重試結果。Make 以相同 ID 配對，失敗時最多印出最近 40 筆事件。成功建置不掃描套件日誌，暫存追蹤檔會在離開時清除。
+- 配方下載、上游檢查、shader 預備、Docker 即時輸出、診斷節錄和既有 PGO 失敗狀態會過濾常見權杖、認證標頭、帶密碼的 URL 與私鑰。仍應避免把秘密放進命令列。診斷只寫入 Actions console，不新增診斷 artifact。
+
+**例行工具鏈更新**
+
+`toolchain-watch.yml` 每週比對 LLVM 穩定版標籤、鎖定主版本的修補版及上游配方選用的 Clang 主版本。遇到新版時，先確認配方支援該版本。升級日期以正式標籤為準。提醒清單會依 `scripts/build-toolchain.sh` 的 profile 編譯選項及 `docker/Dockerfile.toolchain` 的 sccache 安裝命令更新，即使上游版本未再變更也會刷新。
+
+下次例行升級可將兩項變更一起合入，再手動執行一次 `toolchain.yml`（`track_upstream=true`、`repackage_only=false`、`update_lockfile=true`）。核對兩個 runtime 路徑、`sccache --version`、映像 digest 和 `toolchain.lock.json` 的 `definition_sha256`。清單僅檢查配方，實際快取命中仍須確認 Rust wrapper 與快取持久化設定。
 
 > **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。
 
@@ -244,6 +263,8 @@ gh workflow run daily-build.yml -R tsai82118/ffmpeg-mpv-clang23-build -f force_b
 ---
 
 ## 本機開發與測試 / Local Verification
+
+在 Linux 或 WSL 可另跑 `python3 tests/test_build_concurrency.py`，使用 GNU Make、Bash 和 `flock` 測試實際的重建與安裝互斥行為。
 
 ```powershell
 # 執行離線單元與合規回歸測試（overlays 雙授權切換、YAML/編碼檢查、verify_build 防洩漏測試）
