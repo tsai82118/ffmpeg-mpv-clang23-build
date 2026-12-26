@@ -161,6 +161,13 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 - 寫入同一個 MinGW prefix 的安裝命令會共用 `.ci-install.lock`，主機需提供 util-linux 的 `flock`。Wave 3 helper 在編譯完成後才取鎖。無法拆開編譯與安裝的命令會在整個執行期間持鎖。
 - `safe_make.sh` 只在平行編譯回傳 2 且 stderr 出現 `Text file busy` 或 `ETXTBSY` 時考慮重試。已知的編譯、記憶體或磁碟錯誤會停止建置。重試使用 `-B -j1` 強制重建一次，安裝命令不會重試。可用 `CI_SAFE_MAKE_NO_RETRY=1` 停用重試。
 
+**Daily Build 效能比較**
+
+- 在各架構的 Actions console 搜尋 `[runner]`，先核對 CPU 型號、每核心執行緒、runner 映像版本和根磁碟類型。`Free runner disk space` 最多同時清兩個目錄，全部結束才清 Docker 映像。`[cleanup]` 分列各目錄與 Docker 耗時。與舊版比較時請用整個步驟的時間，兩路工作會重疊。
+- `[ccache]` 列出還原來源 run ID。`phase=main delta` 只計算本次主建置，命中率為直接命中與預處理命中之和除以可快取呼叫數。`cumulative` 包含舊快取累積值。計數缺失、歸零或沒有可快取呼叫時顯示 `n/a`。PGO Pass 1 停用 ccache。
+- `[build-perf]` 區分主建置與 PGO Pass 1。`avg_cpus` 是 cgroup CPU 用量除以經過時間。`[monitor]` 的 `interval_avg_cpus` 只涵蓋上次心跳至今，可對照 FFmpeg、mpv 與 `ld.lld` 的活動。限流與 OOM 為階段增量，記憶體峰值涵蓋 cgroup 的整個存續期，含檔案快取。FFmpeg 與 mpv 秒數來自本次 Ninja 的 build 步驟，含連結，不含 configure 與 install。無法取得時顯示 `n/a`。
+- `[lto]` 列出預檢後的套件配置。自動模式在啟動時選級，`effective_tier=0` 仍會為所列套件啟用 Full LTO，`off` 才是關閉。比較不同日期時應分開看架構、快取命中率與 PGO 階段。上述資訊只印在 console，不新增 artifact 或快取。
+
 **Daily Build 失敗診斷**
 
 - 在 Actions 的建置步驟搜尋 `[ci-failure]`，可查看失敗階段、`build-ci.sh` 行號和退出碼。`[FIRST ERROR]` 標出第一個可辨識的錯誤及前後各 30 行。失敗套件最多列出 8 份日誌，每份保留最後 100 行。找不到明確錯誤時可從 `Tail of` 追查。

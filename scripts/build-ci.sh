@@ -790,6 +790,20 @@ verify_ccache_setup() {
     return 0
 }
 
+# Keep only numeric counters in the shell. A missing probe must never fail a build.
+start_build_metrics() {
+    CI_METRICS_START="$(python3 -B "$SCRIPT_DIR/build_metrics.py" start "$1" "$BUILD_DIR" 2>/dev/null)" ||
+        CI_METRICS_START=""
+}
+
+finish_build_metrics() {
+    if [[ -z "${CI_METRICS_START:-}" ]] ||
+        ! python3 -B "$SCRIPT_DIR/build_metrics.py" finish "$1" "$BUILD_DIR" "$CI_METRICS_START" 2>/dev/null; then
+        echo "[build-perf] phase=$1 unavailable"
+    fi
+    CI_METRICS_START=""
+}
+
 report_ccache_stats() {
     local effective_cache_dir=""
     if ! command -v ccache >/dev/null 2>&1; then
@@ -797,7 +811,7 @@ report_ccache_stats() {
         return 0
     fi
     effective_cache_dir="$(CCACHE_DIR="$CCACHE_DIR" ccache --get-config=cache_dir || true)"
-    echo "ccache cache_dir: ${effective_cache_dir:-<unknown>} (CCACHE_DIR=$CCACHE_DIR)"
+    echo "[ccache] cumulative cache_dir: ${effective_cache_dir:-<unknown>} (CCACHE_DIR=$CCACHE_DIR)"
     if ! CCACHE_DIR="$CCACHE_DIR" ccache --show-stats --verbose; then
         echo "WARNING: ccache --show-stats --verbose failed; falling back to ccache -s." >&2
         CCACHE_DIR="$CCACHE_DIR" ccache -s || true
@@ -1819,6 +1833,7 @@ run_pgo_pass1_export() {
     touch "$pgo_stamp"
     log "Building PGO Pass 1 instrumented hot targets via env injection (${PGO_RESET_TARGETS[*]}) with CCACHE_DISABLE=1"
     start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:pgo:${GCC_ARCH}"
+    start_build_metrics pgo-gen
     pgo_ninja_line=$((LINENO + 1))
     if ! CI_PGO_CLANG_FLAGS="-fprofile-generate" \
         CI_PGO_LLD_FLAGS="$PGO_PROFILE_RT_LIB" \
@@ -1826,6 +1841,7 @@ run_pgo_pass1_export() {
         ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$pgo_ninja_log"; then
         failed_steps=("${PIPESTATUS[@]}")
         PGO_FAIL_LINE="$pgo_ninja_line"
+        finish_build_metrics pgo-gen
         stop_ci_heartbeat
         pgo_dump_out="$(dump_failed_logs "$BUILD_DIR" "$pgo_ninja_log" "$pgo_stamp" 2>&1 || true)"
         if [[ -n "$pgo_dump_out" ]]; then
@@ -1841,6 +1857,7 @@ run_pgo_pass1_export() {
         if (( failed_steps[0] != 0 )); then return "${failed_steps[0]}"; fi
         return "${failed_steps[1]}"
     fi
+    finish_build_metrics pgo-gen
     stop_ci_heartbeat
 
     rm -rf "$pgo_inst_bin"
@@ -2477,6 +2494,7 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
     fi
 fi
 
+log "[lto] requested=$USER_FULL_LTO_TIER effective_tier=$FULL_LTO_TIER full_c=${ACTIVE_FULL_LTO_C_PKGS:-none} full_rust=${ACTIVE_FULL_LTO_RUST_PKGS:-none} thin_jobs=$THINLTO_JOBS"
 CI_STAGE=ninja
 local -a failed_steps
 NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"
@@ -2485,13 +2503,16 @@ log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
+start_build_metrics main
 ninja_line=$((LINENO + 1))
 if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then
     failed_steps=("${PIPESTATUS[@]}")
     CI_ERROR_LINE="$ninja_line"
+    finish_build_metrics main
     if (( failed_steps[0] != 0 )); then exit "${failed_steps[0]}"; fi
     exit "${failed_steps[1]}"
 fi
+finish_build_metrics main
 BUILD_INCREMENTAL_OK=1
 stop_ci_heartbeat
 cleanup_thinlto_cache

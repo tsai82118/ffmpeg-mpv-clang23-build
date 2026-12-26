@@ -146,6 +146,95 @@ main "$@"
         self.assertIn("exit_code=42", result.stderr)
         self.assertIn("cc: fatal error: missing.h", result.stderr)
         self.assertLess(result.stderr.index("[FIRST ERROR]"), result.stderr.index("pruned"))
+        self.assertIn("[build-perf] phase=main", result.stdout)
+        self.assertIn("[ccache] phase=main delta", result.stdout)
+
+    def test_cpu_heartbeat_interval_and_phase_reset(self):
+        body = """
+source "$1"
+date() { echo "$now"; }
+_hb_cpu_usage_usec() { echo "$fake_usage"; }
+_hb_top_summary() { :; }
+_hb_latest_subbuild_log() { :; }
+sleep() { return 1; }
+now=100 fake_usage=5000000
+ci_heartbeat_sample .
+now=190 fake_usage=230000000
+ci_heartbeat_sample .
+now=280 fake_usage=400
+ci_heartbeat_sample .
+now=370 fake_usage=""
+ci_heartbeat_sample .
+now=460 fake_usage=5000000
+ci_heartbeat_sample .
+now=550 fake_usage=95000000
+start_ci_heartbeat . 90 pgo
+stop_ci_heartbeat
+"""
+        run = subprocess.run(["bash", "-eu", "-c", body, "_", str(ROOT / "scripts/ci_heartbeat.sh")],
+                             cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10, check=True)
+        values = [line.split("interval_avg_cpus=")[1].split()[0] for line in run.stdout.splitlines()]
+        self.assertEqual(values, ["n/a", "2.50", "n/a", "n/a", "n/a", "n/a"])
+
+    def test_workflow_cleanup_two_workers_and_failures(self):
+        workflow = (ROOT / ".github/workflows/daily-build.yml").read_text()
+        step = workflow.split("- name: Free runner disk space", 1)[1].split("run: |\n", 1)[1]
+        body = textwrap.dedent(step.split("\n      - name:", 1)[0])
+        # Isolate PATH completely. Neither a real sudo nor rm is available to this step.
+        for tool in ("bash", "xargs", "df"):
+            (self.root / tool).symlink_to(shutil.which(tool))
+        sudo = self.root / "sudo"
+        sudo.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+            import os, sys, time
+            from pathlib import Path
+            def record(event):
+                with open("events", "a") as out:
+                    print(event, file=out)
+            if sys.argv[1:] == ["docker", "image", "prune", "-af"]:
+                record("prune")
+                sys.exit(7)
+            assert sys.argv[1:4] == ["rm", "-rf", "--"]
+            path = sys.argv[4]
+            record("start " + path)
+            for _ in range(100):
+                if Path("events").read_text().count("start ") >= 2:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.05)
+            record("end " + path)
+            sys.exit(9 if path == os.environ["FAIL_PATH"] else 0)
+        """))
+        sudo.chmod(0o755)
+        paths = ["/usr/share/dotnet", "/usr/local/lib/android", "/opt/ghc", "/usr/local/share/boost",
+                 "/usr/local/.ghcup"]
+        events = self.root / "events"
+        for failed in ("", paths[0]):
+            events.write_text("")
+            env = dict(self.env, PATH=str(self.root), FAIL_PATH=failed)
+            run = subprocess.run(["bash", "-e", "-c", body], env=env, cwd=self.root, timeout=10,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 123 if failed else 0, run.stderr)
+            self.assertIn("prune_exit=7", run.stdout)
+            self.assertIn("workers=2", run.stdout)
+            self.assertEqual(run.stdout.count("[cleanup] path="), len(paths))
+            if failed:
+                self.assertIn("exit=9", run.stdout)
+            rows = events.read_text().splitlines()
+            self.assertEqual(rows.pop(), "prune")
+            active = set()
+            maximum = 0
+            started = []
+            for row in rows:
+                event, path = row.split()
+                if event == "start":
+                    active.add(path)
+                    started.append(path)
+                    maximum = max(maximum, len(active))
+                else:
+                    active.remove(path)
+            self.assertCountEqual(started, paths)
+            self.assertEqual(maximum, 2)
+            self.assertFalse(active)
 
     def test_workflow_clone_retry_and_masking(self):
         workflow = (ROOT / ".github/workflows/daily-build.yml").read_text()

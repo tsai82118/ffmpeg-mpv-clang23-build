@@ -4,6 +4,22 @@
 
 CI_HEARTBEAT_PID=""
 CI_HEARTBEAT_START_EPOCH=""
+CI_HB_LAST_USAGE=""
+CI_HB_LAST_TIME=0
+
+_hb_cpu_usage_usec() {
+    awk '$1 == "usage_usec" && $2 ~ /^[0-9]+$/ { print $2; exit }' /sys/fs/cgroup/cpu.stat 2>/dev/null || true
+}
+
+_hb_avg_cpus() {
+    local previous="$1" current="$2" seconds="$3"
+    if [[ "$previous" =~ ^[0-9]+$ && "$current" =~ ^[0-9]+$ ]] &&
+        (( seconds > 0 && current >= previous )); then
+        LC_ALL=C awk -v us="$((current - previous))" -v s="$seconds" 'BEGIN { printf "%.2f", us / 1000000 / s }'
+    else
+        printf 'n/a'
+    fi
+}
 
 _hb_mem_summary() {
     awk '
@@ -127,7 +143,12 @@ ci_heartbeat_sample() {
     local watch_dir="${1:-/}"
     local label="${2:-build}"
     local now_epoch="" ts="" elapsed_m="0" load="" cpus="" mem="" disk="" top="" log_tail=""
+    local usage="" avg_cpus=""
     now_epoch="$(date +%s)"
+    usage="$(_hb_cpu_usage_usec)"
+    avg_cpus="$(_hb_avg_cpus "$CI_HB_LAST_USAGE" "$usage" "$((now_epoch - CI_HB_LAST_TIME))")"
+    CI_HB_LAST_USAGE="$usage"
+    CI_HB_LAST_TIME="$now_epoch"
     if [[ -n "${CI_HEARTBEAT_START_EPOCH:-}" ]]; then
         elapsed_m="$(( (now_epoch - CI_HEARTBEAT_START_EPOCH) / 60 ))"
     fi
@@ -139,8 +160,8 @@ ci_heartbeat_sample() {
     top="$(_hb_top_summary)"
     log_tail="$(_hb_latest_subbuild_log "$watch_dir")"
 
-    printf '[monitor %s +%sm | %s] load=%s (%sc) | %s | Disk %s | top: %s%s\n' \
-        "$ts" "$elapsed_m" "$label" "$load" "$cpus" "$mem" "$disk" "$top" "$log_tail"
+    printf '[monitor %s +%sm | %s] load=%s (%sc) | interval_avg_cpus=%s | %s | Disk %s | top: %s%s\n' \
+        "$ts" "$elapsed_m" "$label" "$load" "$cpus" "$avg_cpus" "$mem" "$disk" "$top" "$log_tail"
 }
 
 stop_ci_heartbeat() {
@@ -155,6 +176,8 @@ start_ci_heartbeat() {
     local watch_dir="${1:-/}"
     local interval="${2:-90}"
     local label="${3:-build}"
+    # The monitor subshell inherits the first sample. Never span two Ninja phases.
+    local CI_HB_LAST_USAGE="" CI_HB_LAST_TIME=0
     stop_ci_heartbeat
     if ! [[ "$interval" =~ ^[0-9]+$ ]] || [[ "$interval" -le 0 ]]; then
         return 0

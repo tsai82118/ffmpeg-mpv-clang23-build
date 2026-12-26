@@ -721,6 +721,58 @@ gh() {
             self.assertIn("[FIRST ERROR] build console:2", stale.stdout)
             self.assertIn("ninja: build stopped", stale.stdout)
 
+    def test_ccache_per_build_stats_and_reset(self) -> None:
+        metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_cache_metrics")
+        restored = dict(direct_cache_hit=73, preprocessed_cache_hit=103, cache_miss=12888,
+                        stats_zeroed_timestamp=0, local_storage_write=100)
+        current = dict(direct_cache_hit=80, preprocessed_cache_hit=104, cache_miss=12890,
+                       stats_zeroed_timestamp=0, local_storage_write=103)
+        self.assertEqual(metrics.cache_summary(restored, current),
+                         "cacheable=10 hits=8 direct=7 preprocessed=1 misses=2 hit_rate=80.00% local_storage_write=3")
+        self.assertIn("cacheable=0", metrics.cache_summary(restored, restored))
+        for sample in ({}, restored, dict(current, cache_miss=0), dict(current, stats_zeroed_timestamp=3),
+                       dict(current, direct_cache_hit=None)):
+            self.assertIn("hit_rate=n/a", metrics.cache_summary(restored, sample))
+        self.assertIn("hit_rate=n/a", metrics.cache_summary({}, current))
+        self.assertEqual(metrics.counters("direct_cache_hit\t9\ncache_miss\toops\nother\t2", metrics.CACHE_KEYS),
+                         {"direct_cache_hit": 9, "cache_miss": None})
+        with mock.patch.object(metrics.subprocess, "check_output", side_effect=FileNotFoundError):
+            self.assertEqual(metrics.probe("ccache", "--print-stats"), "")
+
+    def test_runner_and_phase_metrics(self) -> None:
+        metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_runner_metrics")
+        with mock.patch.dict(os.environ, {"ImageVersion": "20261225.1", "TOKEN": "secret-value"}), \
+                mock.patch.object(metrics, "probe", side_effect=[
+                    "Model name: Test CPU\nThread(s) per core: 2\nSerial: secret-value\n", "/dev/mapper/cow-root\n"
+                ]), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            metrics.runner()
+            self.assertIn('cpu="Test CPU"', stdout.getvalue())
+            self.assertIn("threads_per_core=2 root=cow-root", stdout.getvalue())
+            self.assertNotIn("secret-value", stdout.getvalue())
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(metrics, "CGROUP", Path(temp)), \
+                mock.patch.object(metrics, "probe") as probe, \
+                mock.patch.object(metrics.time, "monotonic", side_effect=[2, 6]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            log = Path(temp) / ".ninja_log"
+            log.write_bytes(b"# ninja log v5\n1\t6000\t2\told/mpv-stamp/mpv-build\tabc\n")
+            cpu = Path(temp) / "cpu.stat"
+            cpu.write_bytes(b"usage_usec 1000000\nnr_throttled 6\n")
+            baseline = metrics.snapshot("pgo-gen", log)
+            cpu.write_bytes(b"usage_usec 11000000\nnr_throttled 8\n")
+            (Path(temp) / "memory.peak").write_bytes(b"2097152")
+            with log.open("ab") as stream:
+                stream.write(b"10\t1510\t3\tpackages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-build\tabc\n"
+                             b"12\t1000\t4\tmpv-stamp/mpv-install\tabc\n")
+            metrics.report("pgo-gen", log, baseline)
+            output = stdout.getvalue()
+            self.assertIn("phase=pgo-gen wall_s=4.00 avg_cpus=2.50 ffmpeg_build_s=1.50 mpv_build_s=n/a", output)
+            self.assertIn("nr_throttled=2", output)
+            self.assertIn("oom_kill=n/a cgroup_memory.peak_MiB=2", output)
+            self.assertNotIn("[ccache]", output)
+            probe.assert_not_called()
+            log.write_bytes(b"")
+            self.assertEqual(metrics.build_times(log, baseline["log"]), {})
+
     def test_failure_diagnostics_retry_and_resource_fallbacks(self) -> None:
         diag = load_script_module(REPO_ROOT / "scripts/build_diagnostics.py", "test_build_diagnostics")
         window = diag.Excerpt()
@@ -1081,7 +1133,10 @@ ExternalProject_Add(nested
         self.assertIn('"${AUTO_AUTO_PRUNE_BUILD:-0}" == "1"', build_ci)
         build_done_pos = build_ci.index('if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv')
         prune_pos = build_ci.index("cleanup_thinlto_cache\nreport_ccache_stats", build_done_pos)
-        success_prune_pos = build_ci.index("fi\nBUILD_INCREMENTAL_OK=1\nstop_ci_heartbeat\ncleanup_thinlto_cache", build_done_pos)
+        success_prune_pos = build_ci.index(
+            "fi\nfinish_build_metrics main\nBUILD_INCREMENTAL_OK=1\nstop_ci_heartbeat\ncleanup_thinlto_cache",
+            build_done_pos,
+        )
         stage_pos = build_ci.index("# Stage TWO independent archives", build_done_pos)
         self.assertLess(build_done_pos, prune_pos)
         self.assertLess(success_prune_pos, stage_pos)
@@ -6157,7 +6212,7 @@ ExternalProject_Add(x265
         # daily-build.yml contracts
         free_marker = "- name: Free runner disk space"
         free_start = daily_yml.index(free_marker)
-        free_section = daily_yml[free_start:free_start + 500]
+        free_section = daily_yml[free_start:].split("\n      - name:", 1)[0]
         for req_path in (
             "/usr/share/dotnet",
             "/usr/local/lib/android",
@@ -6166,8 +6221,17 @@ ExternalProject_Add(x265
             "/usr/local/.ghcup",
         ):
             self.assertIn(req_path, free_section)
-        self.assertIn('sudo rm -rf "$p" &', free_section)
-        self.assertIn("wait", free_section)
+        self.assertIn('xargs -0 -n 1 -P 2', free_section)
+        self.assertIn('sudo rm -rf -- "$1"', free_section)
+        self.assertIn('exit "$cleanup_rc"', free_section)
+        self.assertLess(daily_yml.index("scripts/build_metrics.py runner"), free_start)
+        self.assertIn("steps.restore-ccache.outputs.cache-matched-key", daily_yml)
+        self.assertIn("source_run_id=", daily_yml)
+        self.assertIn("start_build_metrics main", build_ci)
+        self.assertIn("finish_build_metrics main", build_ci)
+        self.assertIn("start_build_metrics pgo-gen", build_ci)
+        self.assertIn("finish_build_metrics pgo-gen", build_ci)
+        self.assertNotIn("ccache --zero-stats", build_ci)
 
         self.assertIn("- name: Restore Cargo registry cache (${{ matrix.arch }})", daily_yml)
         self.assertIn("cargo-registry-${{ matrix.arch }}-run-${{ github.run_id }}", daily_yml)

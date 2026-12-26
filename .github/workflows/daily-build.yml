@@ -350,19 +350,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Identify build runner
+        run: python3 -B scripts/build_metrics.py runner || echo '[runner] unavailable'
+
       - name: Free runner disk space
         run: |
-          for p in \
+          set -eo pipefail
+          start=$SECONDS
+          df -h /
+          delete_start=$SECONDS
+          cleanup_rc=0
+          # Each Bash worker must expand its own $1, $SECONDS and $rc.
+          # shellcheck disable=SC2016
+          printf '%s\0' \
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /usr/local/share/boost \
-            /usr/local/.ghcup; do
-            sudo rm -rf "$p" &
-          done
-          wait
-          sudo docker image prune -af || true
+            /usr/local/.ghcup |
+            xargs -0 -n 1 -P 2 bash -c '
+              rc=0
+              sudo rm -rf -- "$1" || rc=$?
+              printf "[cleanup] path=%s elapsed_s=%s exit=%s\n" "$1" "$SECONDS" "$rc"
+              exit "$rc"
+            ' _ || cleanup_rc=$?
+          prune_start=$SECONDS
+          prune_rc=0
+          sudo docker image prune -af || prune_rc=$?
+          prune_s=$((SECONDS-prune_start))
           df -h /
+          echo "[cleanup] workers=2 delete_s=$((prune_start-delete_start)) delete_exit=$cleanup_rc docker_prune_s=$prune_s prune_exit=$prune_rc total_s=$((SECONDS-start))"
+          exit "$cleanup_rc"
 
       - name: Configure 6 GB swapfile
         run: |
@@ -377,6 +395,7 @@ jobs:
           free -h
 
       - name: Restore ccache (${{ matrix.arch }})
+        id: restore-ccache
         uses: actions/cache/restore@v6
         with:
           path: /tmp/ccache
@@ -414,6 +433,7 @@ jobs:
 
       - name: Build dual GPLv3 archives in Clang 23 toolchain container
         env:
+          CCACHE_RESTORED_KEY: ${{ steps.restore-ccache.outputs.cache-matched-key }}
           GH_REPOSITORY: ${{ github.repository }}
           GH_SERVER_URL: ${{ github.server_url }}
           GH_SHA: ${{ github.sha }}
@@ -427,6 +447,11 @@ jobs:
           GH_WORKSPACE: ${{ github.workspace }}
           INPUT_FULL_LTO_TIER: ${{ inputs.full_lto_tier || 'auto' }}
         run: |
+          if [[ "$CCACHE_RESTORED_KEY" =~ ^ccache-clang23-(x86-64(-v3)?)-run-([0-9]+)$ ]]; then
+            echo "[ccache] restored_arch=${BASH_REMATCH[1]} source_run_id=${BASH_REMATCH[3]}"
+          else
+            echo "[ccache] source_run_id=unavailable"
+          fi
           FULL_LTO_TIER="$INPUT_FULL_LTO_TIER"
           if [[ ! "$FULL_LTO_TIER" =~ ^(auto|off|0|1|2|3)$ ]]; then
             echo "ERROR: Invalid full_lto_tier input: $FULL_LTO_TIER" >&2
