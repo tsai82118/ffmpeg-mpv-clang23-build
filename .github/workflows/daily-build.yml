@@ -974,27 +974,46 @@ jobs:
           OLD_CACHES="$(CACHES_JSON="$CACHES_JSON" GH_REF_NAME="$GH_REF_NAME" python3 - <<'PY_PRUNE_CACHE'
           import json, os, re
           target_ref = f"refs/heads/{os.environ['GH_REF_NAME']}"
-          pattern = re.compile(r"^((?:ccache-clang23|cargo-registry)-(?:x86-64-v3|x86-64))-run-(\d+)$")
+          pattern = re.compile(r"((?:ccache-clang23|cargo-registry)-(?:x86-64-v3|x86-64))(-run)?-([1-9][0-9]{0,19})")
           groups: dict[str, list[tuple[int, int, str]]] = {}
+          legacy: dict[str, list[tuple[int, int, str]]] = {}
+          nonempty: set[int] = set()
           try:
               pages = json.loads(os.environ.get("CACHES_JSON", "[]"))
           except json.JSONDecodeError:
               pages = []
           for page in pages if isinstance(pages, list) else []:
-              for item in page.get("actions_caches", []) if isinstance(page, dict) else []:
-                  if item.get("ref") != target_ref:
+              entries = page.get("actions_caches") if isinstance(page, dict) else None
+              for item in entries if isinstance(entries, list) else []:
+                  if not isinstance(item, dict) or item.get("ref") != target_ref:
                       continue
                   key = str(item.get("key") or "")
                   m = pattern.fullmatch(key)
                   if not m:
                       continue
                   cache_id = item.get("id")
-                  if isinstance(cache_id, int):
-                      groups.setdefault(m.group(1), []).append((int(m.group(2)), cache_id, key))
+                  if type(cache_id) is not int or cache_id <= 0:
+                      continue
+                  prefix, current, run = m.groups()
+                  row = (int(run), cache_id, key)
+                  if current:
+                      groups.setdefault(prefix, []).append(row)
+                      size = item.get("size_in_bytes")
+                      if type(size) is int and size > 0:
+                          nonempty.add(cache_id)
+                  else:
+                      legacy.setdefault(prefix, []).append(row)
           for prefix in sorted(groups):
               rows = sorted(groups[prefix], key=lambda row: (row[0], row[1]), reverse=True)
+              newest_run, newest_id, _ = rows[0]
+              if newest_id not in nonempty:
+                  continue
               for _run_id, cache_id, key in rows[1:]:
                   print(f"{cache_id}\t{key}")
+              # Retire a legacy key only after a newer nonempty replacement for this exact group.
+              for run_id, cache_id, key in legacy.get(prefix, []):
+                  if run_id < newest_run:
+                      print(f"{cache_id}\t{key}")
           PY_PRUNE_CACHE
           )"
           deleted=0

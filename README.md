@@ -158,15 +158,18 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 **平行建置與失敗重試**
 
 - 建置啟動時會依 CPU 配額與可用 RAM 分配平行工作數，並寫入 `vm-resource-report.json`。4 CPU、15.6 GiB RAM、6 GiB swap 且可用 RAM 充足時，預設同時建置兩個套件，每個套件分得兩個編譯工作。可用 RAM 低於 10 GiB 時，預設只建置一個套件。手動指定 `--top-jobs` 會重新分配子工作預算，明確指定的 `--jobs`、`--lto-jobs` 與 `--cargo-jobs` 優先。
+- FFmpeg、mpv 的 build 步驟可在取得 LLD 互斥鎖後，將單次 ThinLTO 連結從 2 提升至 3 jobs。啟動時須有至少 4 個工作預算、14.5 GiB 有效 RAM、10 GiB 可用 RAM。有效 RAM 不足 16 GiB 時，另需至少 4 GiB swap。每次連結前會重新檢查 CPU、記憶體和 swap。偵測到記憶體壓力、OOM 記錄或資料不足時維持 2 jobs。此調整不改變編譯平行度、Full LTO 選級或分割數。指定 `--lto-jobs` 或停用連結互斥時不自動提升。
 - 寫入同一個 MinGW prefix 的安裝命令會共用 `.ci-install.lock`，主機需提供 util-linux 的 `flock`。Wave 3 helper 在編譯完成後才取鎖。無法拆開編譯與安裝的命令會在整個執行期間持鎖。
 - `safe_make.sh` 只在平行編譯回傳 2 且 stderr 出現 `Text file busy` 或 `ETXTBSY` 時考慮重試。已知的編譯、記憶體或磁碟錯誤會停止建置。重試使用 `-B -j1` 強制重建一次，安裝命令不會重試。可用 `CI_SAFE_MAKE_NO_RETRY=1` 停用重試。
 
 **Daily Build 效能比較**
 
-- 在各架構的 Actions console 搜尋 `[runner]`，先核對 CPU 型號、每核心執行緒、runner 映像版本和根磁碟類型。`Free runner disk space` 最多同時清兩個目錄，全部結束才清 Docker 映像。`[cleanup]` 分列各目錄與 Docker 耗時。與舊版比較時請用整個步驟的時間，兩路工作會重疊。
+- 在各架構的 Actions console 搜尋 `[runner]`，先核對 CPU 型號、每核心執行緒、runner 映像版本、根裝置分類 `root` 和檔案系統 `fs`。分類會交叉檢查 `findmnt` 和 `df` 的結果。`Free runner disk space` 最多同時清兩個目錄，全部結束才清 Docker 映像。`[cleanup]` 分列各目錄與 Docker 耗時。與舊版比較時請用整個步驟的時間，兩路工作會重疊。
 - `[ccache]` 列出還原來源 run ID。`phase=main delta` 只計算本次主建置，命中率為直接命中與預處理命中之和除以可快取呼叫數。`cumulative` 包含舊快取累積值。計數缺失、歸零或沒有可快取呼叫時顯示 `n/a`。PGO Pass 1 停用 ccache。
 - `[build-perf]` 區分主建置與 PGO Pass 1。`avg_cpus` 是 cgroup CPU 用量除以經過時間。`[monitor]` 的 `interval_avg_cpus` 只涵蓋上次心跳至今，可對照 FFmpeg、mpv 與 `ld.lld` 的活動。限流與 OOM 為階段增量，記憶體峰值涵蓋 cgroup 的整個存續期，含檔案快取。FFmpeg 與 mpv 秒數來自本次 Ninja 的 build 步驟，含連結，不含 configure 與 install。無法取得時顯示 `n/a`。
 - `[lto]` 列出預檢後的套件配置。自動模式在啟動時選級，`effective_tier=0` 仍會為所列套件啟用 Full LTO，`off` 才是關閉。比較不同日期時應分開看架構、快取命中率與 PGO 階段。上述資訊只印在 console，不新增 artifact 或快取。
+- `terminal_thin_limit` 為啟動時的末端上限。`[thinlto]` 依階段、套件、實際 jobs 和原因彙總連結次數，供核對是否升至 3 jobs。暫存計數會在階段結束或腳本退出時清理。
+- 發布後按分支、架構和快取用途分組，保留最新的 `-run-` 格式快取。只有同組最新快取非空，才會清除更舊的建置快取，包括舊命名格式的 ccache 和 Cargo registry。還原時仍只使用同架構的新格式。
 
 **Daily Build 失敗診斷**
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run with GNU Make and util-linux flock on the Linux build host."""
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -148,6 +149,104 @@ main "$@"
         self.assertLess(result.stderr.index("[FIRST ERROR]"), result.stderr.index("pruned"))
         self.assertIn("[build-perf] phase=main", result.stdout)
         self.assertIn("[ccache] phase=main delta", result.stdout)
+
+    def test_terminal_link_probe_runs_inside_lock_and_preserves_flags(self):
+        script = ROOT / "scripts/build-ci.sh"
+        wrapper = self.root / "ld"
+        wrapper.write_text('#!/bin/bash\nPROG="$PWD/mock ld"\nFLAGS="--guard-cf"\n'
+                           '"$PROG" "$@" $FLAGS --thinlto-jobs=2\n')
+        wrapper.chmod(0o755)
+        fake = self.root / "mock ld"
+        fake.write_text("#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n"
+                        "sys.exit(37 if 'bad.o' in sys.argv else 0)\n")
+        fake.chmod(0o755)
+        helper = self.root / "probe.py"
+        helper.write_text(textwrap.dedent(f"""\
+            import fcntl, os, runpy, sys
+            sys.path.insert(0, {str(script.parent)!r})
+            import detect_vm_resources as vm
+            with open("link.lock", "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("resource probe outside LLD lock")
+            vm.detect_memory = lambda: dict(eff_ram_gb=15.61, avail_ram_gb=int(os.environ["FREE_GB"]),
+                                            cgroup_ram_gb=None, cgroup_swap_gb=6)
+            vm.detect_cpus = lambda: (4, 4, 4, 4)
+            vm._meminfo_bytes = lambda key: 6 * 2**30
+            vm._read_text = lambda path: "oom 0\\noom_kill 0" if path.name == "memory.events" else ""
+            runpy.run_path({str(script.parent / "terminal_thinlto.py")!r}, run_name="__main__")
+        """))
+        env = dict(self.env, CI_LLD_LOCK_FILE=str(self.root / "link.lock"), CI_THINLTO_HELPER=str(helper),
+                   CI_THINLTO_TRACE=str(self.root / "trace"), FREE_GB="14", CI_THINLTO_TARGET="ffmpeg",
+                   FULL_LTO_PROMOTE="0", LTO="1", CONF="0", CI_PGO_LLD_FLAGS="")
+        setup = """
+source "$1"
+THINLTO_CACHE_DIR="$PWD"
+LLD_LINK_LOCK_FILE="$CI_LLD_LOCK_FILE"
+rewrite_llvm_ld_wrapper ld template
+rewrite_llvm_ld_wrapper ld wrapper
+"""
+        subprocess.run(["bash", "-eu", "-c", setup, "_", str(script)], cwd=self.root, env=env,
+                       capture_output=True, timeout=10, check=True)
+        self.assertEqual(wrapper.read_text().count("CI_THINLTO_TARGET"), 1)
+        for overrides, jobs in [
+                ({}, 3), ({"CI_THINLTO_TARGET": "mpv", "CI_PGO_LLD_FLAGS": "profile.a"}, 3),
+                ({"FREE_GB": "5"}, 2), ({"CI_THINLTO_TARGET": "opus"}, 2), ({"CONF": "1"}, 2),
+                ({"CI_LLD_LOCK_FILE": ""}, 2), ({"FULL_LTO_PROMOTE": "1"}, 2), ({"LTO": "0"}, 2),
+                ({"CI_THINLTO_HELPER": ""}, 2)]:
+            with self.subTest(overrides=overrides):
+                result = subprocess.run([str(wrapper), "test input.o", "-o", "out.exe"], cwd=self.root,
+                                        env=dict(env, **overrides), capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = ["test input.o", "-o", "out.exe", "--guard-cf"]
+                if overrides.get("CI_PGO_LLD_FLAGS"):
+                    expected.append("profile.a")
+                self.assertEqual(json.loads(result.stdout), expected + [f"--thinlto-jobs={jobs}"])
+        failed = subprocess.run([str(wrapper), "bad.o"], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(failed.returncode, 37, failed.stderr)
+        self.assertEqual((self.root / "trace").read_text().splitlines(),
+                         ["ffmpeg 3 available", "mpv 3 available", "ffmpeg 2 limited", "ffmpeg 3 available"])
+
+    def test_terminal_link_manual_limits_and_console_trace(self):
+        script = ROOT / "scripts/build-ci.sh"
+        source = script.read_text()
+        start = source.index('THINLTO_JOBS="${USER_LTO_JOBS_OVERRIDE')
+        end = source.index("export CI_THINLTO_HELPER", start) + len("export CI_THINLTO_HELPER")
+        body = """
+source "$1"
+shift
+parse_args "$@"
+CI_THINLTO_HELPER=""
+AUTO_THINLTO_JOBS=2
+AUTO_TERMINAL_THINLTO_JOBS=3
+""" + source[start:end] + """
+echo "jobs=$THINLTO_JOBS limit=$TERMINAL_THINLTO_JOBS"
+if [[ -n "$CI_THINLTO_HELPER" ]]; then
+    WORK_DIR="$PWD"
+    BUILD_DIR="$PWD"
+    start_build_metrics pgo-gen
+    printf '%s\\n' 'mpv 3 available' 'mpv 3 available' 'ffmpeg 2 oom' 'secret-line' > "$CI_THINLTO_TRACE"
+    finish_build_metrics pgo-gen
+fi
+"""
+        for args, lock, expected in [([], "1", "2 limit=3"), (["--lto-jobs", "2"], "1", "2 limit=2"),
+                                     (["--lto-jobs", "1"], "1", "1 limit=1"), ([], "0", "2 limit=2"),
+                                     (["--no-fast-opt"], "1", "2 limit=2")]:
+            run = subprocess.run(["bash", "-eu", "-c", body, "_", str(script), *args], cwd=self.root,
+                                 env=dict(self.env, SERIALIZE_LLD_LINKS=lock), capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("jobs=" + expected, run.stdout)
+            self.assertNotIn("secret-line", run.stdout)
+            if expected.endswith("3"):
+                self.assertIn("[thinlto] phase=pgo-gen target=mpv jobs=3 reason=available links=2", run.stdout)
+                self.assertIn("target=ffmpeg jobs=2 reason=oom links=1", run.stdout)
+                self.assertFalse(list(self.root.glob(".ci-thinlto.*")))
+            else:
+                self.assertNotIn("[thinlto]", run.stdout)
 
     def test_cpu_heartbeat_interval_and_phase_reset(self):
         body = """

@@ -551,16 +551,32 @@ gh() {
             self.assertFalse(v3.startswith(baseline) or baseline.startswith(v3))
             for key in (baseline, v3):
                 for suffix, ref in (("9", "main"), ("10", "main"), ("8", "other")):
-                    row = {"id": len(rows) + 1, "key": key + suffix, "ref": "refs/heads/" + ref}
+                    row = {"id": len(rows) + 1, "key": key + suffix, "ref": "refs/heads/" + ref,
+                           "size_in_bytes": 100}
                     rows.append(row)
                     if suffix == "9":
                         expected.add(f"{row['id']}\t{row['key']}")
-        rows.append({"id": 99, "key": "ccache-clang23-x86-64-1", "ref": "refs/heads/main"})
+                old_prefix = key.removesuffix("run-")
+                for suffix, branch in (("8", "main"), ("10", "main"), ("11", "main"), ("7", "other"),
+                                       ("1-unrelated", "main"), ("run-invalid", "main")):
+                    old = {"id": len(rows) + 1, "key": old_prefix + suffix, "ref": "refs/heads/" + branch}
+                    rows.append(old)
+                    if suffix == "8":
+                        expected.add(f"{old['id']}\t{old['key']}")
         code = daily.split("<<'PY_PRUNE_CACHE'\n", 1)[1].split("\n          PY_PRUNE_CACHE", 1)[0]
         pages = [{"actions_caches": rows[::2]}, {"actions_caches": rows[1::2]}]
         output = subprocess.check_output([sys.executable, "-c", textwrap.dedent(code)], text=True,
                                          env=dict(os.environ, GH_REF_NAME="main", CACHES_JSON=json.dumps(pages)))
         self.assertEqual(set(output.splitlines()), expected)
+        # A newer key from another group, an empty upload or a malformed page cannot justify deletion.
+        legacy = {"id": 101, "ref": "refs/heads/main", "key": "ccache-clang23-x86-64-7"}
+        for key, size in (("cargo-registry-x86-64-run-9", 10), ("ccache-clang23-x86-64-v3-run-9", 10),
+                          ("ccache-clang23-x86-64-run-9", 0), ("ccache-clang23-x86-64-run-9", None)):
+            newer = dict(legacy, key=key, id=102, size_in_bytes=size)
+            pages = [None, {"actions_caches": [legacy, newer, None, dict(legacy, id=False)]}]
+            self.assertEqual(subprocess.check_output(
+                [sys.executable, "-c", textwrap.dedent(code)], text=True,
+                env=dict(os.environ, GH_REF_NAME="main", CACHES_JSON=json.dumps(pages))), "")
 
     def test_detect_vm_resources_profiles(self) -> None:
         vm = load_script_module(REPO_ROOT / "scripts" / "detect_vm_resources.py", "test_detect_vm_resources")
@@ -595,6 +611,11 @@ gh() {
         self.assertEqual(clean_gha["AUTO_TOP_NINJA_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_SUB_MAKEJOBS"], 2)
         self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
+        self.assertEqual(clean_gha["AUTO_TERMINAL_THINLTO_JOBS"], 3)
+        for cpus, ram, avail, swap in ((3, 15.61, 14, 6), (4, 15.61, 9.9, 6), (4, 15.61, 14, 0),
+                                       (4, 14, 12, 8), (2, 16, 11, 6), (8, 24, 16, 0), (16, 52, 50, 0)):
+            p = vm.compute_profile(cpus, ram, avail, swap, 100)
+            self.assertEqual(p["AUTO_TERMINAL_THINLTO_JOBS"], p["AUTO_THINLTO_JOBS"])
         self.assertEqual(clean_gha["AUTO_CARGO_BUILD_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_FULL_LTO_TIER"], "0")
         busy_wsl = vm.compute_profile(8, 32.0, 7.0, 0.0, 140.0)
@@ -721,6 +742,74 @@ gh() {
             self.assertIn("[FIRST ERROR] build console:2", stale.stdout)
             self.assertIn("ninja: build stopped", stale.stdout)
 
+    def test_terminal_link_live_pressure_and_arguments(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        link = load_script_module(REPO_ROOT / "scripts/terminal_thinlto.py", "test_terminal_thinlto")
+        ram = {"eff_ram_gb": 15.61, "avail_ram_gb": 14, "cgroup_ram_gb": None, "cgroup_swap_gb": None}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(link.vm, "detect_memory", return_value=ram), \
+                mock.patch.object(link.vm, "_meminfo_bytes", return_value=9 * 2**30), \
+                mock.patch.object(link.vm, "detect_cpus", return_value=(8, 4, 4, 4)) as cpus:
+            root = Path(tmp)
+            events = root / "memory.events"
+            self.assertEqual(link.live_limit(root)[0], 2)
+            events.write_text("oom 0\noom_kill 0\n")
+            self.assertEqual(link.live_limit(root), (3, "available"))
+            cpus.return_value = (8, 4, 2, 2)
+            self.assertEqual(link.live_limit(root)[0], 2)
+            cpus.return_value = (8, 4, 4, 4)
+            ram["cgroup_swap_gb"] = 0
+            self.assertEqual(link.live_limit(root)[0], 2)
+            ram["cgroup_swap_gb"] = 6
+            (root / "memory.high").write_text(str(15 * 2**30))
+            (root / "memory.current").write_text(str(8 * 2**30))
+            self.assertEqual(link.live_limit(root), (2, "limited"))
+            (root / "memory.current").write_text(str(3 * 2**30))
+            self.assertEqual(link.live_limit(root)[0], 3)
+            (root / "memory.swap.current").write_text("4096")
+            self.assertEqual(link.live_limit(root), (2, "swap"))
+            events.write_text("oom 1\noom_kill 0\n")
+            self.assertEqual(link.live_limit(root), (2, "oom"))
+            args = ["ld.lld", "input with space.o", "--thinlto-jobs=2", "--guard-cf", "-o", "out.exe"]
+            trace = root / "trace"
+            with mock.patch.dict(os.environ, CI_THINLTO_TRACE=str(trace)), \
+                    mock.patch.object(link, "live_limit", return_value=(3, "available")) as probe:
+                for package, extra in (("x265", []), ("mpv", ["-r"]), ("ffmpeg", ["--version"]),
+                                       ("mpv", ["--thinlto-jobs=1"])):
+                    cmd = args + extra
+                    link.adjust(cmd, package)
+                    self.assertEqual(cmd, args + extra)
+                probe.assert_not_called()
+                for package in ("ffmpeg", "mpv"):
+                    cmd = args.copy()
+                    link.adjust(cmd, package)
+                    self.assertEqual(cmd, [*args[:2], "--thinlto-jobs=3", *args[3:]])
+                probe.side_effect = ValueError()
+                cmd = args.copy()
+                link.adjust(cmd, "ffmpeg")
+                self.assertEqual(cmd, args)
+            self.assertEqual(trace.read_text().splitlines(),
+                             ["ffmpeg 3 available", "mpv 3 available", "ffmpeg 2 unknown"])
+
+    def test_terminal_link_markers_preserve_compile_and_full_lto(self) -> None:
+        limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "test_terminal_limits")
+        tiers = load_script_module(REPO_ROOT / "overlays/apply_full_lto_tiers.py", "test_terminal_tiers")
+        for name, command in (("ffmpeg", "${MAKE}"), ("mpv", "${EXEC} LTO_JOB=1 PDB=1 ninja -C <BINARY_DIR>")):
+            text = (f"ExternalProject_Add({name}\n    CONFIGURE_COMMAND ${{EXEC}} CONF=1 configure\n"
+                    f"    BUILD_COMMAND {command}\n    INSTALL_COMMAND ${{MAKE}} install\n)\n"
+                    'ExternalProject_Add(other\n    BUILD_COMMAND make\n)\n')
+            patched, _ = limits.patch_commands(text, name)
+            marker = f"env CI_THINLTO_TARGET={name} "
+            self.assertEqual(patched.count(marker), 1)
+            self.assertIn("BUILD_COMMAND " + marker, patched)
+            self.assertEqual(limits.patch_commands(patched, name)[0], patched)
+            self.assertNotIn("CI_THINLTO_TARGET", limits.patch_commands(text, "other")[0])
+            if name == "mpv":
+                self.assertIn("LTO_JOB=1 PDB=1 ninja -j${MAKEJOBS} -C", patched)
+            promoted = tiers.mark_commands(patched, tiers.C_ENV_PREFIX)
+            self.assertIn(marker + tiers.C_ENV_PREFIX, promoted)
+            self.assertEqual(tiers.strip_markers(promoted), patched)
+
     def test_ccache_per_build_stats_and_reset(self) -> None:
         metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_cache_metrics")
         restored = dict(direct_cache_hit=73, preprocessed_cache_hit=103, cache_miss=12888,
@@ -743,12 +832,25 @@ gh() {
         metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_runner_metrics")
         with mock.patch.dict(os.environ, {"ImageVersion": "20261225.1", "TOKEN": "secret-value"}), \
                 mock.patch.object(metrics, "probe", side_effect=[
-                    "Model name: Test CPU\nThread(s) per core: 2\nSerial: secret-value\n", "/dev/mapper/cow-root\n"
+                    "Model name: Test CPU\nThread(s) per core: 2\nSerial: secret-value\n",
+                    "/dev/mapper/cow-root ext4\n", ""
                 ]), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             metrics.runner()
             self.assertIn('cpu="Test CPU"', stdout.getvalue())
-            self.assertIn("threads_per_core=2 root=cow-root", stdout.getvalue())
+            self.assertIn("threads_per_core=2 root=cow-root fs=ext4", stdout.getvalue())
             self.assertNotIn("secret-value", stdout.getvalue())
+        for mount, df, expected in (
+            ("/dev/sda1 ext4", "/dev/root ext4", ("root", "ext4")),
+            ("/dev/dm-3 xfs", "/dev/mapper/cow-root xfs", ("cow-root", "xfs")),
+            ("", "/dev/root ext4", ("root", "ext4")),
+            ("/dev/nvme0n1p2[/subvol] btrfs", "", ("nvme", "btrfs")),
+            ("/dev/mapper/secret-value xfs", "", ("device-mapper", "xfs")),
+            ("overlay overlay", "", ("overlay", "overlay")),
+            ("UUID=secret-value unexpected", "", ("other", "n/a")),
+            ("", "", ("other", "n/a")),
+        ):
+            with mock.patch.object(metrics, "probe", side_effect=[mount, "Filesystem Type\n" + df]):
+                self.assertEqual(metrics.root_disk(), expected)
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(metrics, "CGROUP", Path(temp)), \
                 mock.patch.object(metrics, "probe") as probe, \
                 mock.patch.object(metrics.time, "monotonic", side_effect=[2, 6]), \

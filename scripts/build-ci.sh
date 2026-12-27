@@ -281,6 +281,7 @@ on_exit() {
         restore_full_lto_clang_wrappers
     fi
     [[ -z "$CI_RETRY_LOG" ]] || rm -f -- "$CI_RETRY_LOG"
+    [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" || true
     if [[ "$CI_STAGE" != arguments ]]; then
         fix_host_ownership
     fi
@@ -792,6 +793,10 @@ verify_ccache_setup() {
 
 # Keep only numeric counters in the shell. A missing probe must never fail a build.
 start_build_metrics() {
+    if [[ -n "${CI_THINLTO_HELPER:-}" ]]; then
+        CI_THINLTO_TRACE="$(mktemp "$WORK_DIR/.ci-thinlto.XXXXXXXX")" || CI_THINLTO_TRACE=""
+        export CI_THINLTO_TRACE
+    fi
     CI_METRICS_START="$(python3 -B "$SCRIPT_DIR/build_metrics.py" start "$1" "$BUILD_DIR" 2>/dev/null)" ||
         CI_METRICS_START=""
 }
@@ -802,6 +807,8 @@ finish_build_metrics() {
         echo "[build-perf] phase=$1 unavailable"
     fi
     CI_METRICS_START=""
+    [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" || true
+    CI_THINLTO_TRACE=""
 }
 
 report_ccache_stats() {
@@ -933,6 +940,14 @@ if lock_file:
             f"{indent}# CI_LLD_SERIALIZE_BEGIN\n"
             f'{indent}_CI_LLD_LOCK="${{CI_LLD_LOCK_FILE-{lock_file}}}"\n'
             f'{indent}if [ "${{CONF:-0}}" != "1" ] && [ -n "$_CI_LLD_LOCK" ] && command -v flock >/dev/null 2>&1; then\n'
+            f'{indent}    case "${{CI_THINLTO_TARGET:-}}" in\n'
+            f'{indent}        ffmpeg|mpv)\n'
+            f'{indent}            if [ -f "${{CI_THINLTO_HELPER:-}}" ] && [ "${{FULL_LTO_PROMOTE:-0}}" != "1" ] && [ "${{LTO:-1}}" != "0" ]; then\n'
+            # Prepend the live check inside flock. Preserve the wrapper's normal flags and argument order.
+            f'{indent}                set -- -B "$CI_THINLTO_HELPER" "$PROG" "$@"\n'
+            f'{indent}                PROG=python3\n'
+            f'{indent}            fi ;;\n'
+            f'{indent}    esac\n'
             f'{indent}    exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
             f"{indent}fi\n"
             f"{indent}# CI_LLD_SERIALIZE_END\n"
@@ -2033,6 +2048,9 @@ archive_stage_zip() {
 main() {
 set -Eeuo pipefail
 CI_STAGE=arguments
+CI_THINLTO_TRACE=""
+CI_THINLTO_HELPER=""
+unset CI_THINLTO_TARGET
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR
@@ -2099,6 +2117,13 @@ fi
 TOP_NINJA_JOBS="${USER_TOP_JOBS_OVERRIDE:-$AUTO_TOP_NINJA_JOBS}"
 SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-$AUTO_SUB_MAKEJOBS}"
 THINLTO_JOBS="${USER_LTO_JOBS_OVERRIDE:-$AUTO_THINLTO_JOBS}"
+TERMINAL_THINLTO_JOBS="$THINLTO_JOBS"
+if [[ -z "$USER_LTO_JOBS_OVERRIDE" && "$ENABLE_FAST_OPT" == 1 && "$SERIALIZE_LLD_LINKS" == 1 &&
+      "$THINLTO_JOBS" == 2 && "$AUTO_TERMINAL_THINLTO_JOBS" == 3 ]]; then
+    TERMINAL_THINLTO_JOBS=3
+    CI_THINLTO_HELPER="$SCRIPT_DIR/terminal_thinlto.py"
+fi
+export CI_THINLTO_HELPER
 CARGO_BUILD_JOBS="${USER_CARGO_JOBS_OVERRIDE:-${USER_CARGO_JOBS_ENV:-$AUTO_CARGO_BUILD_JOBS}}"
 FULL_LTO_TIER="$AUTO_FULL_LTO_TIER"
 FULL_LTO_PARTITIONS="$AUTO_FULL_LTO_PARTITIONS"
@@ -2494,7 +2519,7 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
     fi
 fi
 
-log "[lto] requested=$USER_FULL_LTO_TIER effective_tier=$FULL_LTO_TIER full_c=${ACTIVE_FULL_LTO_C_PKGS:-none} full_rust=${ACTIVE_FULL_LTO_RUST_PKGS:-none} thin_jobs=$THINLTO_JOBS"
+log "[lto] requested=$USER_FULL_LTO_TIER effective_tier=$FULL_LTO_TIER full_c=${ACTIVE_FULL_LTO_C_PKGS:-none} full_rust=${ACTIVE_FULL_LTO_RUST_PKGS:-none} thin_jobs=$THINLTO_JOBS terminal_thin_limit=$TERMINAL_THINLTO_JOBS"
 CI_STAGE=ninja
 local -a failed_steps
 NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"

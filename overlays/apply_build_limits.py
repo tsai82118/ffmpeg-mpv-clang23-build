@@ -14,12 +14,16 @@ OTHER_OPTION = re.compile(r"^\s*(?:\)|[A-Z][A-Z_0-9]+(?:\s|$))")
 NINJA = re.compile(r"(?<!\S)ninja(?=\s+-C(?:\s|$))")
 
 
-def patch_commands(text: str) -> tuple[str, int]:
+def patch_commands(text: str, package: str = "") -> tuple[str, int]:
     """Include COMMAND continuations, but never lock unrelated build steps."""
     lines = text.splitlines(keepends=True)
     installing = False
+    terminal = False
     guarded = 0
     for i, line in enumerate(lines):
+        project = re.match(r"^\s*ExternalProject_Add\s*\(\s*([^\s)]+)", line)
+        if project:
+            terminal = package in {"ffmpeg", "mpv"} and project[1] == package
         step = STEP.match(line)
         if not step:
             if OTHER_OPTION.match(line):
@@ -46,6 +50,10 @@ def patch_commands(text: str) -> tuple[str, int]:
         combined = re.search(r"\b(?:xtask\s+install|cargo\s+cinstall|cargo-cinstall)\b", args)
         if not re.search(r"(?:^|\s)(?:-j|--jobs)", args):
             command = NINJA.sub("ninja -j${MAKEJOBS}", command, count=1)
+        if terminal and keyword == "BUILD_COMMAND" and not combined and command.split()[0] not in ('""', "''"):
+            marker = f"env CI_THINLTO_TARGET={package} "
+            if not command.startswith(marker):
+                command = marker + command
         if (installing or combined) and command.split()[0] not in ('""', "''"):
             guarded += 1
             if not command.startswith(GUARD + " "):
@@ -66,7 +74,7 @@ def apply(repo: Path) -> int:
     count = 0
     for path in sorted((repo / "packages").glob("*.cmake")):
         before = path.read_text(encoding="utf-8")
-        after, guarded = patch_commands(before)
+        after, guarded = patch_commands(before, path.stem)
         count += guarded
         if before != after:
             path.write_text(after, encoding="utf-8", newline="\n")

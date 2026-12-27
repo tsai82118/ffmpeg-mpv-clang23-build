@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,27 @@ def probe(*command):
         return ""
 
 
+def root_disk():
+    """Prefer known runner aliases. Never emit a mount path, UUID or arbitrary device name."""
+    mount = probe("findmnt", "-rn", "-o", "SOURCE,FSTYPE", "/").split()
+    lines = probe("df", "-PT", "/").splitlines()
+    disk = lines[-1].split() if len(lines) >= 2 else []
+    sources = [row[0].partition("[")[0] for row in (mount, disk) if row]
+    fs = next((row[1] for row in (mount, disk) if len(row) > 1 and
+               row[1] in {"ext2", "ext3", "ext4", "xfs", "btrfs", "overlay", "tmpfs", "zfs", "f2fs"}), NA)
+    if "/dev/mapper/cow-root" in sources:
+        return "cow-root", fs
+    if "/dev/root" in sources:
+        return "root", fs
+    for source in sources:
+        for pattern, kind in ((r"/dev/nvme\d+n\d+(?:p\d+)?", "nvme"), (r"/dev/[sv]d[a-z]+\d*", "disk"),
+                              (r"/dev/(?:dm-\d+|mapper/.+)", "device-mapper"), (r"/dev/loop\d+", "loop"),
+                              (r"overlay", "overlay")):
+            if re.fullmatch(pattern, source):
+                return kind, fs
+    return "other", fs
+
+
 def runner():
     # Allowlist fields. Never print the full environment, host name or disk identifiers.
     cpu = {}
@@ -44,10 +66,9 @@ def runner():
     image = os.environ.get("ImageVersion", "")
     if not re.fullmatch(r"[0-9.]{1,32}", image):
         image = NA
-    source = probe("findmnt", "-n", "-o", "SOURCE", "/").strip()
-    root = {"/dev/root": "root", "/dev/mapper/cow-root": "cow-root"}.get(source, "other")
+    root, fs = root_disk()
     print(f'[runner] image_version={image} cpu="{model or NA}" logical_cpus={os.cpu_count() or NA} '
-          f'threads_per_core={number(cpu.get("Thread(s) per core", "")) or NA} root={root}')
+          f'threads_per_core={number(cpu.get("Thread(s) per core", "")) or NA} root={root} fs={fs}')
 
 
 def number(value):
@@ -144,6 +165,15 @@ def report(phase, log, before):
         peak = number(read(CGROUP / key))
         parts.append(f"cgroup_{key}_MiB={peak // 2**20 if peak is not None else NA}")
     print(" ".join(parts))
+    trace = os.environ.get("CI_THINLTO_TRACE")
+    if trace:
+        counts = Counter(read(Path(trace)).splitlines())
+        for line, count in sorted(counts.items()):
+            if re.fullmatch(r"(ffmpeg|mpv) [23] (available|limited|pressure|oom|swap|unknown)", line):
+                package, jobs, reason = line.split()
+                print(f"[thinlto] phase={phase} target={package} jobs={jobs} reason={reason} links={count}")
+        if not counts:
+            print(f"[thinlto] phase={phase} no eligible links observed")
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
 
