@@ -182,7 +182,7 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 **例行工具鏈更新**
 
-`toolchain-watch.yml` 每週比對 LLVM 穩定版標籤、鎖定主版本的修補版及上游配方選用的 Clang 主版本。遇到新版時，先確認配方支援該版本。升級日期以正式標籤為準。提醒清單會依 `scripts/build-toolchain.sh` 的 profile 編譯選項及 `docker/Dockerfile.toolchain` 的 sccache 安裝命令更新，即使上游版本未再變更也會刷新。
+`toolchain-watch.yml` 每週比對 LLVM 穩定版標籤、鎖定主版本的修補版及上游配方選用的 Clang 主版本。遇到新版時，先確認配方支援該版本。升級日期以正式標籤為準。提醒清單會依 `scripts/build-toolchain.sh` 的 profile 編譯選項及 `docker/Dockerfile.toolchain` 的 sccache 安裝命令更新，即使上游版本未再變更也會刷新。核心更新偵測仍維持純 Git 查詢；Issue 同步階段（`scripts/sync_toolchain_watch_issue.py --enrich-changelog`）會另以純規則最佳努力方式附上折疊的上游 changelog／重點與鎖定 Rust nightly 版本比對提示，並將 `@mention`、`#issue` 及上游 PR／issue 連結脫敏以避免誤 ping 或跨倉引用。
 
 下次例行升級可將兩項變更一起合入，再手動執行一次 `toolchain.yml`（`track_upstream=true`、`repackage_only=false`、`update_lockfile=true`）。核對兩個 runtime 路徑、`sccache --version`、映像 digest 和 `toolchain.lock.json` 的 `definition_sha256`。清單僅檢查配方，實際快取命中仍須確認 Rust wrapper 與快取持久化設定。
 

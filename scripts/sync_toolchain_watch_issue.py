@@ -12,6 +12,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    import toolchain_changelog
+except ImportError:
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    import toolchain_changelog
+
 
 LABEL = "toolchain-update"
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -20,6 +28,8 @@ OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 PHASE2_HEADER = "### Planned Phase 2 toolchain image enhancements (bundle before rebuilding)"
 PHASE2_START = "<!-- toolchain-watch-phase2:start -->"
 PHASE2_END = "<!-- toolchain-watch-phase2:end -->"
+CHANGELOG_START = toolchain_changelog.CHANGELOG_START
+CHANGELOG_END = toolchain_changelog.CHANGELOG_END
 
 
 class IssueSyncError(RuntimeError):
@@ -207,8 +217,57 @@ def _refresh_checklist(body: str, repo_root: Path | None) -> str:
     return body + "\n".join(lines)
 
 
-def render_issue_body(report: dict[str, Any], repo_root: Path | None = None) -> str:
-    return _refresh_checklist(str(report["markdown_body"]), repo_root)
+def _refresh_changelog(
+    body: str,
+    updates: list[dict[str, Any]],
+    *,
+    lock: dict[str, Any] | None = None,
+    enrich_changelog: bool = False,
+    changelog_section: str | None = None,
+) -> str:
+    if not enrich_changelog and changelog_section is None:
+        return body
+    cleaned = re.sub(
+        r"\n{1,2}" + re.escape(CHANGELOG_START) + r".*?" + re.escape(CHANGELOG_END),
+        "",
+        body,
+        flags=re.S,
+    )
+    cleaned = re.sub(
+        r"^" + re.escape(CHANGELOG_START) + r".*?" + re.escape(CHANGELOG_END) + r"\n{0,2}",
+        "",
+        cleaned,
+        flags=re.S,
+    )
+    section = (
+        changelog_section
+        if changelog_section is not None
+        else toolchain_changelog.render_changelog_section(updates, lock=lock)
+    )
+    if not section:
+        return cleaned
+    if PHASE2_START in cleaned:
+        before, after = cleaned.split(PHASE2_START, 1)
+        return f"{before.rstrip()}\n\n{section}\n\n{PHASE2_START}{after}"
+    return f"{cleaned.rstrip()}\n\n{section}" if cleaned.strip() else section
+
+
+def render_issue_body(
+    report: dict[str, Any],
+    repo_root: Path | None = None,
+    *,
+    lock: dict[str, Any] | None = None,
+    enrich_changelog: bool = False,
+    changelog_section: str | None = None,
+) -> str:
+    body = _refresh_changelog(
+        str(report["markdown_body"]),
+        report.get("updates", []),
+        lock=lock,
+        enrich_changelog=enrich_changelog,
+        changelog_section=changelog_section,
+    )
+    return _refresh_checklist(body, repo_root)
 
 
 def sync_report(
@@ -218,6 +277,8 @@ def sync_report(
     owner: str,
     webhook_url: str = "",
     repo_root: Path | None = None,
+    lock: dict[str, Any] | None = None,
+    enrich_changelog: bool = False,
 ) -> str:
     _validate_report(report)
     if not REPO_RE.fullmatch(repo):
@@ -237,14 +298,25 @@ def sync_report(
             run_gh(["issue", "close", number, "--repo", repo, "--reason", "completed"])
         return "closed" if issues else "current"
 
+    changelog_section: str | None = None
+    if enrich_changelog:
+        changelog_section = toolchain_changelog.render_changelog_section(updates, lock=lock)
+
     marker = f"<!-- toolchain-watch-fingerprint: {fingerprint} -->"
     matching = next((i for i in issues if marker in str(i.get("body") or "")), None)
     if matching is not None:
         old = str(matching["body"]).replace("\r\n", "\n")
-        body = _refresh_checklist(old, repo_root)
+        body = _refresh_changelog(
+            old,
+            updates,
+            lock=lock,
+            enrich_changelog=enrich_changelog,
+            changelog_section=changelog_section,
+        )
+        body = _refresh_checklist(body, repo_root)
         if body == old:
             return "unchanged"
-        # A checklist-only change must not send another release alert.
+        # A checklist-only or changelog-only change must not send another release alert.
         with tempfile.TemporaryDirectory(prefix="toolchain-watch-issue-") as temp_dir:
             path = Path(temp_dir) / "issue-body.md"
             path.write_text(body, encoding="utf-8", newline="\n")
@@ -252,7 +324,13 @@ def sync_report(
         return "refreshed"
 
     title = _issue_title(updates)
-    body = render_issue_body(report, repo_root=repo_root)
+    body = render_issue_body(
+        report,
+        repo_root=repo_root,
+        lock=lock,
+        enrich_changelog=enrich_changelog,
+        changelog_section=changelog_section,
+    )
     with tempfile.TemporaryDirectory(prefix="toolchain-watch-issue-") as temp_dir:
         body_path = Path(temp_dir) / "issue-body.md"
         body_path.write_text(body, encoding="utf-8", newline="\n")
@@ -276,23 +354,46 @@ def sync_report(
     return outcome
 
 
+def _load_lock_best_effort(lock_path: Path | None) -> dict[str, Any] | None:
+    if lock_path is None:
+        return None
+    try:
+        loaded = json.loads(lock_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("lockfile root must be a JSON object")
+        return loaded
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"WARNING: could not load {lock_path} for changelog enrichment: {exc}", file=sys.stderr)
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--repo-root", type=Path, default=None)
+    parser.add_argument("--lock", type=Path, default=None)
+    parser.add_argument("--enrich-changelog", action="store_true")
     args = parser.parse_args(argv)
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"))
         if not isinstance(report, dict):
             raise IssueSyncError("report root must be a JSON object")
+        lock: dict[str, Any] | None = None
+        if args.enrich_changelog:
+            lock_path = args.lock
+            if lock_path is None and args.repo_root is not None:
+                lock_path = args.repo_root / "toolchain.lock.json"
+            lock = _load_lock_best_effort(lock_path)
         outcome = sync_report(
             report,
             repo=os.environ.get("GH_REPOSITORY", ""),
             owner=os.environ.get("GH_REPO_OWNER", ""),
             webhook_url=os.environ.get("TOOLCHAIN_NOTIFY_WEBHOOK_URL", ""),
             repo_root=args.repo_root,
+            lock=lock,
+            enrich_changelog=args.enrich_changelog,
         )
         print(f"Toolchain watcher issue outcome: {outcome}")
         return 0

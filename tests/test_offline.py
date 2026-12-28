@@ -6741,6 +6741,270 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
         watcher_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain-watch.yml").read_text(encoding="utf-8")
         self.assertIn("--repo-root .", watcher_yml.split("scripts/sync_toolchain_watch_issue.py", 1)[1])
 
+    def test_toolchain_watch_changelog_enrichment(self) -> None:
+        import base64
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_toolchain_updates as checker  # type: ignore
+        import sync_toolchain_watch_issue as issue_sync  # type: ignore
+        import toolchain_changelog as cl  # type: ignore
+
+        # 1. Sanitization: @mentions, #issue, GH-N, owner/repo#N, PR/issue links, comments, unsafe tags.
+        raw_md = (
+            '<a id="1.101.0"></a>\n'
+            "<!-- toolchain-watch-fingerprint: deadbeef -->\n"
+            "<script>alert(1)</script><details><summary>hi</summary>\n"
+            "- Thanks @alice and @rust-lang/compiler (cc:@bob), email me@example.com.\n"
+            "- Avoid ping in https://example.com/@keepme and `@already`.\n"
+            "- Fix #1, (#238829), GH-42, and llvm/llvm-project#99; entity &#39; stays.\n"
+            "- [Stabilize the `#[optimize]` attribute](https://github.com/rust-lang/rust/pull/157273)\n"
+            "- [Allow `#[inline(always)]` with `#[target_feature(enable = \"x\")]`](https://github.com/rust-lang/rust/pull/162460)\n"
+            "- [Already #55 here](https://github.com/org/repo/issues/55)\n"
+            "- Raw https://github.com/org/repo/pull/77 and angle <https://github.com/org/repo/issues/88>\n"
+            "- Docs: [RFC 3127](https://rust-lang.github.io/rfcs/3127-trim-paths.html)\n"
+            "```text\n@keep_in_code #123\n```\n"
+        )
+        sanitized = cl.sanitize_external_markdown(raw_md)
+        self.assertNotIn("<!--", sanitized)
+        self.assertNotIn("<script", sanitized)
+        self.assertNotIn("<details", sanitized)
+        self.assertNotIn("<summary", sanitized)
+        self.assertNotIn("<a ", sanitized)
+        self.assertIn("`@alice`", sanitized)
+        self.assertIn("`@rust-lang/compiler`", sanitized)
+        self.assertIn("`@bob`", sanitized)
+        self.assertIn("me@example.com", sanitized)
+        self.assertIn("https://example.com/@keepme", sanitized)
+        self.assertIn("`@already`", sanitized)
+        self.assertIn("`#1`", sanitized)
+        self.assertIn("(`#238829`)", sanitized)
+        self.assertIn("`GH-42`", sanitized)
+        self.assertIn("`llvm/llvm-project#99`", sanitized)
+        self.assertIn("&#39;", sanitized)
+        self.assertIn("Stabilize the `#[optimize]` attribute (`#157273`)", sanitized)
+        self.assertIn("Allow `#[inline(always)]` with `#[target_feature(enable = \"x\")]` (`#162460`)", sanitized)
+        self.assertIn("Already `#55` here", sanitized)
+        self.assertNotIn("github.com/rust-lang/rust/pull/", sanitized)
+        self.assertNotIn("github.com/org/repo/", sanitized)
+        self.assertIn("Raw `#77` and angle `#88`", sanitized)
+        self.assertNotIn("<`#88`>", sanitized)
+        self.assertIn("https://rust-lang.github.io/rfcs/3127-trim-paths.html", sanitized)
+        self.assertIn("```text\n@keep_in_code #123\n```", sanitized)
+
+        # Truncation closes dangling code fence cleanly.
+        long_fenced = "```rust\n" + "\n".join(f"let x{i} = {i};" for i in range(40)) + "\n```"
+        truncated = cl.truncate_markdown(long_fenced, 120)
+        self.assertLessEqual(len(truncated), 120)
+        self.assertEqual(truncated.count("```"), 2)
+
+        # 2. Rust nightly manifest parsing & 4 comparison states.
+        manifest_tmpl = '[pkg.cargo]\nversion = "0.103.0-nightly (17f7fa48a 2026-12-05)"\n\n[pkg.rustc]\nversion = "{ver}"\n'
+        parsed = cl.parse_rust_nightly_manifest(manifest_tmpl.format(ver="1.102.0-nightly (3839a756d 2026-12-08)"))
+        self.assertEqual(parsed["rustc_semver"], (1, 102, 0))
+        self.assertTrue(parsed["cargo_version"].startswith("0.103.0-nightly"))
+
+        lock_nightly = {"rust_toolchain": "nightly-2026-12-09", "llvm_commit": "07d1eed783f3672af9c2d126a13339cad0fe0273"}
+        ahead = cl.describe_rust_nightly_relation(
+            lock_nightly, "1.101.0", fetch_url=lambda _u: manifest_tmpl.format(ver="1.102.0-nightly (abc 2026-12-08)")
+        )
+        same = cl.describe_rust_nightly_relation(
+            lock_nightly, "1.101.0", fetch_url=lambda _u: manifest_tmpl.format(ver="1.101.0-nightly (abc 2026-11-01)")
+        )
+        behind = cl.describe_rust_nightly_relation(
+            lock_nightly, "1.101.0", fetch_url=lambda _u: manifest_tmpl.format(ver="1.100.0-nightly (abc 2026-10-01)")
+        )
+        failed = cl.describe_rust_nightly_relation(
+            lock_nightly, "1.101.0", fetch_url=lambda _u: (_ for _ in ()).throw(OSError("offline"))
+        )
+        self.assertIn("already ahead", ahead)
+        self.assertIn("same minor/patch train", same)
+        self.assertIn("behind", behind)
+        self.assertIn("could not fetch nightly manifest", failed)
+
+        # 3-6. All upstream extractors + section filtering + prioritization + fallback.
+        clang_rn = (
+            "# C/C++ Language Potentially Breaking Changes\n"
+            "- Breaking flag change thanks @dev\n"
+            "## Unrelated Section\n"
+            "- Ignored bullet\n"
+            "### Modified Compiler Flags\n"
+            "- Flag `-foo` updated (#123)\n"
+        )
+        lld_rn = "# COFF\n- COFF fix (#456)\n# ELF\n- Ignored ELF bullet\n"
+
+        def fake_api(endpoint: str) -> Any:
+            if endpoint == "repos/rust-lang/rust/releases/tags/1.101.0":
+                return {
+                    "body": (
+                        "## Language\n- [Stabilize `#[optimize]`](https://github.com/rust-lang/rust/pull/157273)\n"
+                        "## Compiler\n- Compiler tweak by @rustdev\n"
+                        "## Stabilized APIs\n- api_one\n- api_two\n"
+                        "## Cargo\n- Cargo profile option\n"
+                        "## Compatibility Notes\n- Native TLS on windows-gnu\n"
+                        "## Libraries\n- Vec guaranteed in-place\n"
+                    )
+                }
+            if endpoint == "repos/llvm/llvm-project/compare/llvmorg-23.1.8...llvmorg-23.1.9":
+                return {
+                    "commits": [
+                        {"sha": "1" * 40, "commit": {"message": "[AArch64] arm tweak\nbody"}},
+                        {"sha": "2" * 40, "commit": {"message": "[X86] fix mask (#10)"}},
+                        {"sha": "3" * 40, "commit": {"message": "[LLD][COFF] relocator check"}},
+                        {"sha": "4" * 40, "commit": {"message": "[WinEH] async nop"}},
+                        {"sha": "5" * 40, "commit": {"message": "[PowerPC] ppc tweak"}},
+                    ]
+                }
+            if endpoint.startswith("repos/llvm/llvm-project/contents/clang/docs/ReleaseNotes.md"):
+                return {"content": base64.b64encode(clang_rn.encode("utf-8")).decode("ascii")}
+            if endpoint.startswith("repos/llvm/llvm-project/contents/lld/docs/ReleaseNotes.md"):
+                return {"content": base64.b64encode(lld_rn.encode("utf-8")).decode("ascii")}
+            if endpoint == "repos/shinchiro/mpv-winbuild-cmake/compare/aaa...bbb":
+                return {
+                    "commits": [{"sha": "a" * 40, "commit": {"message": "llvm: bump to 24.x"}}],
+                    "files": [
+                        {"filename": "toolchain/llvm/llvm.cmake"},
+                        {"filename": "packages/ffmpeg.cmake"},
+                    ],
+                }
+            if endpoint == "repos/lu-zero/cargo-c/releases/tags/v0.10.29":
+                return {"body": ""}
+            if endpoint == "repos/lu-zero/cargo-c/compare/v0.10.28...v0.10.29":
+                return {"commits": [{"sha": "c" * 40, "commit": {"message": "fix windows build"}}]}
+            if endpoint == "repos/mingw-w64/mingw-w64/compare/v14.0.0...v14.0.1":
+                return {
+                    "total_commits": 3,
+                    "commits": [
+                        {"sha": "d" * 40, "commit": {"message": "misc cleanup"}},
+                        {"sha": "e" * 40, "commit": {"message": "crt: guard cfg fix"}},
+                        {"sha": "f" * 40, "commit": {"message": "winpthreads: tls fix"}},
+                    ],
+                }
+            raise RuntimeError(f"unexpected endpoint: {endpoint}")
+
+        all_updates = [
+            {"component": "Rust stable", "severity": "MAJOR/MINOR", "current": "1.100.1", "latest": "1.101.0", "details": ""},
+            {"component": "LLVM/Clang current major", "severity": "CRITICAL/RELEASE", "current": "23.1.8", "latest": "23.1.9", "details": ""},
+            {"component": "LLVM/Clang major", "severity": "MAJOR", "current": "23.1.8", "latest": "24.1.0", "details": ""},
+            {"component": "mpv-winbuild-cmake toolchain definitions", "severity": "CRITICAL/RECIPE", "current": "aaa", "latest": "bbb", "details": ""},
+            {"component": "cargo-c", "severity": "RELEASE", "current": "v0.10.28", "latest": "v0.10.29", "details": ""},
+            {"component": "MinGW-w64", "severity": "RELEASE", "current": "v14.0.0", "latest": "v14.0.1", "details": ""},
+        ]
+        section = cl.render_changelog_section(
+            all_updates,
+            lock=lock_nightly,
+            gh_api=fake_api,
+            fetch_url=lambda _u: manifest_tmpl.format(ver="1.102.0-nightly (3839a756d 2026-12-08)"),
+        )
+        self.assertIn(cl.CHANGELOG_START, section)
+        self.assertIn(cl.CHANGELOG_END, section)
+        self.assertEqual(section.count("<details>"), section.count("</details>"))
+        self.assertIn("already ahead", section)
+        self.assertIn("Stabilized APIs: 2 item(s)", section)
+        self.assertNotIn("- api_one", section)
+        self.assertIn("`@rustdev`", section)
+        self.assertIn("Toolchain-relevant commits (3)", section)
+        self.assertLess(section.index("[X86] fix mask"), section.index("[AArch64] arm tweak"))
+        self.assertIn("Breaking flag change thanks `@dev`", section)
+        self.assertIn("COFF fix (`#456`)", section)
+        self.assertNotIn("Ignored bullet", section)
+        self.assertNotIn("Ignored ELF bullet", section)
+        self.assertIn("`toolchain/llvm/llvm.cmake`", section)
+        self.assertNotIn("`packages/ffmpeg.cmake`", section)
+        self.assertIn("release body was empty", section)
+        self.assertIn("fix windows build", section)
+        self.assertIn("Total commits reported: **3**.", section)
+        self.assertLess(section.index("crt: guard cfg fix"), section.index("misc cleanup"))
+        self.assertNotIn("github.com/rust-lang/rust/pull/", section)
+
+        # 7. Best-effort degradation when API throws.
+        degraded = cl.render_changelog_section(
+            all_updates[:2],
+            lock=lock_nightly,
+            gh_api=lambda _e: (_ for _ in ()).throw(RuntimeError("rate limited")),
+            fetch_url=lambda _u: (_ for _ in ()).throw(OSError("timeout")),
+        )
+        self.assertIn("https://github.com/rust-lang/rust/releases/tag/1.101.0", degraded)
+        self.assertIn("https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.9", degraded)
+        self.assertIn("Could not fetch", degraded)
+
+        # 8. Balanced <details> tags under max_total_chars truncation.
+        capped = cl.render_changelog_section(
+            all_updates,
+            lock=lock_nightly,
+            gh_api=fake_api,
+            fetch_url=lambda _u: manifest_tmpl.format(ver="1.102.0-nightly (3839a756d 2026-12-08)"),
+            max_total_chars=600,
+        )
+        self.assertLessEqual(len(capped), 600)
+        self.assertTrue(capped.endswith(cl.CHANGELOG_END))
+        self.assertEqual(capped.count("<details>"), capped.count("</details>"))
+
+        # 9. End-to-end sync_report with enrich_changelog=True preserves fingerprint, notes, and Phase 2 checklist.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "docker").mkdir()
+            (root / "scripts" / "build-toolchain.sh").write_text("cmake -DCOMPILER_RT_BUILD_PROFILE=OFF\n", encoding="utf-8")
+            (root / "docker" / "Dockerfile.toolchain").write_text("RUN echo hi\n", encoding="utf-8")
+
+            report = checker.build_report(all_updates[:1], [])
+            marker = f"<!-- toolchain-watch-fingerprint: {report['fingerprint']} -->"
+            issue = {"number": 42, "title": "existing", "body": report["markdown_body"] + "\n\nOperator note"}
+            edits: list[str] = []
+
+            def fake_gh(args: list[str], **_kwargs: Any) -> str:
+                if args[:2] == ["label", "list"]:
+                    return json.dumps([{"name": issue_sync.LABEL}])
+                if args[:2] == ["issue", "list"]:
+                    return json.dumps([issue])
+                if args[:2] == ["issue", "edit"]:
+                    issue["body"] = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+                    edits.append(issue["body"])
+                return ""
+
+            with (
+                mock.patch.object(issue_sync, "run_gh", side_effect=fake_gh),
+                mock.patch.object(issue_sync, "send_webhook") as webhook,
+                mock.patch.object(issue_sync.toolchain_changelog, "render_changelog_section", return_value=section) as render_mock,
+            ):
+                self.assertEqual(
+                    issue_sync.sync_report(
+                        report,
+                        repo="owner/test",
+                        owner="owner",
+                        repo_root=root,
+                        lock=lock_nightly,
+                        enrich_changelog=True,
+                    ),
+                    "refreshed",
+                )
+                self.assertEqual(
+                    issue_sync.sync_report(
+                        report,
+                        repo="owner/test",
+                        owner="owner",
+                        repo_root=root,
+                        lock=lock_nightly,
+                        enrich_changelog=True,
+                    ),
+                    "unchanged",
+                )
+                self.assertEqual(render_mock.call_count, 2)
+                webhook.assert_not_called()
+            self.assertEqual(len(edits), 1)
+            self.assertEqual(issue["body"].count(marker), 1)
+            self.assertIn("Operator note", issue["body"])
+            self.assertIn(cl.CHANGELOG_START, issue["body"])
+            self.assertIn(issue_sync.PHASE2_START, issue["body"])
+            self.assertLess(issue["body"].index("Operator note"), issue["body"].index(cl.CHANGELOG_START))
+            self.assertLess(issue["body"].index(cl.CHANGELOG_START), issue["body"].index(issue_sync.PHASE2_START))
+
+        # 10. Workflow contract check.
+        watcher_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain-watch.yml").read_text(encoding="utf-8")
+        sync_step = watcher_yml.split("scripts/sync_toolchain_watch_issue.py", 1)[1]
+        self.assertIn("--lock toolchain.lock.json", sync_step)
+        self.assertIn("--enrich-changelog", sync_step)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
