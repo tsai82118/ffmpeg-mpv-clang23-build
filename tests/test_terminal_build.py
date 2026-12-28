@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Offline terminal telemetry tests. Run on Linux for real Make, Bash and flock."""
+
+import contextlib
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "overlays")]
+import apply_build_limits as limits
+import build_metrics as metrics
+
+if sys.platform == "linux":
+    import fcntl
+
+    import terminal_build as terminal
+
+
+class TerminalMetricsTests(unittest.TestCase):
+    def test_overlap_idle_gaps_failures_and_untrusted_fields(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            metrics.terminal_report("main", [
+                "cc ffmpeg 10.0 2.0 1.5 0.5",
+                "cc ffmpeg 11.0 2.0 1.5 0.5",
+                "cc mpv 10,0 1,0 0,5 0,5",
+                "link ffmpeg 3 available 3.000000 8.000000 2048 1.200000 0",
+                "cc ffmpeg 16.0 1.0 0.8 0.2",
+                "link ffmpeg 2 oom 2.000000 3.000000 1024 0.250000 37",
+                "build ffmpeg 3 available 1.100000 120 7 37",
+                "link mpv 2 fixed 2.0 1.0 3072 0.0 0",
+                "build mpv 2 fixed 0.000000 na na 0",
+                "link ffmpeg 3 available 1.0 1.0 2048 0.0 0 ::error::secret",
+                "build ffmpeg 3 token=secret 2.000000 0 0 0",
+                "cc ffmpeg 1.0 nan 1.0 0.0",
+            ])
+        text = output.getvalue()
+        self.assertIn("calls=3 wall_s=4.000 span_s=7.000 cpu_s=5.000 avg_cpus=1.25", text)
+        self.assertIn("cache_hits=120 cache_misses=7 build_exit=37", text)
+        self.assertIn("calls=1 wall_s=1.000", text)
+        self.assertIn("cache_hits=n/a cache_misses=n/a", text)
+        self.assertIn("lock_wait_s=0.250000 exit_code=37", text)
+        self.assertIn("target=ffmpeg links=2 total_wall_s=5.000 max_rss_mib=2.00 fallback_count=1 failed=1", text)
+        self.assertIn("target=mpv links=1 total_wall_s=2.000 max_rss_mib=3.00 fallback_count=0", text)
+        self.assertNotIn("secret", text)
+        self.assertIn("calls=0 wall_s=n/a", metrics.compile_summary([]))
+        self.assertIn("avg_cpus=n/a", metrics.compile_summary([(10, 0, 0, 0)]))
+
+    def test_overlay_launcher_idempotent_and_build_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "packages").mkdir()
+            (root / "CMakeLists.txt").write_text("set(MAKEJOBS ${CPU_COUNT})\n")
+            recipe = root / "packages/ffmpeg.cmake"
+            recipe.write_text("ExternalProject_Add(ffmpeg\n  BUILD_COMMAND ${MAKE}\n"
+                              "  INSTALL_COMMAND ${MAKE} install\n)\n")
+            launcher = root / "exec.in"
+            launcher.write_text("#!/bin/bash\neval $*\n")
+            for _ in range(2):
+                limits.apply(root)
+            self.assertEqual(launcher.read_text().count("# CI_TERMINAL_EXEC"), 1)
+            self.assertEqual(recipe.read_text().count("CI_THINLTO_TARGET=ffmpeg"), 1)
+            self.assertIn("INSTALL_COMMAND " + limits.GUARD, recipe.read_text())
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("make") and shutil.which("flock"),
+                     "requires Linux, GNU Make and flock")
+class TerminalBuildTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.script = ROOT / "scripts/build-ci.sh"
+        self.trace = self.root / "trace"
+        self.trace.touch()
+        self.launcher = self.root / "exec"
+        self.launcher.write_text("#!/bin/bash\n" + limits.EXEC_GUARD + 'exec env "$@"\n')
+        self.launcher.chmod(0o755)
+        self.command = [str(self.launcher), "bash", str(ROOT / "overlays/safe_make.sh"), "-j2"]
+        (self.root / "ffbuild").mkdir()
+        (self.root / "ffbuild/config.mak").write_text("CONFIG_STATIC=yes\nLD=cross-clang\nHOSTLD=gcc\n")
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(self.root), "CI_THINLTO_TARGET": "ffmpeg",
+            "CI_THINLTO_HELPER": str(ROOT / "scripts/terminal_thinlto.py"),
+            "CI_LLD_LOCK_FILE": str(self.root / "link.lock"), "CI_BUILD_PHASE": "main",
+            "CI_THINLTO_TRACE": str(self.trace), "CI_BUILD_BUDGET_LOCK": str(self.trace),
+            "CI_TERMINAL_DRIVER": str(ROOT / "scripts/terminal_build.py"),
+        }
+
+    def invoke(self, *cmd, **overrides):
+        return subprocess.run(cmd, cwd=self.root, env={**self.env, **overrides}, timeout=15,
+                              capture_output=True, text=True, check=False)
+
+    def test_live_resource_gates_and_unsupported_commands(self):
+        vm = terminal.vm
+        ram = {"eff_ram_gb": 15.61, "avail_ram_gb": 14, "cgroup_ram_gb": None, "cgroup_swap_gb": 6}
+        swap = self.root / "memory.swap.current"
+        events = self.root / "memory.events"
+        with contextlib.chdir(self.root), mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(vm, "detect_memory", return_value=ram), \
+                mock.patch.object(vm, "_meminfo_bytes", return_value=6 * 2**30), \
+                mock.patch.object(vm, "detect_cpus", return_value=(4, 4, 4, 4)) as cpus:
+            def limit():
+                return terminal.compile_limit(self.command, self.root)
+            self.assertEqual(limit()[0], 2)
+            events.write_text("oom 0\noom_kill 0\n")
+            swap.write_text("0")
+            for name in ("memory.max", "memory.high", "memory.swap.max"):
+                (self.root / name).write_text("max")
+            (self.root / "memory.current").write_text("3000")
+            self.assertEqual(limit(), (2, "unknown"))
+            (self.root / "cpu.max").write_text("max 100000")
+            self.assertEqual(limit(), (3, "available"))
+            with open(self.env["CI_LLD_LOCK_FILE"], "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(limit(), (2, "busy"))
+            config = self.root / "ffbuild/config.mak"
+            original = config.read_text()
+            for variant in (original + "CONFIG_SHARED=yes\n", original.replace("gcc", "cross-clang"), ""):
+                config.write_text(variant)
+                self.assertEqual(limit(), (2, "config"))
+            config.write_text(original)
+            for override in ({"CI_BUILD_PHASE": "pgo-gen"}, {"CI_PGO_CLANG_FLAGS": "-fprofile-generate"},
+                             {"CONF": "1"}, {"FULL_LTO_PROMOTE": "1"}, {"CI_LLD_LOCK_FILE": ""}):
+                with mock.patch.dict(os.environ, override):
+                    self.assertEqual(limit()[0], 2)
+            for args in (self.command + ["install"], self.command[:-1] + ["-j1"], ["ninja", "-j2"]):
+                self.assertEqual(terminal.compile_limit(args, self.root)[0], 2)
+            ram["avail_ram_gb"] = 9.99
+            self.assertEqual(limit(), (2, "limited"))
+            ram["avail_ram_gb"] = 14
+            cpus.return_value = (4, 4, 3, 3)
+            self.assertEqual(limit()[0], 2)
+            swap.write_text("4096")
+            self.assertEqual(limit(), (2, "swap"))
+            swap.write_text("0")
+            events.write_text("oom 0\noom_kill 1\n")
+            self.assertEqual(limit(), (2, "oom"))
+            events.write_text("invalid")
+            self.assertEqual(limit(), (2, "unknown"))
+
+    def test_objects_only_borrow_one_slot_and_failure_is_final(self):
+        fake = self.root / "healthy.py"
+        fake.write_text(textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(ROOT / 'scripts')!r})
+            import terminal_build as build
+            build.compile_limit = lambda argv: (3, 'available')
+            sys.exit(build.build('ffmpeg', sys.argv[2:]))
+        """))
+        makefile = self.root / "Makefile"
+        makefile.write_text(
+            "FF_STATIC_DEP_LIBS := lib.a\nAVPROGS-yes := tool\nOBJS-tool := a.o b.o\n"
+            "all: lib.a a.o b.o\n"
+            "\t@echo link $(MAKEFLAGS) >> phases\n"
+            "\t@flock -s -n \"$(CI_THINLTO_TRACE)\" true\n"
+            "lib.a a.o b.o:\n"
+            "\t@echo $@ $(MAKEFLAGS) >> phases; touch $@\n"
+            "\t@! flock -s -n \"$(CI_THINLTO_TRACE)\" true\n"
+            "\t@for i in $$(seq 100); do if test -f lib.a && test -f a.o && test -f b.o; then "
+            "exit 0; fi; sleep 0.01; done; exit 1\n")
+        result = self.invoke(*self.command, CI_TERMINAL_DRIVER=str(fake))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        phases = (self.root / "phases").read_text().splitlines()
+        self.assertEqual(len(phases), 4)
+        self.assertTrue(all("-j3" in row for row in phases[:-1]), phases)
+        self.assertIn("link", phases[-1])
+        self.assertIn("-j2", phases[-1])
+        self.assertIn("build ffmpeg 3 available", self.trace.read_text())
+        makefile.write_text("FF_STATIC_DEP_LIBS := fail.a\nall:\n\t@touch unexpected\nfail.a:\n\t@false\n")
+        failed = self.invoke(*self.command, CI_TERMINAL_DRIVER=str(fake))
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertTrue(self.trace.read_text().endswith(" 2\n"))
+
+    def test_contending_package_stays_parallel_and_mpv_unchanged(self):
+        (self.root / "Makefile").write_text("all:\n\t@echo $(MAKEFLAGS)\n")
+        with self.trace.open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            result = self.invoke(*self.command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("-j2", result.stdout)
+            self.assertIn("build ffmpeg 2 busy", self.trace.read_text())
+            other = self.invoke(str(self.launcher), "echo", "parallel", CI_THINLTO_TARGET="")
+            self.assertEqual(other.stdout, "parallel\n")
+        mpv = self.invoke(str(self.launcher), "echo", "ninja", "-j2", "-C", "folder name",
+                          CI_THINLTO_TARGET="mpv")
+        self.assertEqual(mpv.stdout, "ninja -j2 -C folder name\n")
+        self.assertIn("build mpv 2 fixed", self.trace.read_text())
+
+    def test_normal_launcher_shares_lease_until_command_exits(self):
+        plain = dict(self.env, CI_THINLTO_TARGET="")
+        with subprocess.Popen([str(self.launcher), "bash", "-c", "echo ready; read -r done"],
+                              cwd=self.root, env=plain, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as peer:
+            try:
+                self.assertEqual(peer.stdout.readline(), "ready\n")
+                with self.trace.open("a") as lease:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                peer.communicate("done\n", timeout=5)
+        with self.trace.open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_budget_requires_auto_main_and_four_slots(self):
+        driver = """
+source "$1"
+WORK_DIR="$PWD"
+BUILD_DIR="$PWD"
+SUB_MAKEJOBS=2
+start_build_metrics "$2"
+echo "lease=$CI_BUILD_BUDGET_LOCK"
+finish_build_metrics "$2"
+"""
+        for phase, budget, extra in (("main", "4", {}), ("main", "3", {}), ("pgo-gen", "4", {}),
+                                     ("main", "4", {"JOBS": "2"}), ("main", "4", {"CI_THINLTO_HELPER": ""})):
+            result = self.invoke("bash", "-eu", "-c", driver, "_", str(self.script), phase,
+                                 AUTO_JOB_BUDGET=budget, **extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("lease=/" in result.stdout, phase == "main" and budget == "4" and not extra)
+            self.assertFalse(list(self.root.glob(".ci-thinlto.*")))
+
+    def test_compiler_timer_keeps_stderr_and_exit_code(self):
+        llvm = self.root / "toolchain/llvm"
+        llvm.mkdir(parents=True)
+        template = llvm / "llvm-compiler.in"
+        template.write_text('#!/bin/bash\nPROG="$PWD/mock-cc"\n$CCACHE "$PROG" "$@"\n')
+        cc = self.root / "mock-cc"
+        cc.write_text('#!/bin/bash\necho "$*" >&2\nsleep 0.02\nexit 25\n')
+        cc.chmod(0o755)
+        setup = 'source "$1"; REPO_DIR=$PWD; patch_llvm_compiler_template; patch_llvm_compiler_template'
+        result = self.invoke("bash", "-ec", setup, "_", str(self.script))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for args in (["-c", "private name.c"], ["-o", "private.exe"]):
+            result = self.invoke("bash", str(template), *args)
+            self.assertEqual(result.returncode, 25, result.stderr)
+            self.assertEqual(result.stderr, " ".join(args) + "\n")
+        line = self.trace.read_text().strip()
+        self.assertIsNotNone(metrics.COMPILE.fullmatch(line), line)
+        self.assertNotIn("private", line)
+        self.assertGreater(float(line.split()[3]), 0)
+        failed = self.invoke("bash", str(template), "-c", "source.c", CI_THINLTO_TRACE=str(self.root))
+        self.assertEqual(failed.returncode, 25)
+
+    def test_real_lld_lock_wait_and_failed_link_status(self):
+        wrapper = self.root / "ld"
+        wrapper.write_text('#!/bin/bash\nPROG="$PWD/mock ld"\nFLAGS="--guard-cf"\n'
+                           '"$PROG" "$@" $FLAGS --thinlto-jobs=2\n')
+        wrapper.chmod(0o755)
+        fake = self.root / "mock ld"
+        fake.write_text('#!/bin/bash\nif flock -x -n "$CI_LLD_LOCK_FILE" true; then exit 5; fi\n'
+                        'echo "$@"\nsleep 0.02\nexit 37\n')
+        fake.chmod(0o755)
+        setup = ('source "$1"; THINLTO_CACHE_DIR="$PWD"; LLD_LINK_LOCK_FILE="$CI_LLD_LOCK_FILE"; '
+                 'rewrite_llvm_ld_wrapper ld template; rewrite_llvm_ld_wrapper ld wrapper')
+        self.invoke("bash", "-euc", setup, "_", str(self.script)).check_returncode()
+        driver = self.root / "wait.py"
+        driver.write_text(textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(ROOT / 'scripts')!r})
+            import terminal_build as build
+            from pathlib import Path
+            def available():
+                with open(sys.argv[2], 'a') as lock:
+                    try:
+                        build.fcntl.flock(lock, build.fcntl.LOCK_EX | build.fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return 3, 'available'
+                    raise AssertionError("live check ran outside the LLD lock")
+            build.thin.live_limit = available
+            Path('ready').touch()
+            sys.exit(build.link('ffmpeg', sys.argv[2], sys.argv[3:]))
+        """))
+        with open(self.env["CI_LLD_LOCK_FILE"], "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = subprocess.Popen([str(wrapper), "private input.o", "-o", "out.exe"], cwd=self.root,
+                                    env=dict(self.env, CI_TERMINAL_DRIVER=str(driver)), stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            for _ in range(250):
+                if (self.root / "ready").exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.2)
+            self.assertIsNone(proc.poll())
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 37, err)
+        self.assertEqual(out, "private input.o -o out.exe --guard-cf --thinlto-jobs=3\n")
+        lines = self.trace.read_text().splitlines()
+        self.assertEqual(lines[0], "ffmpeg 3 available")
+        match = metrics.LINK.fullmatch(lines[1])
+        self.assertIsNotNone(match, self.trace.read_text())
+        self.assertGreater(float(match[7]), 0.1)
+        self.assertGreater(int(match[6]), 0)
+        self.assertEqual(match[8], "37")
+        fixed = self.invoke(str(wrapper), "input.o", CI_THINLTO_HELPER="", CI_THINLTO_TARGET="mpv",
+                            CI_PGO_LLD_FLAGS="profile.a")
+        self.assertEqual(fixed.returncode, 37, fixed.stderr)
+        self.assertEqual(fixed.stdout, "input.o --guard-cf profile.a --thinlto-jobs=2\n")
+        self.assertIn("link mpv 2 fixed", self.trace.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

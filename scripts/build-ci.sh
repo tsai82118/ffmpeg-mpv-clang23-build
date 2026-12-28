@@ -793,10 +793,22 @@ verify_ccache_setup() {
 
 # Keep only numeric counters in the shell. A missing probe must never fail a build.
 start_build_metrics() {
-    if [[ -n "${CI_THINLTO_HELPER:-}" ]]; then
-        CI_THINLTO_TRACE="$(mktemp "$WORK_DIR/.ci-thinlto.XXXXXXXX")" || CI_THINLTO_TRACE=""
-        export CI_THINLTO_TRACE
+    CI_THINLTO_TRACE="$(mktemp "$WORK_DIR/.ci-thinlto.XXXXXXXX")" || CI_THINLTO_TRACE=""
+    CI_TERMINAL_DRIVER=""
+    CI_BUILD_BUDGET_LOCK=""
+    CI_BUILD_PHASE="$1"
+    if [[ -n "$CI_THINLTO_TRACE" ]]; then
+        CI_TERMINAL_DRIVER="$SCRIPT_DIR/terminal_build.py"
+        # Advisory package leases on this invocation's private file are
+        # independent of the existing LLD and install locks.
+        if [[ "$1" == main && -n "${CI_THINLTO_HELPER:-}" && -n "${CI_LLD_LOCK_FILE:-}" &&
+              -z "${USER_JOBS_OVERRIDE:-}${USER_TOP_JOBS_OVERRIDE:-}${USER_LTO_JOBS_OVERRIDE:-}" &&
+              -z "${USER_CARGO_JOBS_OVERRIDE:-}${USER_CARGO_JOBS_ENV:-}" &&
+              "${SUB_MAKEJOBS:-}" == 2 && "${AUTO_JOB_BUDGET:-0}" -ge 4 ]] && command -v flock >/dev/null; then
+            CI_BUILD_BUDGET_LOCK="$CI_THINLTO_TRACE"
+        fi
     fi
+    export CI_THINLTO_TRACE CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE
     CI_METRICS_START="$(python3 -B "$SCRIPT_DIR/build_metrics.py" start "$1" "$BUILD_DIR" 2>/dev/null)" ||
         CI_METRICS_START=""
 }
@@ -809,6 +821,9 @@ finish_build_metrics() {
     CI_METRICS_START=""
     [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" || true
     CI_THINLTO_TRACE=""
+    CI_TERMINAL_DRIVER=""
+    CI_BUILD_BUDGET_LOCK=""
+    CI_BUILD_PHASE=""
 }
 
 report_ccache_stats() {
@@ -940,15 +955,25 @@ if lock_file:
             f"{indent}# CI_LLD_SERIALIZE_BEGIN\n"
             f'{indent}_CI_LLD_LOCK="${{CI_LLD_LOCK_FILE-{lock_file}}}"\n'
             f'{indent}if [ "${{CONF:-0}}" != "1" ] && [ -n "$_CI_LLD_LOCK" ] && command -v flock >/dev/null 2>&1; then\n'
+            f'{indent}    _ci_timed=0\n'
             f'{indent}    case "${{CI_THINLTO_TARGET:-}}" in\n'
             f'{indent}        ffmpeg|mpv)\n'
-            f'{indent}            if [ -f "${{CI_THINLTO_HELPER:-}}" ] && [ "${{FULL_LTO_PROMOTE:-0}}" != "1" ] && [ "${{LTO:-1}}" != "0" ]; then\n'
+            f'{indent}            if [ "${{FULL_LTO_PROMOTE:-0}}" != "1" ] && [ "${{LTO:-1}}" != "0" ]; then\n'
+            # The timed path takes the same flock in Python to measure just its wait.
+            f'{indent}                if [ -f "${{CI_TERMINAL_DRIVER:-}}" ]; then\n'
+            f'{indent}                    set -- -B "$CI_TERMINAL_DRIVER" link "$_CI_LLD_LOCK" "$PROG" "$@"\n'
+            f'{indent}                    PROG=python3\n'
+            f'{indent}                    _ci_timed=1\n'
             # Prepend the live check inside flock. Preserve the wrapper's normal flags and argument order.
-            f'{indent}                set -- -B "$CI_THINLTO_HELPER" "$PROG" "$@"\n'
-            f'{indent}                PROG=python3\n'
+            f'{indent}                elif [ -f "${{CI_THINLTO_HELPER:-}}" ]; then\n'
+            f'{indent}                    set -- -B "$CI_THINLTO_HELPER" "$PROG" "$@"\n'
+            f'{indent}                    PROG=python3\n'
+            f'{indent}                fi\n'
             f'{indent}            fi ;;\n'
             f'{indent}    esac\n'
-            f'{indent}    exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
+            f'{indent}    if [ "$_ci_timed" = 0 ]; then\n'
+            f'{indent}        exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
+            f'{indent}    fi\n'
             f"{indent}fi\n"
             f"{indent}# CI_LLD_SERIALIZE_END\n"
         )
@@ -988,6 +1013,7 @@ if (
     and "CI_PGO_CLANG_FLAGS" in orig
     and "unset CI_PGO_LLD_FLAGS" in orig
     and "$_CI_PGO_C" in orig
+    and "# CI_COMPILE_TIMING" in orig
 ):
     sys.exit(0)
 
@@ -1056,7 +1082,21 @@ guard = (
     'fi\n'
     f"{end_marker}\n"
 )
-new_txt = txt[: anchor.start()] + guard + cmd_line + txt[anchor.end() :]
+# Use Bash's built-in timer. Never launch a Python process per object, or
+# redirect compiler stderr into the trace. Keep the vendor command verbatim.
+timed = r"""# CI_COMPILE_TIMING
+_ci_compile() {
+""" + cmd_line + r"""
+}
+if [[ -n "${CI_TERMINAL_DRIVER:-}" && -n "${EPOCHREALTIME:-}" &&
+      "${CI_THINLTO_TARGET:-}" =~ ^(ffmpeg|mpv)$ && "${CONF:-0}" != 1 &&
+      " $* " == *" -c "* ]] && { exec {_ci_fd}>>"$CI_THINLTO_TRACE"; } 2>/dev/null; then
+    TIMEFORMAT="cc $CI_THINLTO_TARGET $EPOCHREALTIME %3R %3U %3S"
+    { { time _ci_compile "$@" 2>&3; } 2>&"$_ci_fd"; } 3>&2
+else
+    _ci_compile "$@"
+fi"""
+new_txt = txt[: anchor.start()] + guard + timed + txt[anchor.end() :]
 if new_txt != orig:
     p.write_text(new_txt, encoding="utf-8", newline="\n")
     print(f"  [ci-pgo] Guarded @CLANG_FLAGS@ and CI_PGO_CLANG_FLAGS in {p}")
@@ -2050,7 +2090,7 @@ set -Eeuo pipefail
 CI_STAGE=arguments
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
-unset CI_THINLTO_TARGET
+unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR

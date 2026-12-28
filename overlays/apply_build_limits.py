@@ -4,14 +4,27 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import re
-
+from pathlib import Path
 
 GUARD = 'flock -x -o -- "${MINGW_INSTALL_PREFIX}/.ci-install.lock" env CI_INSTALL_LOCK_HELD=1'
 STEP = re.compile(r"^([ \t]*)(INSTALL_COMMAND|BUILD_COMMAND|COMMAND)\b([ \t]*)(.*)$")
 OTHER_OPTION = re.compile(r"^\s*(?:\)|[A-Z][A-Z_0-9]+(?:\s|$))")
 NINJA = re.compile(r"(?<!\S)ninja(?=\s+-C(?:\s|$))")
+
+# Both ${EXEC} and ${MAKE} enter this launcher. Ordinary packages can run
+# together. Only the optional FFmpeg object pass requests an exclusive lease.
+EXEC_GUARD = """# CI_TERMINAL_EXEC
+if [[ -n "${CI_TERMINAL_DRIVER:-}" && "${CI_BUDGET_HELD:-0}" != 1 ]]; then
+    export CI_BUDGET_HELD=1
+    case "${CI_THINLTO_TARGET:-}" in
+        ffmpeg|mpv) exec python3 -B "$CI_TERMINAL_DRIVER" build "$0" "$@" ;;
+    esac
+    if [[ -n "${CI_BUILD_BUDGET_LOCK:-}" ]]; then
+        exec flock -s -o -- "$CI_BUILD_BUDGET_LOCK" bash "$0" "$@"
+    fi
+fi
+"""
 
 
 def patch_commands(text: str, package: str = "") -> tuple[str, int]:
@@ -63,6 +76,12 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
 
 
 def apply(repo: Path) -> int:
+    launcher = repo / "exec.in"
+    if launcher.is_file():
+        original = launcher.read_text(encoding="utf-8")
+        if "# CI_TERMINAL_EXEC" not in original and original.startswith("#!/bin/bash\n"):
+            launcher.write_text(original.replace("#!/bin/bash\n", "#!/bin/bash\n" + EXEC_GUARD, 1),
+                                encoding="utf-8", newline="\n")
     top = repo / "CMakeLists.txt"
     original = top.read_text(encoding="utf-8")
     # CMake normal variables can shadow a -D cache entry on reconfiguration.

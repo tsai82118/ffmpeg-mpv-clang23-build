@@ -158,6 +158,7 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 **平行建置與失敗重試**
 
 - 建置啟動時會依 CPU 配額與可用 RAM 分配平行工作數，並寫入 `vm-resource-report.json`。4 CPU、15.6 GiB RAM、6 GiB swap 且可用 RAM 充足時，預設同時建置兩個套件，每個套件分得兩個編譯工作。可用 RAM 低於 10 GiB 時，預設只建置一個套件。手動指定 `--top-jobs` 會重新分配子工作預算，明確指定的 `--jobs`、`--lto-jobs` 與 `--cargo-jobs` 優先。
+- 主建置的 FFmpeg 若自動分得 2 jobs、總預算至少 4 且符合下列即時資源條件，會嘗試獨占套件建置額度，用 `-j3` 預建靜態庫與已啟用的命令列工具物件。完成後釋出額度，交回原本的 `-j2` 建置完整目標。其他套件正在使用額度、偵測到記憶體壓力、資料不足或手動指定平行度時，直接沿用原設定。mpv 編譯、PGO Pass 1 和安裝不借用額度。
 - FFmpeg、mpv 的 build 步驟可在取得 LLD 互斥鎖後，將單次 ThinLTO 連結從 2 提升至 3 jobs。啟動時須有至少 4 個工作預算、14.5 GiB 有效 RAM、10 GiB 可用 RAM。有效 RAM 不足 16 GiB 時，另需至少 4 GiB swap。每次連結前會重新檢查 CPU、記憶體和 swap。偵測到記憶體壓力、OOM 記錄或資料不足時維持 2 jobs。此調整不改變編譯平行度、Full LTO 選級或分割數。指定 `--lto-jobs` 或停用連結互斥時不自動提升。
 - 寫入同一個 MinGW prefix 的安裝命令會共用 `.ci-install.lock`，主機需提供 util-linux 的 `flock`。Wave 3 helper 在編譯完成後才取鎖。無法拆開編譯與安裝的命令會在整個執行期間持鎖。
 - `safe_make.sh` 只在平行編譯回傳 2 且 stderr 出現 `Text file busy` 或 `ETXTBSY` 時考慮重試。已知的編譯、記憶體或磁碟錯誤會停止建置。重試使用 `-B -j1` 強制重建一次，安裝命令不會重試。可用 `CI_SAFE_MAKE_NO_RETRY=1` 停用重試。
@@ -169,6 +170,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 - `[build-perf]` 區分主建置與 PGO Pass 1。`avg_cpus` 是 cgroup CPU 用量除以經過時間。`[monitor]` 的 `interval_avg_cpus` 只涵蓋上次心跳至今，可對照 FFmpeg、mpv 與 `ld.lld` 的活動。限流與 OOM 為階段增量，記憶體峰值涵蓋 cgroup 的整個存續期，含檔案快取。FFmpeg 與 mpv 秒數來自本次 Ninja 的 build 步驟，含連結，不含 configure 與 install。無法取得時顯示 `n/a`。
 - `[lto]` 列出預檢後的套件配置。自動模式在啟動時選級，`effective_tier=0` 仍會為所列套件啟用 Full LTO，`off` 才是關閉。比較不同日期時應分開看架構、快取命中率與 PGO 階段。上述資訊只印在 console，不新增 artifact 或快取。
 - `terminal_thin_limit` 為啟動時的末端上限。`[thinlto]` 依階段、套件、實際 jobs 和原因彙總連結次數，供核對是否升至 3 jobs。暫存計數會在階段結束或腳本退出時清理。
+- `[terminal-compile]` 記錄 FFmpeg 與 mpv 的編譯工作數和決策原因。`wall_s` 合併重疊的 Clang `-c` 呼叫區間，包含 ccache，不計空檔、獨立組譯器或連結。`span_s` 是首尾呼叫的跨度，`avg_cpus` 為編譯 CPU 秒數除以 `wall_s`。`object_pass_s` 是 FFmpeg 額外物件階段的實際時間，含組譯和封裝靜態庫。快取計數為該套件建置起訖間的差額，可能包含同時執行的其他套件。
+- `[thinlto-perf]` 分列每次末端連結的 `lock_wait_s`、取得鎖並檢查資源後的 `wall_s`、`cpu_s`、單次 LLD 的 `max_rss_mib` 與退出碼。`[thinlto-summary]` 彙整連結耗時、最高 RSS、降級和失敗次數。編譯與連結可能有重疊，請用 `[build-perf]` 比較整體耗時。
 - 發布後按分支、架構和快取用途分組，保留最新的 `-run-` 格式快取。只有同組最新快取非空，才會清除更舊的建置快取，包括舊命名格式的 ccache 和 Cargo registry。還原時仍只使用同架構的新格式。
 
 **Daily Build 失敗診斷**
@@ -278,7 +281,7 @@ gh workflow run daily-build.yml -R tsai82118/ffmpeg-mpv-clang23-build -f force_b
 
 ## 本機開發與測試 / Local Verification
 
-在 Linux 或 WSL 可另跑 `python3 tests/test_build_concurrency.py`，使用 GNU Make、Bash 和 `flock` 測試實際的重建與安裝互斥行為。
+在 Linux 或 WSL 可另跑 `python3 tests/test_build_concurrency.py` 與 `python3 tests/test_terminal_build.py`，使用 GNU Make、Bash 和 `flock` 測試重建、安裝互斥、末端工作額度與效能統計。
 
 ```powershell
 # 執行離線單元與合規回歸測試（overlays 雙授權切換、YAML/編碼檢查、verify_build 防洩漏測試）

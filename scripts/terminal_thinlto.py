@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import detect_vm_resources as vm
 
@@ -39,17 +39,25 @@ def live_limit(cgroup: Path = Path("/sys/fs/cgroup")) -> tuple[int, str]:
     return jobs, "available" if jobs == 3 else "limited"
 
 
-def adjust(args: list[str], target: str) -> None:
-    # Preserve user/toolchain overrides, probes, partial links and unknown command shapes.
+def link_jobs(args: list[str]) -> str | None:
+    """Only recognize a single explicit --thinlto-jobs=N on a non-probe final link."""
     options = [a for a in args if a == "--thinlto-jobs" or a.startswith("--thinlto-jobs=")]
-    if (target not in ("ffmpeg", "mpv") or options != ["--thinlto-jobs=2"]
+    if (len(options) != 1
             or any(a in ("-r", "--relocatable", "-version", "--version", "-help", "--help") for a in args)):
-        return
+        return None
+    value = options[0].partition("=")[2]
+    return value if value.isascii() and value.isdecimal() else None
+
+
+def adjust(args: list[str], target: str) -> str:
+    # Preserve user/toolchain overrides, probes, partial links and unknown command shapes.
+    if target not in ("ffmpeg", "mpv") or link_jobs(args) != "2":
+        return "fixed"
     try:
         jobs, reason = live_limit()
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         jobs, reason = 2, "unknown"
-    args[args.index(options[0])] = f"--thinlto-jobs={jobs}"
+    args[args.index("--thinlto-jobs=2")] = f"--thinlto-jobs={jobs}"
     # ExternalProject captures stderr. Summarize only these fixed fields in the console.
     trace = os.environ.get("CI_THINLTO_TRACE")
     if trace:
@@ -58,6 +66,7 @@ def adjust(args: list[str], target: str) -> None:
                 stream.write(f"{target} {jobs} {reason}\n")
         except OSError:
             pass
+    return reason
 
 
 if __name__ == "__main__":

@@ -3,15 +3,14 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-
+from collections import Counter
+from pathlib import Path
 
 NA = "n/a"
 CGROUP = Path("/sys/fs/cgroup")
@@ -106,19 +105,27 @@ def delta(before, after, key):
     return b - a if a is not None and b is not None and b >= a else None
 
 
-def cache_summary(before, after):
+def cache_delta(before, after):
     reset = "stats_zeroed_timestamp"
     if (reset in before or reset in after) and (
             before.get(reset) is None or before[reset] != after.get(reset)):
-        return "hit_rate=n/a (stats reset or unavailable)"
-    direct, preprocessed, misses = (delta(before, after, key) for key in CACHE_KEYS)
-    if None in (direct, preprocessed, misses):
-        return "hit_rate=n/a (missing or decreased counters)"
+        return None, "stats reset or unavailable"
+    values = tuple(delta(before, after, key) for key in CACHE_KEYS)
+    if None in values:
+        return None, "missing or decreased counters"
+    return values, None
+
+
+def cache_summary(before, after):
+    values, error = cache_delta(before, after)
+    if error:
+        return f"hit_rate=n/a ({error})"
+    direct, preprocessed, misses = values
     hits = direct + preprocessed
     calls = hits + misses
     rate = f"{100 * hits / calls:.2f}%" if calls else NA
-    parts = [f"cacheable={calls} hits={hits} direct={direct} preprocessed={preprocessed} "
-             f"misses={misses} hit_rate={rate}"]
+    parts = [(f"cacheable={calls} hits={hits} direct={direct} preprocessed={preprocessed} "
+              f"misses={misses} hit_rate={rate}")]
     for key in EXTRA_KEYS:
         value = delta(before, after, key)
         if value is not None:
@@ -150,6 +157,64 @@ def build_times(log, cursor):
     return times
 
 
+# The private trace can also be written by upstream subprocesses. Only
+# reproduce strictly validated fields, never a raw trace line.
+REASON = r"available|limited|pressure|oom|swap|unknown|fixed"
+SECONDS = r"([0-9]{1,12}\.[0-9]{1,6})"
+LINK = re.compile(rf"link (ffmpeg|mpv) ([0-9]{{1,9}}) ({REASON}) {SECONDS} {SECONDS} "
+                  rf"([0-9]{{1,15}}) {SECONDS} ([0-9]{{1,3}})")
+BUILD = re.compile(rf"build (ffmpeg|mpv) ([0-9]{{1,9}}) ({REASON}|busy|config) {SECONDS} "
+                   r"(na|[0-9]{1,20}) (na|[0-9]{1,20}) ([0-9]{1,3})")
+COMPILE = re.compile(rf"cc (ffmpeg|mpv) {SECONDS} {SECONDS} {SECONDS} {SECONDS}")
+
+
+def compile_summary(calls):
+    """Union of active Clang -c intervals, excluding gaps and link-only time."""
+    if not calls:
+        return "calls=0 wall_s=n/a span_s=n/a cpu_s=n/a avg_cpus=n/a"
+    end = wall = cpu = 0.0
+    calls.sort()
+    for start, duration, user, system in calls:
+        wall += max(0, start + duration - max(end, start))
+        end = max(end, start + duration)
+        cpu += user + system
+    cores = f"{cpu / wall:.2f}" if wall else NA
+    return (f"calls={len(calls)} wall_s={wall:.3f} span_s={end - calls[0][0]:.3f} "
+            f"cpu_s={cpu:.3f} avg_cpus={cores}")
+
+
+def terminal_report(phase, lines):
+    for target in ("ffmpeg", "mpv"):
+        tag = f"phase={phase} target={target}"
+        calls = []
+        links = failures = fallbacks = 0
+        total = peak = 0
+        for line in lines:
+            if match := COMPILE.fullmatch(line.replace(",", ".")):
+                if match[1] == target:
+                    calls.append(tuple(map(float, match.groups()[1:])))
+            elif (match := BUILD.fullmatch(line)) and match[1] == target:
+                _, jobs, reason, prepass, hits, misses, rc = match.groups()
+                print(f"[terminal-compile] {tag} jobs={jobs if jobs != '0' else NA} reason={reason} "
+                      f"scope=clang-c {compile_summary(calls)} object_pass_s={float(prepass):.3f} "
+                      f"cache_scope=build-window cache_hits={NA if hits == 'na' else hits} "
+                      f"cache_misses={NA if misses == 'na' else misses} build_exit={rc}")
+                calls.clear()
+            elif (match := LINK.fullmatch(line)) and match[1] == target:
+                _, jobs, reason, wall, cpu, rss, wait, rc = match.groups()
+                links += 1
+                failures += int(rc) != 0
+                fallbacks += jobs == "2" and reason != "fixed"
+                total += float(wall)
+                peak = max(peak, int(rss))
+                print(f"[thinlto-perf] {tag} link={links} jobs={jobs} reason={reason} "
+                      f"wall_s={wall} cpu_s={cpu} max_rss_mib={int(rss) / 1024:.2f} "
+                      f"lock_wait_s={wait} exit_code={rc}")
+        if links:
+            print(f"[thinlto-summary] {tag} links={links} total_wall_s={total:.3f} "
+                  f"max_rss_mib={peak / 1024:.2f} fallback_count={fallbacks} failed={failures}")
+
+
 def report(phase, log, before):
     after = snapshot(phase, log)
     elapsed = after["time"] - before["time"]
@@ -167,13 +232,15 @@ def report(phase, log, before):
     print(" ".join(parts))
     trace = os.environ.get("CI_THINLTO_TRACE")
     if trace:
-        counts = Counter(read(Path(trace)).splitlines())
+        lines = read(Path(trace)).splitlines()
+        counts = Counter(line for line in lines if line.startswith(("ffmpeg ", "mpv ")))
         for line, count in sorted(counts.items()):
             if re.fullmatch(r"(ffmpeg|mpv) [23] (available|limited|pressure|oom|swap|unknown)", line):
                 package, jobs, reason = line.split()
                 print(f"[thinlto] phase={phase} target={package} jobs={jobs} reason={reason} links={count}")
-        if not counts:
+        if not counts and os.environ.get("CI_THINLTO_HELPER"):
             print(f"[thinlto] phase={phase} no eligible links observed")
+        terminal_report(phase, lines)
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
 
