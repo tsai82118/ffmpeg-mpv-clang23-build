@@ -106,6 +106,8 @@ META_FILE="$DL_DIR/toolchain-metadata.json"
 SUMS_FILE="$DL_DIR/SHA256SUMS-toolchain.txt"
 BUILT_UTC=""
 RECIPE_COMMIT=""
+MINGW_COMMIT=""
+TOOLCHAIN_BUILDER=""
 
 log "Fetching toolchain metadata from ${BASE_URL}/toolchain-metadata.json"
 if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$META_FILE" "${BASE_URL}/toolchain-metadata.json"; then
@@ -116,10 +118,14 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 print(d.get("clang_version", ""))
 print(d.get("built_utc", ""))
 print(d.get("recipe_commit", ""))
+print(d.get("mingw_commit", ""))
+print(d.get("toolchain_builder", ""))
 ' "$META_FILE")
         [[ -z "$CLANG_VER" && -n "${META_FIELDS[0]:-}" ]] && CLANG_VER="${META_FIELDS[0]}"
         BUILT_UTC="${META_FIELDS[1]:-}"
         RECIPE_COMMIT="${META_FIELDS[2]:-}"
+        MINGW_COMMIT="${META_FIELDS[3]:-}"
+        TOOLCHAIN_BUILDER="${META_FIELDS[4]:-}"
     else
         [[ -z "$CLANG_VER" ]] && CLANG_VER="$(grep -oE '"clang_version"[[:space:]]*:[[:space:]]*"[^"]+"' "$META_FILE" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     fi
@@ -217,6 +223,8 @@ done
 printf '%s\n' "$CLANG_VER" > "${OUT_DIR}/clang-version.txt"
 [[ -n "$BUILT_UTC" ]] && printf '%s\n' "$BUILT_UTC" > "${OUT_DIR}/built-utc.txt"
 [[ -n "$RECIPE_COMMIT" ]] && printf '%s\n' "$RECIPE_COMMIT" > "${OUT_DIR}/recipe-commit.txt"
+[[ -n "$MINGW_COMMIT" ]] && printf '%s\n' "$MINGW_COMMIT" > "${OUT_DIR}/mingw-commit.txt"
+[[ -n "$TOOLCHAIN_BUILDER" ]] && printf '%s\n' "$TOOLCHAIN_BUILDER" > "${OUT_DIR}/toolchain-builder.txt"
 if [[ -d "${OUT_DIR}/clang_root_${CLANG_VER}/LICENSES-toolchain" ]]; then
     rm -rf "${OUT_DIR}/LICENSES"
     cp -a "${OUT_DIR}/clang_root_${CLANG_VER}/LICENSES-toolchain" "${OUT_DIR}/LICENSES"

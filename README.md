@@ -184,6 +184,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 `toolchain-watch.yml` 每週比對 LLVM 穩定版標籤、鎖定主版本的修補版及上游配方選用的 Clang 主版本。遇到新版時，先確認配方支援該版本。升級日期以正式標籤為準。提醒清單會依 `scripts/build-toolchain.sh` 的 profile 編譯選項及 `docker/Dockerfile.toolchain` 的 sccache 安裝命令更新，即使上游版本未再變更也會刷新。核心更新偵測仍維持純 Git 查詢；Issue 同步階段（`scripts/sync_toolchain_watch_issue.py --enrich-changelog`）會另以純規則最佳努力方式附上折疊的上游 changelog／重點與鎖定 Rust nightly 版本比對提示，並將 `@mention`、`#issue` 及上游 PR／issue 連結脫敏以避免誤 ping 或跨倉引用。
 
+**獨立 MIT 工具鏈建置器（Stage 1）**：`scripts/build-toolchain.sh` 已改為直接從 `llvm/llvm-project`、`mingw-w64/mingw-w64`、`microsoft/cppwinrt`、`rustup` 與 `cargo-c` 建置的純 MIT 獨立腳本，**不再依賴 `shinchiro/mpv-winbuild-cmake`**，並預編 `libclang_rt.profile` 同時安裝至 `lib/windows/libclang_rt.profile-x86_64.a` 與 `lib/x86_64-pc-windows-gnu/libclang_rt.profile.a`（兩組 sysroot 均啟用 `-mguard=cf`）。手動觸發 `toolchain.yml` 時可透過 `clang_version`（如 `23`、`24` 或 `latest`）與 `llvm_ref`（如 `llvmorg-23.1.9`、`release/24.x`）直接建置新主版本工具鏈，不影響既有 `toolchain.lock.json` 直到新映像推送成功並更新鎖檔。
+
 下次例行升級可將兩項變更一起合入，再手動執行一次 `toolchain.yml`（`track_upstream=true`、`repackage_only=false`、`update_lockfile=true`）。核對兩個 runtime 路徑、`sccache --version`、映像 digest 和 `toolchain.lock.json` 的 `definition_sha256`。清單僅檢查配方，實際快取命中仍須確認 Rust wrapper 與快取持久化設定。
 
 > **主機執行前提（Host Requirement）：** 預編譯之 host 二進位檔建置於 **Ubuntu 24.04 LTS x86_64（`glibc >= 2.39`）**。可直接在 **Google Colab Free**、**GitHub Actions (`ubuntu-24.04`)**、**WSL2 Ubuntu 24.04** 等環境解壓即用；若宿主環境 `glibc < 2.39`（如 Ubuntu 22.04 或部分舊映像），請改用下方的 GHCR 容器映像。

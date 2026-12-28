@@ -19,6 +19,14 @@ on:
         description: "Commit updated toolchain.lock.json back to the target branch after a successful rebuild"
         type: boolean
         default: true
+      clang_version:
+        description: "Target Clang major version (e.g. 23, 24, or 'latest'); empty tracks toolchain.lock.json major"
+        type: string
+        default: ""
+      llvm_ref:
+        description: "Optional explicit llvm-project branch, tag, or 40-char SHA (e.g. llvmorg-23.1.9, release/24.x)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -87,16 +95,45 @@ jobs:
         if: ${{ inputs.repackage_only != true }}
         env:
           TRACK_UPSTREAM: ${{ inputs.track_upstream }}
+          INPUT_CLANG_VERSION: ${{ inputs.clang_version }}
+          INPUT_LLVM_REF: ${{ inputs.llvm_ref }}
         run: |
           export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+          python3 - <<'PY_VAL_TC'
+          import os, re, sys
+          clang_ver = os.environ.get("INPUT_CLANG_VERSION", "").strip()
+          if clang_ver and clang_ver != "latest" and not re.fullmatch(r"[0-9]{1,3}", clang_ver):
+              print(f"ERROR: Invalid clang_version input: {clang_ver!r}", file=sys.stderr)
+              sys.exit(2)
+          llvm_ref = os.environ.get("INPUT_LLVM_REF", "").strip()
+          if llvm_ref and (
+              "\n" in llvm_ref
+              or "\r" in llvm_ref
+              or not re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", llvm_ref)
+              or llvm_ref.startswith(("-", "/", "."))
+              or llvm_ref.endswith(("/", "."))
+              or ".." in llvm_ref
+              or "//" in llvm_ref
+              or "@{" in llvm_ref
+              or ".lock" in llvm_ref
+          ):
+              print(f"ERROR: Invalid llvm_ref input: {llvm_ref!r}", file=sys.stderr)
+              sys.exit(2)
+          PY_VAL_TC
           BUILD_ARGS=(
-            --out-dir /tmp/toolchain-out \
+            --out-dir /tmp/toolchain-out
             --work-dir /tmp/toolchain-work
           )
           if [[ "$TRACK_UPSTREAM" == "false" ]]; then
             BUILD_ARGS+=(--use-lock "$GITHUB_WORKSPACE/toolchain.lock.json")
           else
             BUILD_ARGS+=(--track-upstream)
+            if [[ -n "$INPUT_CLANG_VERSION" ]]; then
+              BUILD_ARGS+=(--clang-version "$INPUT_CLANG_VERSION")
+            fi
+            if [[ -n "$INPUT_LLVM_REF" ]]; then
+              BUILD_ARGS+=(--llvm-ref "$INPUT_LLVM_REF")
+            fi
           fi
           bash scripts/build-toolchain.sh "${BUILD_ARGS[@]}"
           df -h /
@@ -242,11 +279,15 @@ jobs:
           DATE_TAG="$(date -u +%Y%m%d)"
           BUILT_UTC=""
           RECIPE_COMMIT=""
+          MINGW_COMMIT=""
+          TOOLCHAIN_BUILDER=""
           LLVM_COMMIT=""
           RUST_TOOLCHAIN=""
           CLANG_FULL_VERSION=""
           [[ -f /tmp/toolchain-out/built-utc.txt ]] && BUILT_UTC="$(tr -d '[:space:]' < /tmp/toolchain-out/built-utc.txt)"
           [[ -f /tmp/toolchain-out/recipe-commit.txt ]] && RECIPE_COMMIT="$(tr -d '[:space:]' < /tmp/toolchain-out/recipe-commit.txt)"
+          [[ -f /tmp/toolchain-out/mingw-commit.txt ]] && MINGW_COMMIT="$(tr -d '[:space:]' < /tmp/toolchain-out/mingw-commit.txt)"
+          [[ -f /tmp/toolchain-out/toolchain-builder.txt ]] && TOOLCHAIN_BUILDER="$(tr -d '[:space:]' < /tmp/toolchain-out/toolchain-builder.txt)"
           [[ -f /tmp/toolchain-out/llvm-commit.txt ]] && LLVM_COMMIT="$(tr -d '[:space:]' < /tmp/toolchain-out/llvm-commit.txt)"
           [[ -f /tmp/toolchain-out/rust-toolchain.txt ]] && RUST_TOOLCHAIN="$(tr -d '[:space:]' < /tmp/toolchain-out/rust-toolchain.txt)"
           [[ -f /tmp/toolchain-out/clang-full-version.txt ]] && CLANG_FULL_VERSION="$(tr -d '[:space:]' < /tmp/toolchain-out/clang-full-version.txt)"
@@ -268,6 +309,8 @@ jobs:
           EXPORT_DATE_TAG="$DATE_TAG" \
           EXPORT_BUILT_UTC="$BUILT_UTC" \
           EXPORT_RECIPE_COMMIT="$RECIPE_COMMIT" \
+          EXPORT_MINGW_COMMIT="$MINGW_COMMIT" \
+          EXPORT_TOOLCHAIN_BUILDER="$TOOLCHAIN_BUILDER" \
           EXPORT_LLVM_COMMIT="$LLVM_COMMIT" \
           EXPORT_RUST_TOOLCHAIN="$RUST_TOOLCHAIN" \
           EXPORT_CLANG_FULL_VERSION="$CLANG_FULL_VERSION" \
@@ -281,6 +324,8 @@ jobs:
               "date_tag": os.environ["EXPORT_DATE_TAG"],
               "built_utc": os.environ["EXPORT_BUILT_UTC"],
               "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
+              "mingw_commit": os.environ["EXPORT_MINGW_COMMIT"],
+              "toolchain_builder": os.environ["EXPORT_TOOLCHAIN_BUILDER"],
               "llvm_commit": os.environ["EXPORT_LLVM_COMMIT"],
               "rust_toolchain": os.environ["EXPORT_RUST_TOOLCHAIN"],
               "clang_full_version": os.environ["EXPORT_CLANG_FULL_VERSION"],
@@ -324,6 +369,8 @@ jobs:
           LLVM_COMMIT: ${{ steps.meta.outputs.llvm_commit }}
           RUST_TOOLCHAIN: ${{ steps.meta.outputs.rust_toolchain }}
           RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
+          MINGW_COMMIT: ${{ steps.meta.outputs.mingw_commit }}
+          TOOLCHAIN_BUILDER: ${{ steps.meta.outputs.toolchain_builder }}
         run: |
           python3 scripts/update_toolchain_lock.py \
             --lock toolchain.lock.json \
@@ -336,6 +383,8 @@ jobs:
             --llvm-commit "$LLVM_COMMIT" \
             --rust-toolchain "$RUST_TOOLCHAIN" \
             --recipe-commit "$RECIPE_COMMIT" \
+            --mingw-commit "$MINGW_COMMIT" \
+            --toolchain-builder "$TOOLCHAIN_BUILDER" \
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload updated toolchain lockfile
@@ -353,6 +402,8 @@ jobs:
           DATE_TAG: ${{ steps.meta.outputs.date_tag }}
           BUILT_UTC: ${{ steps.meta.outputs.built_utc }}
           RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
+          MINGW_COMMIT: ${{ steps.meta.outputs.mingw_commit }}
+          TOOLCHAIN_BUILDER: ${{ steps.meta.outputs.toolchain_builder }}
           LLVM_COMMIT: ${{ steps.meta.outputs.llvm_commit }}
           RUST_TOOLCHAIN: ${{ steps.meta.outputs.rust_toolchain }}
           CLANG_FULL_VERSION: ${{ steps.meta.outputs.clang_full_version }}
@@ -398,7 +449,7 @@ jobs:
 
           python3 -c '
           import hashlib, json, os, sys
-          dist, clang_ver, date_tag, built_utc, recipe_commit, image_name, repo, llvm_commit, rust_toolchain, image_digest, clang_full_version = sys.argv[1:12]
+          dist, clang_ver, date_tag, built_utc, recipe_commit, image_name, repo, llvm_commit, rust_toolchain, image_digest, clang_full_version, mingw_commit, toolchain_builder = sys.argv[1:14]
           archives = {}
           for name in sorted(os.listdir(dist)):
               if not name.endswith(".tar.zst"):
@@ -417,7 +468,6 @@ jobs:
               "clang_version": clang_ver,
               "date_tag": date_tag,
               "built_utc": built_utc,
-              "recipe_commit": recipe_commit,
               "llvm_commit": llvm_commit,
               "rust_toolchain": rust_toolchain,
               "clang_full_version": clang_full_version,
@@ -427,10 +477,16 @@ jobs:
               "host_requirement": "Ubuntu 24.04+ x86_64 (glibc >= 2.39)",
               "archives": archives,
           }
+          if toolchain_builder:
+              meta["toolchain_builder"] = toolchain_builder
+          if mingw_commit:
+              meta["mingw_commit"] = mingw_commit
+          if recipe_commit:
+              meta["recipe_commit"] = recipe_commit
           with open(os.path.join(dist, "toolchain-metadata.json"), "w", encoding="utf-8") as fh:
               json.dump(meta, fh, indent=2)
               fh.write("\n")
-          ' "$DIST" "$CLANG_VER" "$DATE_TAG" "$BUILT_UTC" "$RECIPE_COMMIT" "$IMAGE_NAME" "$GH_REPOSITORY" "$LLVM_COMMIT" "$RUST_TOOLCHAIN" "$IMAGE_DIGEST" "$CLANG_FULL_VERSION"
+          ' "$DIST" "$CLANG_VER" "$DATE_TAG" "$BUILT_UTC" "$RECIPE_COMMIT" "$IMAGE_NAME" "$GH_REPOSITORY" "$LLVM_COMMIT" "$RUST_TOOLCHAIN" "$IMAGE_DIGEST" "$CLANG_FULL_VERSION" "$MINGW_COMMIT" "$TOOLCHAIN_BUILDER"
           for archive in "$DIST"/*.tar.zst; do
             if [[ ! -s "$archive" ]]; then
               echo "ERROR: Missing or empty toolchain archive: $archive" >&2
@@ -451,7 +507,11 @@ jobs:
               metadata = json.load(fh)
           required = ["clang_version", "clang_full_version"]
           if os.environ.get("REPACKAGE_ONLY") != "true":
-              required.extend(("llvm_commit", "recipe_commit", "rust_toolchain"))
+              required.extend(("llvm_commit", "rust_toolchain"))
+              if metadata.get("toolchain_builder") == "standalone-mit":
+                  required.append("mingw_commit")
+              else:
+                  required.append("recipe_commit")
           for key in required:
               if not metadata.get(key):
                   raise SystemExit(f"Toolchain metadata is missing {key}")
@@ -465,6 +525,8 @@ jobs:
           DATE_TAG: ${{ steps.meta.outputs.date_tag }}
           BUILT_UTC: ${{ steps.meta.outputs.built_utc }}
           RECIPE_COMMIT: ${{ steps.meta.outputs.recipe_commit }}
+          MINGW_COMMIT: ${{ steps.meta.outputs.mingw_commit }}
+          TOOLCHAIN_BUILDER: ${{ steps.meta.outputs.toolchain_builder }}
           IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
           IMAGE_DIGEST: ${{ steps.image-push.outputs.digest || steps.repackage.outputs.digest }}
           GH_SHA: ${{ github.sha }}
@@ -494,7 +556,15 @@ jobs:
             printf -- '- **Clang Version:** `LLVM/Clang %s`\n' "$CLANG_VER"
             printf -- '- **Built UTC:** `%s`\n' "$BUILT_UTC"
             printf -- '- **Builder Commit:** `%s`\n' "$GH_SHA"
-            printf -- '- **Upstream Recipe Commit:** `%s`\n' "$RECIPE_COMMIT"
+            if [[ -n "$TOOLCHAIN_BUILDER" ]]; then
+              printf -- '- **Toolchain Builder:** `%s`\n' "$TOOLCHAIN_BUILDER"
+            fi
+            if [[ -n "$MINGW_COMMIT" ]]; then
+              printf -- '- **MinGW-w64 Commit:** `%s`\n' "$MINGW_COMMIT"
+            fi
+            if [[ -n "$RECIPE_COMMIT" ]]; then
+              printf -- '- **Upstream Recipe Commit:** `%s`\n' "$RECIPE_COMMIT"
+            fi
             printf -- '- **Host Requirement:** Ubuntu 24.04 LTS x86_64 or compatible (`glibc >= 2.39`, e.g. Google Colab Free, GitHub Actions `ubuntu-24.04`, WSL2 Ubuntu 24.04)\n'
             printf -- '- **GHCR Image:** `%s:llvm%s-%s`\n' "$IMAGE_NAME" "$CLANG_VER" "$DATE_TAG"
             if [[ -n "$IMAGE_DIGEST" ]]; then
@@ -598,19 +668,22 @@ jobs:
           data = json.loads(raw.decode("utf-8"))
           if not isinstance(data, dict):
               raise SystemExit("ERROR: Updated lockfile root must be a JSON object")
-          required_keys = (
+          required_keys = [
               "image_repo",
               "image_digest",
               "clang_version",
               "clang_full_version",
               "llvm_commit",
               "rust_toolchain",
-              "recipe_commit",
               "rust_release_version",
               "mingw_version",
               "cargo_c_version",
               "definition_sha256",
-          )
+          ]
+          if data.get("toolchain_builder") == "standalone-mit":
+              required_keys.append("mingw_commit")
+          else:
+              required_keys.append("recipe_commit")
           missing = [key for key in required_keys if not data.get(key)]
           if missing:
               raise SystemExit(f"ERROR: Updated lockfile missing required keys: {', '.join(missing)}")

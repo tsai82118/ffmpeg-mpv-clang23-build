@@ -140,6 +140,28 @@ TOOLCHAIN_LICENSE_SPECS: list[tuple[str, bool, list[str], str, str, str]] = [
         "Microsoft mimalloc allocator",
         "MIT",
     ),
+    (
+        "cppwinrt-LICENSE.txt",
+        False,
+        [
+            "src/cppwinrt/LICENSE",
+            "**/cppwinrt*/LICENSE",
+        ],
+        "https://raw.githubusercontent.com/microsoft/cppwinrt/master/LICENSE",
+        "Microsoft C++/WinRT projection tool & headers",
+        "MIT",
+    ),
+    (
+        "windows-rs-LICENSE-APACHE.txt",
+        False,
+        [
+            "src/windows-rs/license-apache-2.0",
+            "**/windows-rs*/license-apache-2.0",
+        ],
+        "https://raw.githubusercontent.com/microsoft/windows-rs/master/license-apache-2.0",
+        "Microsoft windows-rs Windows.winmd metadata",
+        "Apache-2.0",
+    ),
 ]
 
 

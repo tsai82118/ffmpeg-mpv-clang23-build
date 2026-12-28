@@ -341,14 +341,17 @@ def _run_component(name: str, function: Any, updates: list[dict[str, str]], erro
 def check_all(lock: dict[str, Any], repo_root: Path, *, timeout: int = 60, recipe_url: str = RECIPE_URL) -> tuple[list[dict[str, str]], list[str]]:
     updates: list[dict[str, str]] = []
     errors: list[str] = []
-    checks = (
+    checks: list[tuple[str, Any]] = [
         ("LLVM/Clang", lambda: check_llvm(lock, timeout=timeout)),
-        ("mpv-winbuild-cmake", lambda: check_recipe(lock, timeout=max(timeout, 180), repo_url=recipe_url)),
+    ]
+    if lock.get("toolchain_builder") != "standalone-mit" and bool(lock.get("recipe_commit")):
+        checks.append(("mpv-winbuild-cmake", lambda: check_recipe(lock, timeout=max(timeout, 180), repo_url=recipe_url)))
+    checks.extend([
         ("Rust", lambda: check_rust(lock, timeout=timeout)),
         ("MinGW-w64", lambda: check_versioned_release(lock, field="mingw_version", component="MinGW-w64", url=MINGW_URL, timeout=timeout)),
         ("cargo-c", lambda: check_versioned_release(lock, field="cargo_c_version", component="cargo-c", url=CARGO_C_URL, timeout=timeout)),
         ("Build definition", lambda: check_definition_drift(lock, repo_root)),
-    )
+    ])
     for name, function in checks:
         _run_component(name, function, updates, errors)
     return updates, errors

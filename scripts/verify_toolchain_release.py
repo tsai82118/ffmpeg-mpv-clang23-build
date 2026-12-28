@@ -97,8 +97,11 @@ def verify_manifest(args: argparse.Namespace) -> dict[str, object]:
     if args.expected_clang_ver and clang_ver != args.expected_clang_ver:
         raise ValueError(f"metadata Clang version {clang_ver} does not match expected {args.expected_clang_ver}")
     recipe_commit = metadata.get("recipe_commit")
-    if recipe_commit is not None and (not isinstance(recipe_commit, str) or not RECIPE_SHA_RE.fullmatch(recipe_commit)):
+    if recipe_commit is not None and recipe_commit != "" and (not isinstance(recipe_commit, str) or not RECIPE_SHA_RE.fullmatch(recipe_commit)):
         raise ValueError("metadata recipe_commit must be a 40-character lowercase hexadecimal SHA")
+    mingw_commit = metadata.get("mingw_commit")
+    if mingw_commit is not None and mingw_commit != "" and (not isinstance(mingw_commit, str) or not RECIPE_SHA_RE.fullmatch(mingw_commit)):
+        raise ValueError("metadata mingw_commit must be a 40-character lowercase hexadecimal SHA")
 
     archives = metadata.get("archives")
     if not isinstance(archives, dict) or set(archives) != set(sums):
@@ -132,7 +135,7 @@ def verify_manifest(args: argparse.Namespace) -> dict[str, object]:
         if version < (2, 39):
             raise ValueError(f"host glibc {version[0]}.{version[1]} is older than required 2.39")
 
-    return {"clang_version": clang_ver, "recipe_commit": recipe_commit or "", "archives": verified}
+    return {"clang_version": clang_ver, "recipe_commit": recipe_commit or "", "mingw_commit": mingw_commit or "", "archives": verified}
 
 
 def _safe_member_path(raw: str) -> PurePosixPath:

@@ -30,7 +30,9 @@ def build_updated_lock(
     clang_full_version: str,
     llvm_commit: str,
     rust_toolchain: str,
-    recipe_commit: str,
+    recipe_commit: str = "",
+    mingw_commit: str = "",
+    toolchain_builder: str = "",
     repo_root: Path,
     timeout: int = 60,
 ) -> dict[str, Any]:
@@ -45,8 +47,12 @@ def build_updated_lock(
         raise ValueError("clang_full_version must be major.minor.patch and match clang_version")
     if not SHA_RE.fullmatch(llvm_commit):
         raise ValueError("llvm_commit must be a full lowercase 40-character SHA")
-    if not SHA_RE.fullmatch(recipe_commit):
+    if recipe_commit and not SHA_RE.fullmatch(recipe_commit):
         raise ValueError("recipe_commit must be a full lowercase 40-character SHA")
+    if mingw_commit and not SHA_RE.fullmatch(mingw_commit):
+        raise ValueError("mingw_commit must be a full lowercase 40-character SHA")
+    if not recipe_commit and not mingw_commit:
+        raise ValueError("either recipe_commit or mingw_commit must be a full lowercase 40-character SHA")
     if not RUST_TOOLCHAIN_RE.fullmatch(rust_toolchain):
         raise ValueError("rust_toolchain contains unsupported characters")
 
@@ -59,10 +65,17 @@ def build_updated_lock(
         "clang_full_version": clang_full_version,
         "llvm_commit": llvm_commit,
         "rust_toolchain": rust_toolchain,
-        "recipe_commit": recipe_commit,
         **tracking,
         "definition_sha256": check_toolchain_updates.definition_sha256(repo_root),
     })
+    if toolchain_builder:
+        updated["toolchain_builder"] = toolchain_builder
+    if mingw_commit:
+        updated["mingw_commit"] = mingw_commit
+    if recipe_commit:
+        updated["recipe_commit"] = recipe_commit
+    else:
+        updated.pop("recipe_commit", None)
     return updated
 
 
@@ -77,7 +90,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clang-full-version", required=True)
     parser.add_argument("--llvm-commit", required=True)
     parser.add_argument("--rust-toolchain", required=True)
-    parser.add_argument("--recipe-commit", required=True)
+    parser.add_argument("--recipe-commit", default="")
+    parser.add_argument("--mingw-commit", default="")
+    parser.add_argument("--toolchain-builder", default="")
     parser.add_argument("--summary", type=Path, help="append the exact JSON to this GitHub step summary")
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args(argv)
@@ -95,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
             llvm_commit=args.llvm_commit,
             rust_toolchain=args.rust_toolchain,
             recipe_commit=args.recipe_commit,
+            mingw_commit=args.mingw_commit,
+            toolchain_builder=args.toolchain_builder,
             repo_root=args.repo_root.resolve(),
             timeout=args.timeout,
         )

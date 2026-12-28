@@ -7005,6 +7005,158 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
         self.assertIn("--lock toolchain.lock.json", sync_step)
         self.assertIn("--enrich-changelog", sync_step)
 
+    def test_stage1_standalone_toolchain_builder_contracts(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_toolchain_updates as checker  # type: ignore
+        import sync_toolchain_watch_issue as issue_sync  # type: ignore
+        import update_toolchain_lock as lock_updater  # type: ignore
+        import verify_toolchain_release as verifier  # type: ignore
+
+        bt_txt = (REPO_ROOT / "scripts" / "build-toolchain.sh").read_text(encoding="utf-8")
+        self.assertNotIn("shinchiro/mpv-winbuild-cmake", bt_txt)
+        for needle in (
+            "--clang-version",
+            "--llvm-ref",
+            "--mingw-ref",
+            "--no-cppwinrt",
+            "https://github.com/llvm/llvm-project.git",
+            "https://github.com/mingw-w64/mingw-w64.git",
+            "https://github.com/microsoft/cppwinrt.git",
+            "https://sh.rustup.rs",
+            "-DCOMPILER_RT_BUILD_PROFILE=ON",
+            "lib/windows/libclang_rt.profile-x86_64.a",
+            "libclang_rt.profile.a",
+            "standalone-mit",
+            "mingw-commit.txt",
+            "toolchain-builder.txt",
+            "smoke-pgo.exe",
+        ):
+            self.assertIn(needle, bt_txt, f"Missing Stage 1 contract in build-toolchain.sh: {needle}")
+
+        # Phase 2 detector automatically clears prebuild-libclang-rt-profile while keeping sccache.
+        pending = issue_sync.detect_pending_phase2_enhancements(REPO_ROOT)
+        self.assertEqual([item["id"] for item in pending], ["preinstall-sccache"])
+
+        # update_toolchain_lock supports standalone-mit locks without recipe_commit and removes stale recipe_commit.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker").mkdir()
+            (root / "scripts").mkdir()
+            (root / "docker" / "Dockerfile.toolchain").write_bytes(b"FROM scratch\n")
+            (root / "scripts" / "build-toolchain.sh").write_bytes(b"echo standalone\n")
+            with mock.patch.object(
+                checker,
+                "latest_tracking_versions",
+                return_value={
+                    "rust_release_version": "1.101.0",
+                    "mingw_version": "v14.0.0",
+                    "cargo_c_version": "v0.10.28",
+                },
+            ):
+                updated = lock_updater.build_updated_lock(
+                    {"recipe_commit": "f" * 40, "extra": "kept"},
+                    image_repo="ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain",
+                    image_digest="sha256:" + "a" * 64,
+                    clang_version="24",
+                    clang_full_version="24.1.0",
+                    llvm_commit="b" * 40,
+                    rust_toolchain="nightly-2027-02-23",
+                    recipe_commit="",
+                    mingw_commit="c" * 40,
+                    toolchain_builder="standalone-mit",
+                    repo_root=root,
+                )
+            self.assertEqual(updated["toolchain_builder"], "standalone-mit")
+            self.assertEqual(updated["mingw_commit"], "c" * 40)
+            self.assertNotIn("recipe_commit", updated)
+            self.assertEqual(updated["extra"], "kept")
+            with self.assertRaisesRegex(ValueError, "either recipe_commit or mingw_commit"):
+                lock_updater.build_updated_lock(
+                    {},
+                    image_repo="ghcr.io/tsai82118/ffmpeg-mpv-clang23-build/toolchain",
+                    image_digest="sha256:" + "a" * 64,
+                    clang_version="24",
+                    clang_full_version="24.1.0",
+                    llvm_commit="b" * 40,
+                    rust_toolchain="nightly-2027-02-23",
+                    recipe_commit="",
+                    mingw_commit="",
+                    repo_root=root,
+                )
+
+            # verify_manifest accepts standalone metadata without recipe_commit, rejects malformed SHAs.
+            archive = b"test"
+            digest = hashlib.sha256(archive).hexdigest()
+            sums = root / "SHA256SUMS-toolchain.txt"
+            sums.write_text(f"{digest}  toolchain-llvm24-host.tar.zst\n", encoding="ascii", newline="\n")
+            metadata = root / "toolchain-metadata.json"
+            meta_obj = {
+                "repository": "tsai82118/ffmpeg-mpv-clang23-build",
+                "clang_version": "24",
+                "toolchain_builder": "standalone-mit",
+                "mingw_commit": "c" * 40,
+                "archives": {"toolchain-llvm24-host.tar.zst": {"sha256": digest, "size_bytes": len(archive)}},
+            }
+            metadata.write_text(json.dumps(meta_obj), encoding="utf-8")
+            args = SimpleNamespace(
+                sums_file=str(sums),
+                metadata_file=str(metadata),
+                repo="tsai82118/ffmpeg-mpv-clang23-build",
+                expected_sums_sha256="",
+                expected_clang_ver="24",
+                check_glibc=False,
+                require_archive=["toolchain-llvm24-host.tar.zst"],
+            )
+            verified = verifier.verify_manifest(args)
+            self.assertEqual(verified["mingw_commit"], "c" * 40)
+            self.assertEqual(verified["recipe_commit"], "")
+            meta_obj["mingw_commit"] = "not-a-sha"
+            metadata.write_text(json.dumps(meta_obj), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "mingw_commit"):
+                verifier.verify_manifest(args)
+
+            # check_toolchain_updates skips mpv-winbuild-cmake when toolchain_builder == standalone-mit.
+            standalone_lock = {
+                "clang_version": "24",
+                "clang_full_version": "24.1.0",
+                "toolchain_builder": "standalone-mit",
+                "mingw_commit": "c" * 40,
+                "rust_release_version": "1.101.0",
+                "mingw_version": "v14.0.0",
+                "cargo_c_version": "v0.10.28",
+                "definition_sha256": checker.definition_sha256(root),
+            }
+            with (
+                mock.patch.object(checker, "check_llvm", return_value=[]),
+                mock.patch.object(checker, "check_recipe", side_effect=AssertionError("must not query shinchiro")) as recipe_mock,
+                mock.patch.object(checker, "check_rust", return_value=[]),
+                mock.patch.object(checker, "check_versioned_release", return_value=[]),
+            ):
+                updates, errors = checker.check_all(standalone_lock, root)
+            self.assertEqual(updates, [])
+            self.assertEqual(errors, [])
+            recipe_mock.assert_not_called()
+
+        # toolchain.yml exposes clang_version / llvm_ref inputs safely and wires --mingw-commit / --toolchain-builder.
+        tc_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain.yml").read_text(encoding="utf-8")
+        for needle in (
+            "clang_version:",
+            "llvm_ref:",
+            "INPUT_CLANG_VERSION: ${{ inputs.clang_version }}",
+            "INPUT_LLVM_REF: ${{ inputs.llvm_ref }}",
+            "--clang-version",
+            "--llvm-ref",
+            "--mingw-commit",
+            "--toolchain-builder",
+            "toolchain_builder",
+            "mingw_commit",
+        ):
+            self.assertIn(needle, tc_yml, f"Missing Stage 1 contract in toolchain.yml: {needle}")
+        # fetch-toolchain.sh reads mingw_commit and toolchain_builder metadata.
+        fetch_txt = (REPO_ROOT / "scripts" / "fetch-toolchain.sh").read_text(encoding="utf-8")
+        self.assertIn("mingw-commit.txt", fetch_txt)
+        self.assertIn("toolchain-builder.txt", fetch_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
