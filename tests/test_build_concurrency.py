@@ -351,11 +351,12 @@ stop_ci_heartbeat
         body = "sleep() { :; }\n" + textwrap.dedent(step).replace("/tmp/recipe", "./recipe")
         for recover, exit_code, attempt in (("yes", 0, 2), ("no", 128, 3)):
             (self.root / "attempted").unlink(missing_ok=True)
-            env = dict(self.env, PATH=f"{tools}:{self.env['PATH']}", RECOVER=recover)
+            env = dict(self.env, PATH=f"{tools}:{self.env['PATH']}", RECOVER=recover, GITHUB_ACTIONS="true")
             run = subprocess.run(["bash", "-eo", "pipefail", "-c", body], cwd=self.root, env=env,
                                  capture_output=True, text=True, timeout=15)
             self.assertEqual(run.returncode, exit_code, run.stderr)
             self.assertNotIn("PRIVATE_MARKER", run.stdout + run.stderr)
+            self.assertEqual(run.stdout.count("::error title=CI failure::"), int(exit_code != 0))
             self.assertIn("attempt=1 exit_code=128", run.stderr)
             self.assertIn(f"attempt={attempt} exit_code={exit_code}", run.stdout + run.stderr)
 

@@ -32,7 +32,7 @@ ERROR = re.compile(
     r"permission denied|no rule to make target|unknown option|command not found|"
     r"no such file or directory|failed to (?:download|clone|fetch)|traceback \(most recent call last\))"
     r"|^CMake Error(?! at .*-(?:build|install|configure|download|patch)-.*\.cmake)"
-    r"|^ninja: error:|^configure: error:|^ERROR\s+\S"
+    r"|^ninja: error:|^configure: error:|^ERROR\s+\S|^(?:docker: )?Error response from daemon:"
 )
 TARGET = re.compile(r"(?:^|[\s/])packages/([\w.+-]+)-prefix/src/\1-stamp/([\w.+-]+)")
 STEPS = ("configure", "build", "install", "download", "patch", "update")
@@ -80,18 +80,22 @@ class Excerpt:
         self.tail = deque(maxlen=100)
         self.context = []
         self.line = 0
+        self.cause = ""
 
     def add(self, number, line):
         text = line if len(line) <= 1200 else line[:1197] + "..."
         # A recovered ETXTBSY must not outrank a later failure in the same step.
         if "[safe-make] Serial -j1 retry succeeded" in line:
             self.line = 0
+            self.cause = ""
             self.context.clear()
         if self.line and number <= self.line + 30:
             self.context.append(text)
-        elif not self.line and not line.startswith(("[monitor ", "FAILED:", "ninja: build stopped")) \
+        elif not self.line and not line.startswith(("[monitor ", "FAILED:", "ninja: build stopped", "[log] ",
+                                                   "[check-updates] Retry wave ")) \
                 and "conftest." not in line and ERROR.search(line):
             self.line = number
+            self.cause = text
             self.context = [*list(self.tail)[-30:], text]
         self.tail.append(text)
 
@@ -121,17 +125,58 @@ def resource_summary(work: Path, cgroup=Path("/sys/fs/cgroup")):
     print(f"[resources] cgroup counters (cumulative) {counters}")
 
 
+def annotation_cause(context: Excerpt) -> str:
+    """Prefer final per-package failures over a generic verification summary."""
+    if context.cause.startswith("ERROR: [ci-check] Verification incomplete"):
+        failures = []
+        for line in context.context:
+            if not re.match(r"^  - \S+ \[(UNREACHABLE|MISSING_REF|AMBIGUOUS_REF)\] ", line):
+                continue
+            # Avoid repeating the remote URL in Git's HTTP error.
+            line = re.sub(r": fatal: unable to access .+?: The requested URL returned error: (\d{3})$",
+                          r" - HTTP \1", line)
+            failures.append(line[4:])
+        if failures:
+            return " | ".join(failures)
+    if context.cause.startswith("Traceback (most recent call last)"):
+        for line in reversed(context.tail):
+            if re.match(r"^[\w.]+(?:Error|Exception): ", line):
+                return line
+    return context.cause
+
+
+def annotate_failure(stage: str, rc: int, cause: str) -> None:
+    # Only the outer wrapper emits runner commands, after filtering both
+    # streams and seeing the final status. Never trust a child-supplied title.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI_RETRIES_LEFT", "0") != "0":
+        return
+    message = f"[{stage}] {cause or 'See the failed step log for details'} (exit {rc})"
+    message = " ".join(message.split())
+    if len(message) > 600:
+        message = message[:570] + f"... (exit {rc})"
+    print("::error title=CI failure::" + message.replace("%", "%25"), flush=True)
+
+
 def run_filtered(stage, command):
     """Mask both streams before the runner sees them. Never spool a second build log."""
     context = Excerpt()
     reported = trapped = False
+    log_cause = ""
+    location = stage
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
         for i, line in enumerate(safe_lines(proc.stdout), 1):
             print(line, flush=True)
             if line.startswith("==> [ci:"):
                 context = Excerpt()
+                reported = trapped = False
+                log_cause = ""
+                location = stage
             if line.startswith("[ci-failure]"):
                 trapped = True
+                if match := re.match(r"\[ci-failure\] stage=([\w.-]+) file=build-ci.sh line=(\d+) ", line):
+                    location = f"{match[1]} build-ci.sh:{match[2]}"
+            if trapped and line.startswith("[ci-cause] "):
+                log_cause = line.removeprefix("[ci-cause] ")
             if line.startswith("--- [FIRST ERROR]"):
                 reported = True
             if not trapped and not reported:
@@ -147,6 +192,7 @@ def run_filtered(stage, command):
             resource_summary(Path.cwd())
             if not context.line:
                 print(*list(context.tail)[-30:], sep="\n")
+        annotate_failure(location, rc, log_cause or annotation_cause(context))
     return rc
 
 
@@ -225,6 +271,7 @@ def dump_logs(build: Path, ninja: Path | None, stamp: Path | None = None):
         primary.append(("BUILD", "build console", ninja_excerpt))
     for _, name, excerpt in primary + fallback:
         if excerpt.line:
+            print(f"[ci-cause] {name}:{excerpt.line} {annotation_cause(excerpt)}")
             excerpt.report(name)
             break
     if not logs:

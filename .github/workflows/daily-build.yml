@@ -69,6 +69,7 @@ jobs:
       summary: ${{ steps.eval.outputs.summary }}
       ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
       ffmpeg_commit: ${{ steps.eval.outputs.ffmpeg_commit }}
+      mirror_pins: ${{ steps.eval.outputs.mirror_pins }}
       recipe_commit: ${{ steps.eval.outputs.recipe_commit }}
       toolchain_digest: ${{ steps.eval.outputs.toolchain_digest }}
       should_pgo: ${{ steps.eval.outputs.should_pgo }}
@@ -172,7 +173,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             rm -rf /tmp/recipe
-            if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=30 \
+            if CI_RETRIES_LEFT=$((3 - attempt)) GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=30 \
               python3 scripts/build_diagnostics.py run recipe-clone git clone --depth 1 https://github.com/shinchiro/mpv-winbuild-cmake.git /tmp/recipe; then
               if [[ "$attempt" -gt 1 ]]; then echo "[retry] recipe clone attempt=$attempt exit_code=0"; fi
               exit 0
@@ -241,6 +242,7 @@ jobs:
 
           python3 scripts/build_diagnostics.py run upstream-check python3 scripts/check_updates.py \
             --ci-check /tmp/recipe "$PREV_ARG" \
+            --allow-verified-mirrors \
             --repo-sha "$GH_SHA" \
             --ffmpeg-ref "$FFMPEG_REF" \
             --toolchain-digest "$TOOLCHAIN_DIGEST" \
@@ -294,9 +296,11 @@ jobs:
           EXPORT_PGO_REASON="$PGO_REASON" \
           EXPORT_SUMMARY="$SUMMARY" \
           python3 - <<'PY_OUT'
-          import os, re, secrets, sys
+          import json, os, re, secrets, sys
 
           out_path = os.environ["GITHUB_OUTPUT"]
+          with open("/tmp/check.json", encoding="utf-8") as fh:
+              mirror_pins = json.load(fh)["mirror_pins"]
           if os.environ["EXPORT_SHOULD_BUILD"] == "true" and not re.fullmatch(r"[0-9a-f]{40}", os.environ["EXPORT_FFMPEG_COMMIT"]):
               print("ERROR: should_build=true requires a full resolved ffmpeg_commit SHA", file=sys.stderr)
               sys.exit(2)
@@ -309,6 +313,7 @@ jobs:
               "matrix": os.environ["EXPORT_MATRIX"],
               "ffmpeg_ref": os.environ["EXPORT_FFMPEG_REF"],
               "ffmpeg_commit": os.environ["EXPORT_FFMPEG_COMMIT"],
+              "mirror_pins": json.dumps(mirror_pins, separators=(",", ":")),
               "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
               "toolchain_digest": os.environ["EXPORT_TOOLCHAIN_DIGEST"],
               "should_pgo": os.environ["EXPORT_SHOULD_PGO"],
@@ -440,6 +445,7 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
           FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
           INPUT_FFMPEG_COMMIT: ${{ needs.check-updates.outputs.ffmpeg_commit }}
+          CI_MIRROR_PINS: ${{ needs.check-updates.outputs.mirror_pins }}
           RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
@@ -474,6 +480,7 @@ jobs:
           # Filter both streams before they reach Actions. Return Docker's status.
           python3 scripts/build_diagnostics.py run container docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
+            -e CI_MIRROR_PINS="${CI_MIRROR_PINS:?Missing verified mirror selections}" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "${GH_WORKSPACE}:/repo:ro" \

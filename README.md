@@ -173,10 +173,12 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 **Daily Build 失敗診斷**
 
+- 在 Actions 的 Annotations 查看上游檢查、配方下載、shader 預備、映像下載與建置容器的最終失敗原因。上游檢查會列出失敗套件、狀態、來源、ref 和可辨識的 HTTP 錯誤。重試成功不會新增錯誤註記。GitHub Runner 仍可能另列退出碼。
+- 上游 Git 查詢最多執行四輪。只有允許清單中的 Codeberg 套件（目前為 `mujs`）在查詢 `HEAD` 持續無法連線時，Daily Build 才會透過 Codeberg API 查詢預設分支，並比對 Artifex GitHub 鏡像的完整提交 SHA。兩者相同才會在兩個架構使用該鏡像並鎖定該 SHA，打包前再核對套用補丁前的本機版本。API 無法確認、版本不符或 ref 有誤都會停止建置。搜尋 `[mirror]` 可查看核對結果。
 - 在 Actions 的建置步驟搜尋 `[ci-failure]`，可查看失敗階段、`build-ci.sh` 行號和退出碼。`[FIRST ERROR]` 標出第一個可辨識的錯誤及前後各 30 行。失敗套件最多列出 8 份日誌，每份保留最後 100 行。找不到明確錯誤時可從 `Tail of` 追查。
 - `[resources]` 列出失敗時的 RAM、swap、磁碟與 cgroup OOM 累計數。計數不代表本次一定發生 OOM。容器若被直接終止而無法執行 EXIT，會改列 runner 端的資源快照。
 - `[retry]` 記錄首次失敗與重試結果。Make 以相同 ID 配對，失敗時最多印出最近 40 筆事件。成功建置不掃描套件日誌，暫存追蹤檔會在離開時清除。
-- 配方下載、上游檢查、shader 預備、Docker 即時輸出、診斷節錄和既有 PGO 失敗狀態會過濾常見權杖、認證標頭、帶密碼的 URL 與私鑰。仍應避免把秘密放進命令列。診斷只寫入 Actions console，不新增診斷 artifact。
+- 配方下載、上游檢查、shader 預備、Docker 即時輸出、診斷節錄和既有 PGO 失敗狀態會過濾常見權杖、認證標頭、帶密碼的 URL 與私鑰。仍應避免把秘密放進命令列。診斷保留在 Actions console，錯誤註記只使用過濾後的摘要，不新增診斷 artifact。
 
 **例行工具鏈更新**
 

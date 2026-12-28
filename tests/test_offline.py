@@ -772,7 +772,8 @@ gh() {
             self.assertEqual(link.live_limit(root), (2, "oom"))
             args = ["ld.lld", "input with space.o", "--thinlto-jobs=2", "--guard-cf", "-o", "out.exe"]
             trace = root / "trace"
-            with mock.patch.dict(os.environ, CI_THINLTO_TRACE=str(trace)), \
+            # Restoring os.environ wholesale drops empty Git config values on Windows.
+            with mock.patch.object(link, "os", SimpleNamespace(environ={"CI_THINLTO_TRACE": str(trace)})), \
                     mock.patch.object(link, "live_limit", return_value=(3, "available")) as probe:
                 for package, extra in (("x265", []), ("mpv", ["-r"]), ("ffmpeg", ["--version"]),
                                        ("mpv", ["--thinlto-jobs=1"])):
@@ -830,12 +831,14 @@ gh() {
 
     def test_runner_and_phase_metrics(self) -> None:
         metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_runner_metrics")
-        with mock.patch.dict(os.environ, {"ImageVersion": "20261225.1", "TOKEN": "secret-value"}), \
+        runner_os = SimpleNamespace(environ={"ImageVersion": "20261225.1", "TOKEN": "secret-value"}, cpu_count=lambda: 4)
+        with mock.patch.object(metrics, "os", runner_os), \
                 mock.patch.object(metrics, "probe", side_effect=[
                     "Model name: Test CPU\nThread(s) per core: 2\nSerial: secret-value\n",
                     "/dev/mapper/cow-root ext4\n", ""
                 ]), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             metrics.runner()
+            self.assertIn("image_version=20261225.1", stdout.getvalue())
             self.assertIn('cpu="Test CPU"', stdout.getvalue())
             self.assertIn("threads_per_core=2 root=cow-root fs=ext4", stdout.getvalue())
             self.assertNotIn("secret-value", stdout.getvalue())
@@ -917,7 +920,7 @@ gh() {
             "-----BEGIN OPENSSH PRIVATE KEY-----", "PRIVATE_MARKER", "-----END OPENSSH PRIVATE KEY-----",
             "::error::unexpected", "##[warning]unexpected",
         ]
-        env = dict(os.environ, TEST_API_KEY="ENV_VALUE_MARKER", PGO_FAIL_ERROR_TAIL="\n".join(lines))
+        env = dict(os.environ, GITHUB_ACTIONS="false", TEST_API_KEY="ENV_VALUE_MARKER", PGO_FAIL_ERROR_TAIL="\n".join(lines))
         child = ("import sys; print('normal progress'); print(" + repr("\n".join(lines)) + "); "
                  "print('ld.lld: error: missing definition', file=sys.stderr); sys.exit(37)")
         failed = subprocess.run([*diag, "run", "upstream-check", sys.executable, "-c", child], env=env,
@@ -942,6 +945,50 @@ gh() {
         self.assertIn("scripts/build_diagnostics.py run container docker run", workflow)
         self.assertIn("scripts/build_diagnostics.py run upstream-check python3 scripts/check_updates.py", workflow)
         self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 2)
+
+    def test_actions_failure_annotations_are_final_bounded_and_sanitized(self) -> None:
+        def replay(stage: str, log: str, rc: int = 1, remaining: int = 0) -> str:
+            cmd = [sys.executable, str(REPO_ROOT / "scripts/build_diagnostics.py"), "run", stage,
+                   sys.executable, "-c", f"import sys; print({log!r}); sys.exit({rc})"]
+            env = dict(os.environ, GITHUB_ACTIONS="true", CI_RETRIES_LEFT=str(remaining), TEST_TOKEN="ENV_SECRET")
+            run = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(run.returncode, rc, run.stderr)
+            self.assertNotRegex(run.stdout + run.stderr, r"ENV_SECRET|TOKEN_MARKER|##\[")
+            commands = [s for s in run.stdout.splitlines() if s.lstrip().startswith("::")]
+            if not rc or remaining:
+                self.assertEqual(commands, [])
+                return ""
+            self.assertEqual(len(commands), 1, run.stdout)
+            self.assertTrue(commands[0].startswith("::error title=CI failure::"))
+            return commands[0]
+
+        url = "https://codeberg.org/ccxvii/mujs.git"
+        retry = "[check-updates] Retry wave 2/4 in 4s: mujs (fatal: Operation too slow.)"
+        final = ("ERROR: [ci-check] Verification incomplete: unreachable upstream(s): mujs\n"
+                 f"  - mujs [UNREACHABLE] {url} @ HEAD: fatal: unable to access '{url}/': "
+                 "The requested URL returned error: 504")
+        annotation = replay("upstream-check", retry + "\n" + final)
+        self.assertIn(f"[upstream-check] mujs [UNREACHABLE] {url} @ HEAD - HTTP 504", annotation)
+        self.assertNotIn("too slow", annotation)
+        replay("upstream-check", retry + "\n[check-updates] Recovered 1 upstream(s)", rc=0)
+        for status in ("MISSING_REF", "AMBIGUOUS_REF"):
+            self.assertIn(status, replay("upstream-check", final.replace("UNREACHABLE", status)))
+        replay("recipe-clone", "fatal: transient error", rc=128, remaining=1)
+        self.assertIn("fatal: clone failed", replay("recipe-clone", "fatal: clone failed", rc=128))
+        nested = ("fatal: earlier transient\n[ci-failure] stage=ninja file=build-ci.sh line=42 exit_code=17\n"
+                  "[ci-cause] lib-build-err.log:7 ld.lld: error: undefined symbol: x\n"
+                  "--- [FIRST ERROR] lib-build-err.log:7 (context +/-30) ---")
+        self.assertIn("[ninja build-ci.sh:42] lib-build-err.log:7 ld.lld: error: undefined symbol: x",
+                      replay("container", nested, rc=17))
+        unsafe = ("::error::forged\n##[warning]forged\nerror: 90%0A ENV_SECRET ghp_TOKEN_MARKER "
+                  "https://user:TOKEN_MARKER@example.org/repo " + "x" * 800)
+        masked = replay("curated-shaders", unsafe)
+        self.assertIn("90%250A", masked)
+        self.assertLessEqual(len(masked), 630)
+        self.assertTrue(masked.endswith("(exit 1)"))
+        self.assertIn("[redacted credentials]", replay("image-pull", "error: password=TOKEN_MARKER"))
+        self.assertIn("manifest unknown", replay("image-pull", "Error response from daemon: manifest unknown"))
+        self.assertIn("ValueError: bad pin", replay("container", "Traceback (most recent call last):\nValueError: bad pin"))
 
     def test_package_job_limits_and_install_locks(self) -> None:
         limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "test_build_limits")
@@ -3512,6 +3559,136 @@ endif
             )
             mpv_lic_path.write_text(mpv_lic_bak, encoding="utf-8")
             self.assertNotEqual(bad5.returncode, 0, "verify_build.py unexpectedly accepted MIT LICENSE.txt in mpv GPL archive")
+
+    def test_verified_mirror_recovery_needs_live_matching_head(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import check_updates as updates
+        import verified_mirrors as mirrors
+
+        source = mirrors.MIRRORS["mujs"]
+        sha = "a" * 40
+        meta = {"full_name": source.project, "default_branch": "next"}
+        refs = [{"ref": "refs/heads/next", "object": {"type": "commit", "sha": sha}}]
+        failed = updates.RemoteQueryResult("mujs", "HEAD", "UNREACHABLE", "UNREACHABLE", "", "HTTP 504")
+        urls = {"mujs": source.origin}
+        with mock.patch.object(mirrors, "_read_api") as api:
+            for other in (failed._replace(ref="v1"), failed._replace(name="other"),
+                          failed._replace(status="OK"), failed._replace(status="MISSING_REF"),
+                          failed._replace(status="AMBIGUOUS_REF")):
+                self.assertEqual(updates.recover_verified_mirrors([other], urls), {})
+            self.assertEqual(updates.recover_verified_mirrors([failed], {"mujs": source.url}), {})
+            api.assert_not_called()
+        for invalid in ([], 2 * refs, [{"ref": "refs/heads/master", "object": refs[0]["object"]}],
+                        [{"ref": "refs/heads/next", "object": {"type": "commit", "sha": sha[:12]}}]):
+            with mock.patch.object(mirrors, "_read_api", side_effect=[meta, invalid]), \
+                    mock.patch.object(updates, "query_remote") as probe:
+                self.assertEqual(updates.recover_verified_mirrors([failed], urls), {})
+                probe.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "check.json"
+            previous = root / "previous.json"
+            previous.write_text(json.dumps({"revisions": {"mujs": sha[:12]}, "upstream_commits": {"mujs": sha}}))
+            calls = []
+
+            def fake_git(args, timeout=None):
+                if args[0] != "ls-remote":
+                    return 1, "", ""
+                calls.append(args[1])
+                if args[1] == source.origin:
+                    return 128, "", "HTTP 504"
+                return 0, f"{sha}\t{args[2]}\n", ""
+
+            (root / "packages").mkdir()
+            (root / "packages/mujs.cmake").write_text(
+                f'ExternalProject_Add(mujs\n    GIT_REPOSITORY {source.origin}\n    UPDATE_COMMAND ""\n)\n')
+            with mock.patch.object(updates, "run_git", side_effect=fake_git), \
+                    mock.patch.object(updates, "_sleep"), \
+                    mock.patch.object(mirrors, "_read_api", side_effect=[meta, refs]) as api:
+                rc = updates.ci_check(root, previous, "new", output, allow_verified_mirrors=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls.count(source.origin), 4)
+            self.assertEqual(calls[-1], source.url)
+            self.assertTrue(api.call_args.args[0].endswith("/git/refs/heads/next"))
+            checked = json.loads(output.read_text())
+            self.assertTrue(checked["verification_complete"])
+            self.assertEqual(checked["mirror_pins"], {"mujs": sha})
+            self.assertNotIn("mujs", checked["changed_packages"])
+
+            # Neither a past release nor a short-SHA match authorizes a fallback.
+            stale = failed._replace(status="OK", full_sha=sha[:-1] + "b", sha=sha[:12])
+            for answer, remote in (([TimeoutError()], stale), ([meta, refs], stale), ([meta, refs], failed)):
+                with mock.patch.object(mirrors, "_read_api", side_effect=answer), \
+                        mock.patch.object(updates, "query_all_upstream", return_value=([failed], urls)), \
+                        mock.patch.object(updates, "query_remote", return_value=remote):
+                    rc = updates.ci_check(root, previous, "new", output, allow_verified_mirrors=True)
+                self.assertEqual(rc, 1)
+                checked = json.loads(output.read_text())
+                self.assertFalse(checked["should_build"])
+                self.assertEqual(checked["error_details"]["mujs"]["error"], "HTTP 504")
+
+    def test_verified_mirror_pin_reaches_build_and_snapshot(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import check_updates as updates
+        import verified_mirrors as mirrors
+
+        source = mirrors.MIRRORS["mujs"]
+        sha = "b" * 40
+        pins = mirrors.parse_pins(json.dumps({"mujs": sha}))
+        for bad in ({"other": sha}, {"mujs": "HEAD"}, {"mujs": sha[:12]}, {"mujs": source.url}, []):
+            with self.assertRaises(ValueError):
+                mirrors.parse_pins(json.dumps(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe = root / "packages/mujs.cmake"
+            recipe.parent.mkdir()
+            text = (f'ExternalProject_Add(mujs\n    GIT_REPOSITORY {source.origin}\n'
+                    '    PATCH_COMMAND safe_git_patch.sh\n    UPDATE_COMMAND ""\n)\n')
+            for drift in (text.replace(source.origin, "https://example.com/other.git"),
+                          text.replace("UPDATE_COMMAND", "GIT_TAG release\n    UPDATE_COMMAND"),
+                          text.replace('UPDATE_COMMAND ""', 'UPDATE_COMMAND git pull')):
+                recipe.write_text(drift)
+                with self.assertRaises(ValueError):
+                    mirrors.apply_pins(root, pins)
+                self.assertEqual(recipe.read_text(), drift)
+            recipe.write_text(text)
+            mirrors.apply_pins(root, pins)
+            self.assertEqual(updates.parse_packages(recipe.parent)["mujs"], (source.url, sha))
+            self.assertIn("PATCH_COMMAND safe_git_patch.sh", recipe.read_text())
+            out = root / "snapshot.json"
+            with mock.patch.object(updates, "_query_remote_batch") as remote:
+                with self.assertRaisesRegex(ValueError, "verified mirror pin"):
+                    updates.save_snapshot(root, root / "src", out, recipe_commit="e" * 40, mirror_pins=pins)
+                remote.assert_not_called()
+            (root / "src/mujs/.git").mkdir(parents=True)
+            stamp = root / "build/packages/mujs-prefix/src/mujs-stamp/HEAD"
+            stamp.parent.mkdir(parents=True)
+            stamp.write_text(sha + "\n")
+            with mock.patch.object(updates, "run_git", return_value=(0, "c" * 40, "")), \
+                    mock.patch.object(updates, "_checkout_revision", return_value=(sha, "d" * 64)):
+                rc = updates.save_snapshot(root, root / "src", out, recipe_commit="e" * 40,
+                                           build_dir=root / "build", mirror_pins=pins)
+                self.assertEqual(rc, 0)
+                snapshot = json.loads(out.read_text())
+                self.assertEqual(snapshot["upstream_commits"]["mujs"], sha)
+                self.assertEqual(snapshot["repo_urls"]["mujs"], source.url)
+                self.assertEqual(snapshot["patched_heads"]["mujs"], "c" * 40)
+            with mock.patch.object(updates, "run_git", return_value=(0, "c" * 40, "")), \
+                    self.assertRaisesRegex(ValueError, "verified mirror pin"):
+                updates.save_snapshot(root, root / "src", out, recipe_commit="e" * 40, mirror_pins=pins)
+
+        workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        build = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
+        self.assertIn("--allow-verified-mirrors", workflow)
+        self.assertIn("steps.eval.outputs.mirror_pins", workflow)
+        self.assertIn("needs.check-updates.outputs.mirror_pins", workflow)
+        self.assertIn('-e CI_MIRROR_PINS="', workflow)
+        self.assertIn('verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"', build)
+        self.assertIn('MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")', build)
+        self.assertIn('MIRROR_ARGS[@]', build)
 
     def test_check_updates_remote_ref_resolution_and_outages(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

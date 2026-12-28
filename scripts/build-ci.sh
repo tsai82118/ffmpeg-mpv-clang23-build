@@ -2361,6 +2361,11 @@ if [[ "$WHISPER_CPU_ONLY" -eq 1 ]]; then
     WAVE3_ARGS+=(--whisper-cpu-only)
 fi
 python3 "$REPO_ROOT/overlays/apply_wave3_parity.py" "${WAVE3_ARGS[@]}"
+MIRROR_ARGS=()
+if [[ -n "${CI_MIRROR_PINS:-}" && "$CI_MIRROR_PINS" != '{}' ]]; then
+    python3 "$SCRIPT_DIR/verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"
+    MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")
+fi
 python3 "$REPO_ROOT/overlays/apply_build_limits.py" --repo "$REPO_DIR"
 
 CI_STAGE=lto-setup
@@ -2574,6 +2579,7 @@ REVISIONS_JSON="$WORK_DIR/revisions.json"
 python3 "$REPO_ROOT/scripts/check_updates.py" \
     --save "$REPO_DIR" "$SRC_DIR" "$REVISIONS_JSON" \
     --build-dir "$BUILD_DIR" \
+    "${MIRROR_ARGS[@]}" \
     --repo-sha "$REPO_SHA" \
     --repo-url "$REPO_URL" \
     --ffmpeg-ref "$FFMPEG_REF" \

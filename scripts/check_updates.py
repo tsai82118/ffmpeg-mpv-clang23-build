@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -17,6 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple
 from urllib.parse import urlparse
+
+if __package__:
+    from . import verified_mirrors
+else:
+    import verified_mirrors
 
 DEFAULT_GIT_TIMEOUT = 25
 DEFAULT_MAX_WORKERS = 12
@@ -400,6 +406,32 @@ def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[Remot
     return results, repo_urls
 
 
+def recover_verified_mirrors(
+    results: list[RemoteQueryResult], repo_urls: dict[str, str],
+) -> dict[str, str]:
+    """Only recover failed HEAD transport after all normal retry waves."""
+    pins = {}
+    for i, result in enumerate(results):
+        source = verified_mirrors.MIRRORS.get(result.name)
+        if (result.status != "UNREACHABLE" or result.ref != "HEAD" or not source
+                or repo_urls.get(result.name) != source.origin):
+            continue
+        try:
+            head = verified_mirrors.codeberg_head(source)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            print(f"[mirror] {result.name}: Codeberg API verification failed ({type(exc).__name__})", file=sys.stderr)
+            continue
+        mirror = query_remote(result.name, source.url, "HEAD")
+        if mirror.status != "OK" or mirror.full_sha != head:
+            print(f"[mirror] {result.name}: refusing mirror HEAD {mirror.full_sha or mirror.status}, "
+                  f"Codeberg HEAD is {head}", file=sys.stderr)
+            continue
+        print(f"[mirror] {result.name}: verified {source.url} @ {head} against Codeberg API", file=sys.stderr)
+        results[i] = mirror
+        pins[result.name] = head
+    return pins
+
+
 def _checkout_revision(checkout: Path, head: str, stamp: Path, name: str) -> tuple[str, str]:
     """Return the pre-patch commit and a stable digest of committed changes."""
     # force_rebuild_git writes this before PATCH_COMMAND. @{u} can move
@@ -433,6 +465,7 @@ def save_snapshot(
     prev_revisions: Path | None = None,
     ffmpeg_commit: str = "",
     build_dir: Path | None = None,
+    mirror_pins: dict[str, str] | None = None,
 ) -> int:
     pkgs = parse_packages(repo_dir / "packages")
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
@@ -480,6 +513,12 @@ def save_snapshot(
         if stamp is not None:
             raise ValueError(f"{name}: cannot resolve checkout for pre-patch stamp {stamp}")
         remote_items.append((name, url, ref))
+
+    # A remote query cannot attest to the source actually used by the build.
+    # Compare local pre-patch revisions before any missing-checkout fallback.
+    for name, sha in (mirror_pins or {}).items():
+        if pkgs.get(name) != (verified_mirrors.MIRRORS[name].url, sha) or full_shas.get(name) != sha:
+            raise ValueError(f"{name}: source checkout differs from the verified mirror pin")
 
     effective_recipe = recipe_commit.strip().lower()
     if effective_recipe and not re.fullmatch(r"[0-9a-f]{40}", effective_recipe):
@@ -582,10 +621,12 @@ def ci_check(
     json_out: Path,
     ffmpeg_ref: str = "",
     toolchain_digest: str = "",
+    allow_verified_mirrors: bool = False,
 ) -> int:
     cur_clang = detect_clang_version(repo_dir)
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
     results, repo_urls = query_all_upstream(repo_dir, ffmpeg_ref=effective_ffmpeg_ref)
+    mirror_pins = recover_verified_mirrors(results, repo_urls) if allow_verified_mirrors else {}
 
     reachable_revs = {r.name: r.sha for r in results if r.status == "OK"}
     unreachable = sorted(r.name for r in results if r.status == "UNREACHABLE")
@@ -705,6 +746,7 @@ def ci_check(
     out_payload = {
         "verification_complete": True,
         "should_build": should_build,
+        "mirror_pins": mirror_pins,
         "reason": reason,
         "changed_count": len(changed_packages) + len(added_packages),
         "changed_packages": changed_packages,
@@ -813,6 +855,7 @@ def main() -> int:
         parser.add_argument("--toolchain-digest", default="")
         parser.add_argument("--prev-revisions", type=Path, default=None)
         parser.add_argument("--build-dir", type=Path, help="CMake build tree with pre-patch HEAD stamps")
+        parser.add_argument("--mirror-pins", type=verified_mirrors.parse_pins)
         ns = parser.parse_args()
         return save_snapshot(
             Path(ns.save[0]),
@@ -826,6 +869,7 @@ def main() -> int:
             prev_revisions=ns.prev_revisions,
             build_dir=ns.build_dir,
             ffmpeg_commit=ns.ffmpeg_commit,
+            mirror_pins=ns.mirror_pins,
         )
     elif mode == "--ci-check":
         parser = argparse.ArgumentParser()
@@ -834,6 +878,7 @@ def main() -> int:
         parser.add_argument("--ffmpeg-ref", default="")
         parser.add_argument("--toolchain-digest", default="")
         parser.add_argument("--json-out", required=True, type=Path)
+        parser.add_argument("--allow-verified-mirrors", action="store_true")
         ns = parser.parse_args()
         return ci_check(
             Path(ns.ci_check[0]),
@@ -842,6 +887,7 @@ def main() -> int:
             ns.json_out,
             ffmpeg_ref=ns.ffmpeg_ref,
             toolchain_digest=ns.toolchain_digest,
+            allow_verified_mirrors=ns.allow_verified_mirrors,
         )
     else:
         raise ValueError(f"Unknown mode: {mode}")
