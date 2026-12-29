@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check upstream git revisions for mpv-winbuild-cmake, FFmpeg, mpv, and all 132 packages."""
+"""Resolve the Git sources reachable from the active FFmpeg and mpv recipes."""
 
 from __future__ import annotations
 
@@ -20,8 +20,9 @@ from typing import Literal, NamedTuple
 from urllib.parse import urlparse
 
 if __package__:
-    from . import verified_mirrors
+    from . import upstream_pins, verified_mirrors
 else:
+    import upstream_pins
     import verified_mirrors
 
 DEFAULT_GIT_TIMEOUT = 25
@@ -107,13 +108,18 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
             if token and "$<" not in token
         }
 
-    for cm in sorted(pkg_dir.glob("*.cmake")):
+    # Architecture aliases can live outside packages/ (e.g. ffmpeg_uavs3d).
+    aliases_file = pkg_dir.parent / "cmake/packages_check.cmake"
+    files = sorted(pkg_dir.glob("*.cmake"))
+    if aliases_file.is_file():
+        files.append(aliases_file)
+    for cm in files:
         txt = cm.read_text(encoding="utf-8", errors="ignore")
         # A dependency may select a build variant via set(ffmpeg_x265 "...").
         # Resolve literal target aliases after reading all package definitions.
         for key, target in re.findall(r'(?m)^\s*set\((\w+)\s+"?([\w.+-]+)"?\s*\)', txt):
             aliases.setdefault("${" + key + "}", set()).add(target)
-        for m in re.finditer(r"ExternalProject_Add\(\s*([^\s\)]+)([\s\S]*?)\n\)", txt):
+        for m in upstream_pins.PROJECT.finditer(txt):
             name, body = m.group(1), m.group(2)
 
             target_dependencies: set[str] = set()
@@ -140,7 +146,7 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
             url_m = re.search(r"^\s*GIT_REPOSITORY\s+(\S+)", body, re.M)
             if not url_m:
                 continue
-            url = url_m.group(1)
+            url = url_m.group(1).strip('"')
             if "${" in url:
                 continue
             reset_m = re.search(r"^\s*GIT_RESET\s+(\S+)", body, re.M)
@@ -149,7 +155,7 @@ def parse_packages(pkg_dir: Path) -> dict[str, tuple[str, str]]:
                 ref = reset_m.group(1)
             else:
                 ref = tag_m.group(1) if (tag_m and "${" not in tag_m.group(1)) else "HEAD"
-            pkgs[name] = (url, ref)
+            pkgs[name] = (url, ref.strip('"'))
 
     if declared_depends.intersection({"mpv", "ffmpeg"}):
         def closure(roots: list[str]) -> set[str]:
@@ -466,6 +472,7 @@ def save_snapshot(
     ffmpeg_commit: str = "",
     build_dir: Path | None = None,
     mirror_pins: dict[str, str] | None = None,
+    matrix_pins: dict[str, str] | None = None,
 ) -> int:
     pkgs = parse_packages(repo_dir / "packages")
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
@@ -519,6 +526,13 @@ def save_snapshot(
     for name, sha in (mirror_pins or {}).items():
         if pkgs.get(name) != (verified_mirrors.MIRRORS[name].url, sha) or full_shas.get(name) != sha:
             raise ValueError(f"{name}: source checkout differs from the verified mirror pin")
+
+    if matrix_pins is not None:
+        # A fresh ls-remote cannot prove which sources were compiled. Require
+        # all pre-patch checkouts, including the recipe and FFmpeg, locally.
+        if remote_items:
+            raise ValueError("missing pinned Git checkout: " + ", ".join(item[0] for item in remote_items))
+        upstream_pins.verify(matrix_pins, {**full_shas, upstream_pins.RECIPE: recipe_commit}, "snapshot")
 
     effective_recipe = recipe_commit.strip().lower()
     if effective_recipe and not re.fullmatch(r"[0-9a-f]{40}", effective_recipe):
@@ -644,17 +658,19 @@ def ci_check(
 
     ffmpeg_res = next((r for r in results if r.name == "ffmpeg"), None)
     ffmpeg_commit = ffmpeg_res.full_sha if (ffmpeg_res and ffmpeg_res.status == "OK") else ""
-    invalid_ffmpeg_commit = ffmpeg_res is not None and ffmpeg_res.status == "OK" and not re.fullmatch(r"[0-9a-f]{40}", ffmpeg_commit)
-    if invalid_ffmpeg_commit:
-        if "ffmpeg" not in missing_ref:
-            missing_ref.append("ffmpeg")
-            missing_ref.sort()
-        error_details["ffmpeg"] = {
-            "url": repo_urls.get("ffmpeg", ""),
-            "ref": ffmpeg_res.ref,
+    pins = {r.name: r.full_sha for r in results if r.status == "OK"}
+    pins[upstream_pins.RECIPE] = recipe_commit
+    for result in results:
+        if result.status != "OK" or upstream_pins.SHA.fullmatch(pins[result.name]):
+            continue
+        missing_ref.append(result.name)
+        error_details[result.name] = {
+            "url": repo_urls.get(result.name, ""),
+            "ref": result.ref,
             "status": "MISSING_REF",
-            "error": "ffmpeg did not resolve to a full 40-character commit SHA",
+            "error": f"{result.name} did not resolve to a full 40-character commit SHA",
         }
+    missing_ref.sort()
 
     verification_complete = (not unreachable) and (not missing_ref) and (not ambiguous)
 
@@ -666,8 +682,6 @@ def ci_check(
             err_parts.append(f"missing ref(s): {', '.join(missing_ref)}")
         if ambiguous:
             err_parts.append(f"ambiguous ref(s): {', '.join(ambiguous)}")
-        if invalid_ffmpeg_commit:
-            err_parts.append("ffmpeg did not resolve to a full 40-character commit SHA")
         reason = "; ".join(err_parts)
         out_payload = {
             "verification_complete": False,
@@ -717,7 +731,10 @@ def ci_check(
         for name, sha in sorted(reachable_revs.items()):
             if name not in prev_revs:
                 added_packages.append(name)
-            elif prev_revs[name] != sha:
+            elif prev_revs[name] != sha or (
+                isinstance(prev_data.get("upstream_commits"), dict)
+                and prev_data["upstream_commits"].get(name, pins[name]) != pins[name]
+            ):
                 changed_packages.append(name)
 
     reasons: list[str] = []
@@ -747,6 +764,7 @@ def ci_check(
         "verification_complete": True,
         "should_build": should_build,
         "mirror_pins": mirror_pins,
+        "upstream_pins": pins,
         "reason": reason,
         "changed_count": len(changed_packages) + len(added_packages),
         "changed_packages": changed_packages,
@@ -844,6 +862,16 @@ def main() -> int:
     if mode == "--check":
         check_updates(Path(sys.argv[2]), Path(sys.argv[3]))
         return 0
+    elif mode == "--pin-matrix":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--pin-matrix", type=Path, required=True)
+        parser.add_argument("--upstream-pins", type=upstream_pins.parse_pins, required=True)
+        parser.add_argument("--ffmpeg-commit", required=True)
+        parser.add_argument("--recipe-commit", required=True)
+        ns = parser.parse_args()
+        upstream_pins.apply(ns.pin_matrix, parse_packages(ns.pin_matrix / "packages"), ns.upstream_pins,
+                            ns.recipe_commit, ns.ffmpeg_commit)
+        return 0
     elif mode == "--save":
         parser = argparse.ArgumentParser()
         parser.add_argument("--save", nargs=3, metavar=("REPO_DIR", "SRC_DIR", "OUT_JSON"), required=True)
@@ -856,6 +884,7 @@ def main() -> int:
         parser.add_argument("--prev-revisions", type=Path, default=None)
         parser.add_argument("--build-dir", type=Path, help="CMake build tree with pre-patch HEAD stamps")
         parser.add_argument("--mirror-pins", type=verified_mirrors.parse_pins)
+        parser.add_argument("--upstream-pins", type=upstream_pins.parse_pins)
         ns = parser.parse_args()
         return save_snapshot(
             Path(ns.save[0]),
@@ -870,6 +899,7 @@ def main() -> int:
             build_dir=ns.build_dir,
             ffmpeg_commit=ns.ffmpeg_commit,
             mirror_pins=ns.mirror_pins,
+            matrix_pins=ns.upstream_pins,
         )
     elif mode == "--ci-check":
         parser = argparse.ArgumentParser()

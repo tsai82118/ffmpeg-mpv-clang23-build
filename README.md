@@ -165,7 +165,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 **Daily Build 效能比較**
 
-- 在各架構的 Actions console 搜尋 `[runner]`，先核對 CPU 型號、每核心執行緒、runner 映像版本、根裝置分類 `root` 和檔案系統 `fs`。分類會交叉檢查 `findmnt` 和 `df` 的結果。`Free runner disk space` 最多同時清兩個目錄，全部結束才清 Docker 映像。`[cleanup]` 分列各目錄與 Docker 耗時。與舊版比較時請用整個步驟的時間，兩路工作會重疊。
+- 在各架構的 Actions console 搜尋 `[runner]`，先核對 CPU 型號、每核心執行緒、runner 映像版本、根裝置分類 `root` 和檔案系統 `fs`。分類會交叉檢查 `findmnt` 和 `df` 的結果。`Free runner disk space` 依序清理五個目錄，最後清 Docker 映像。`[cleanup]` 保留每個目錄的獨立秒數、退出碼與 `workers=1` 彙總。和先前平行清理對照時請比較整個步驟的時間。
+- `[package-perf]` 列出 OpenSSL、libjxl、HarfBuzz、AOM、OpenAL Soft 與 SVT-AV1 各自的 Ninja build 步驟耗時。各套件的平行區間可能重疊，不能直接加總。主建置透過各自的 `CCACHE_STATSLOG` 計算 build 命令的直接命中、預處理命中與未命中次數。分母為可快取呼叫數，`direct_rate` 只計直接命中，`hit_rate` 包含兩類命中。沒有有效計數時顯示 `n/a`。暫存計數隨建置階段清除，只在 console 顯示彙總。
 - `[ccache]` 列出還原來源 run ID。`phase=main delta` 只計算本次主建置，命中率為直接命中與預處理命中之和除以可快取呼叫數。`cumulative` 包含舊快取累積值。計數缺失、歸零或沒有可快取呼叫時顯示 `n/a`。PGO Pass 1 停用 ccache。
 - `[build-perf]` 區分主建置與 PGO Pass 1。`avg_cpus` 是 cgroup CPU 用量除以經過時間。`[monitor]` 的 `interval_avg_cpus` 只涵蓋上次心跳至今，可對照 FFmpeg、mpv 與 `ld.lld` 的活動。限流與 OOM 為階段增量，記憶體峰值涵蓋 cgroup 的整個存續期，含檔案快取。FFmpeg 與 mpv 秒數來自本次 Ninja 的 build 步驟，含連結，不含 configure 與 install。無法取得時顯示 `n/a`。
 - `[lto]` 列出預檢後的套件配置。自動模式在啟動時選級，`effective_tier=0` 仍會為所列套件啟用 Full LTO，`off` 才是關閉。比較不同日期時應分開看架構、快取命中率與 PGO 階段。上述資訊只印在 console，不新增 artifact 或快取。
@@ -176,6 +177,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 
 **Daily Build 失敗診斷**
 
+- 每日建置由 `check-updates` 一次解析啟用的 Git 套件與配方完整 SHA。矩陣使用同一份 `upstream_pins`，經核准的備援鏡像仍須通過原本的驗證。可搜尋 `[upstream-pins]` 查看鎖定數量。每個 Git 套件下載後、套用補丁前都會核對 checkout，封裝時只接受實際取得的本機版本。發布前仍比對架構與 ZIP 內容，並再次與矩陣的版本清單核對。未指定矩陣清單的本機建置沿用原有方式。
+- 若發布因版本快照、ZIP、建置報告、SHA256SUMS、checkout、上傳清單或標籤比對失敗而停止，請在 Annotations 或 Job Summary 查看 `Release blocked`。跨架構版本不一致時會依顯示的架構順序列出差異套件和對應的提交或補丁雜湊。摘要經過濾且限制長度，詳細差異保留在該步驟的 console，不另存診斷 artifact。
 - 在 Actions 的 Annotations 查看上游檢查、配方下載、shader 預備、映像下載與建置容器的最終失敗原因。上游檢查會列出失敗套件、狀態、來源、ref 和可辨識的 HTTP 錯誤。重試成功不會新增錯誤註記。GitHub Runner 仍可能另列退出碼。
 - 上游 Git 查詢最多執行四輪。只有允許清單中的 Codeberg 套件（目前為 `mujs`）在查詢 `HEAD` 持續無法連線時，Daily Build 才會透過 Codeberg API 查詢預設分支，並比對 Artifex GitHub 鏡像的完整提交 SHA。兩者相同才會在兩個架構使用該鏡像並鎖定該 SHA，打包前再核對套用補丁前的本機版本。API 無法確認、版本不符或 ref 有誤都會停止建置。搜尋 `[mirror]` 可查看核對結果。
 - 在 Actions 的建置步驟搜尋 `[ci-failure]`，可查看失敗階段、`build-ci.sh` 行號和退出碼。`[FIRST ERROR]` 標出第一個可辨識的錯誤及前後各 30 行。失敗套件最多列出 8 份日誌，每份保留最後 100 行。找不到明確錯誤時可從 `Tail of` 追查。

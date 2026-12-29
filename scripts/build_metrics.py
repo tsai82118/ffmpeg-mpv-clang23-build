@@ -16,7 +16,8 @@ NA = "n/a"
 CGROUP = Path("/sys/fs/cgroup")
 CACHE_KEYS = ("direct_cache_hit", "preprocessed_cache_hit", "cache_miss")
 EXTRA_KEYS = ("local_storage_write", "cleanups_performed", "compile_failed", "internal_error")
-STAMP = re.compile(rb"(?:^|/)(ffmpeg|mpv)-stamp/\1-build$")
+PROFILE_PACKAGES = ("openssl", "libjxl", "harfbuzz", "aom", "openal-soft", "svtav1")
+STAMP = re.compile(rb"(?:^|/)([a-z0-9.+-]+)-stamp/\1-build$")
 
 
 def read(path):
@@ -116,16 +117,19 @@ def cache_delta(before, after):
     return values, None
 
 
+def cache_counts(direct, preprocessed, misses):
+    hits = direct + preprocessed
+    calls = hits + misses
+    rate = f"{100 * hits / calls:.2f}%" if calls else NA
+    return (f"cacheable={calls} hits={hits} direct={direct} preprocessed={preprocessed} "
+            f"misses={misses} hit_rate={rate}")
+
+
 def cache_summary(before, after):
     values, error = cache_delta(before, after)
     if error:
         return f"hit_rate=n/a ({error})"
-    direct, preprocessed, misses = values
-    hits = direct + preprocessed
-    calls = hits + misses
-    rate = f"{100 * hits / calls:.2f}%" if calls else NA
-    parts = [(f"cacheable={calls} hits={hits} direct={direct} preprocessed={preprocessed} "
-              f"misses={misses} hit_rate={rate}")]
+    parts = [cache_counts(*values)]
     for key in EXTRA_KEYS:
         value = delta(before, after, key)
         if value is not None:
@@ -149,12 +153,34 @@ def build_times(log, cursor):
                 fields = line.split(b"\t", 4)
                 if len(fields) != 5 or not (match := STAMP.search(fields[3])):
                     continue
+                package = match[1].decode()
+                if package not in ("ffmpeg", "mpv", *PROFILE_PACKAGES):
+                    continue
                 start, end = int(fields[0]), int(fields[1])
                 if 0 <= start <= end:
-                    times[match[1].decode()] = f"{(end - start) / 1000:.2f}"
+                    times[package] = f"{(end - start) / 1000:.2f}"
     except (OSError, ValueError):
         return {}
     return times
+
+
+def package_report(times, trace):
+    """Read per-build-command stats logs, never the shared before/after counters."""
+    for package in PROFILE_PACKAGES:
+        path = Path(f"{trace}.{package}.ccache") if trace else None
+        stats = Counter()
+        if path and path.is_file() and not path.is_symlink():
+            # ccache also writes source paths as comments. Only count known events.
+            stats.update(line for line in read(path).splitlines() if line in CACHE_KEYS)
+        if not stats and package not in times:
+            continue
+        summary = "cacheable=n/a direct_rate=n/a hit_rate=n/a"
+        if stats:
+            calls = sum(stats.values())
+            summary = cache_counts(*(stats[key] for key in CACHE_KEYS))
+            summary += f" direct_rate={100 * stats['direct_cache_hit'] / calls:.2f}%"
+        print(f"[package-perf] phase=main target={package} build_s={times.get(package, NA)} "
+              f"cache_scope=build-command {summary}")
 
 
 # The private trace can also be written by upstream subprocesses. Only
@@ -243,6 +269,7 @@ def report(phase, log, before):
         terminal_report(phase, lines)
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
+        package_report(times, trace)
 
 
 if __name__ == "__main__":

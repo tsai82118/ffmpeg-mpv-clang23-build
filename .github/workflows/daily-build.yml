@@ -70,6 +70,7 @@ jobs:
       ffmpeg_ref: ${{ steps.eval.outputs.ffmpeg_ref }}
       ffmpeg_commit: ${{ steps.eval.outputs.ffmpeg_commit }}
       mirror_pins: ${{ steps.eval.outputs.mirror_pins }}
+      upstream_pins: ${{ steps.eval.outputs.upstream_pins }}
       recipe_commit: ${{ steps.eval.outputs.recipe_commit }}
       toolchain_digest: ${{ steps.eval.outputs.toolchain_digest }}
       should_pgo: ${{ steps.eval.outputs.should_pgo }}
@@ -300,7 +301,13 @@ jobs:
 
           out_path = os.environ["GITHUB_OUTPUT"]
           with open("/tmp/check.json", encoding="utf-8") as fh:
-              mirror_pins = json.load(fh)["mirror_pins"]
+              check = json.load(fh)
+          mirror_pins = check["mirror_pins"]
+          pins = check["upstream_pins"]
+          if (not check["verification_complete"] or pins.get("mpv-winbuild-cmake") != os.environ["EXPORT_RECIPE_COMMIT"]
+                  or pins.get("ffmpeg") != os.environ["EXPORT_FFMPEG_COMMIT"]
+                  or any(pins.get(k) != v for k, v in mirror_pins.items())):
+              sys.exit("ERROR: inconsistent upstream pins")
           if os.environ["EXPORT_SHOULD_BUILD"] == "true" and not re.fullmatch(r"[0-9a-f]{40}", os.environ["EXPORT_FFMPEG_COMMIT"]):
               print("ERROR: should_build=true requires a full resolved ffmpeg_commit SHA", file=sys.stderr)
               sys.exit(2)
@@ -314,6 +321,7 @@ jobs:
               "ffmpeg_ref": os.environ["EXPORT_FFMPEG_REF"],
               "ffmpeg_commit": os.environ["EXPORT_FFMPEG_COMMIT"],
               "mirror_pins": json.dumps(mirror_pins, separators=(",", ":")),
+              "upstream_pins": json.dumps(pins, sort_keys=True, separators=(",", ":")),
               "recipe_commit": os.environ["EXPORT_RECIPE_COMMIT"],
               "toolchain_digest": os.environ["EXPORT_TOOLCHAIN_DIGEST"],
               "should_pgo": os.environ["EXPORT_SHOULD_PGO"],
@@ -365,26 +373,24 @@ jobs:
           df -h /
           delete_start=$SECONDS
           cleanup_rc=0
-          # Each Bash worker must expand its own $1, $SECONDS and $rc.
-          # shellcheck disable=SC2016
-          printf '%s\0' \
+          for path in \
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /usr/local/share/boost \
-            /usr/local/.ghcup |
-            xargs -0 -n 1 -P 2 bash -c '
-              rc=0
-              sudo rm -rf -- "$1" || rc=$?
-              printf "[cleanup] path=%s elapsed_s=%s exit=%s\n" "$1" "$SECONDS" "$rc"
-              exit "$rc"
-            ' _ || cleanup_rc=$?
+            /usr/local/.ghcup; do
+            path_start=$SECONDS
+            rc=0
+            sudo rm -rf -- "$path" || rc=$?
+            printf '[cleanup] path=%s elapsed_s=%s exit=%s\n' "$path" "$((SECONDS-path_start))" "$rc"
+            if (( rc != 0 && cleanup_rc == 0 )); then cleanup_rc=$rc; fi
+          done
           prune_start=$SECONDS
           prune_rc=0
           sudo docker image prune -af || prune_rc=$?
           prune_s=$((SECONDS-prune_start))
           df -h /
-          echo "[cleanup] workers=2 delete_s=$((prune_start-delete_start)) delete_exit=$cleanup_rc docker_prune_s=$prune_s prune_exit=$prune_rc total_s=$((SECONDS-start))"
+          echo "[cleanup] workers=1 delete_s=$((prune_start-delete_start)) delete_exit=$cleanup_rc docker_prune_s=$prune_s prune_exit=$prune_rc total_s=$((SECONDS-start))"
           exit "$cleanup_rc"
 
       - name: Configure 6 GB swapfile
@@ -446,6 +452,7 @@ jobs:
           FFMPEG_REF: ${{ needs.check-updates.outputs.ffmpeg_ref }}
           INPUT_FFMPEG_COMMIT: ${{ needs.check-updates.outputs.ffmpeg_commit }}
           CI_MIRROR_PINS: ${{ needs.check-updates.outputs.mirror_pins }}
+          CI_UPSTREAM_PINS: ${{ needs.check-updates.outputs.upstream_pins }}
           RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_STAMP: ${{ needs.check-updates.outputs.stamp }}
@@ -481,6 +488,7 @@ jobs:
           python3 scripts/build_diagnostics.py run container docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e CI_MIRROR_PINS="${CI_MIRROR_PINS:?Missing verified mirror selections}" \
+            -e CI_UPSTREAM_PINS="${CI_UPSTREAM_PINS:?Missing matrix upstream pins}" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "${GH_WORKSPACE}:/repo:ro" \
@@ -811,6 +819,7 @@ jobs:
           TOOLCHAIN_DIGEST: ${{ needs.check-updates.outputs.toolchain_digest }}
           BUILD_SUMMARY: ${{ needs.check-updates.outputs.summary }}
           MATRIX_JSON: ${{ needs.check-updates.outputs.matrix }}
+          CI_UPSTREAM_PINS: ${{ needs.check-updates.outputs.upstream_pins }}
           RECIPE_COMMIT: ${{ needs.check-updates.outputs.recipe_commit }}
           FFMPEG_COMMIT: ${{ needs.check-updates.outputs.ffmpeg_commit }}
           GH_SERVER_URL: ${{ github.server_url }}
@@ -822,13 +831,22 @@ jobs:
           mkdir -p "$ASSETS"
 
           find /tmp/dist -maxdepth 2 -type f \( -name '*.zip' -o -name 'build-report-*.json' \) -exec cp -f {} "$ASSETS/" \;
-          python3 scripts/release_revisions.py --dist /tmp/dist --matrix "$MATRIX_JSON" \
+          python3 scripts/build_diagnostics.py run release-revisions \
+            python3 scripts/release_revisions.py --dist /tmp/dist --matrix "$MATRIX_JSON" \
+            --upstream-pins "$CI_UPSTREAM_PINS" \
             --builder "$GH_SHA" --recipe "$RECIPE_COMMIT" --ffmpeg "$FFMPEG_COMMIT" \
             --digest "$TOOLCHAIN_DIGEST" --out "$ASSETS/revisions.json"
 
-          (cd "$ASSETS" && sha256sum *.zip build-report-*.json revisions.json > SHA256SUMS.txt)
-          (cd "$ASSETS" && sha256sum -c SHA256SUMS.txt)
-          python3 - "$ASSETS" "$MATRIX_JSON" "$TOOLCHAIN_DIGEST" <<'PY_ASSETS'
+          (cd "$ASSETS" && sha256sum -- *.zip build-report-*.json revisions.json > SHA256SUMS.txt) || {
+            python3 scripts/build_diagnostics.py release-error "Could not generate SHA256SUMS.txt for release assets"
+            exit 1
+          }
+          (cd "$ASSETS" && sha256sum -c SHA256SUMS.txt) || {
+            python3 scripts/build_diagnostics.py release-error "Release assets failed SHA256SUMS.txt verification"
+            exit 1
+          }
+          python3 scripts/build_diagnostics.py run release-assets \
+            python3 - "$ASSETS" "$MATRIX_JSON" "$TOOLCHAIN_DIGEST" <<'PY_ASSETS'
           import json, sys, zipfile
           from pathlib import Path
           assets = Path(sys.argv[1])
@@ -836,29 +854,29 @@ jobs:
           expected_digest = sys.argv[3]
           zips = sorted(assets.glob("*.zip"))
           if len(zips) != 2 * len(matrix):
-              raise SystemExit(f"Expected {2 * len(matrix)} package ZIPs for {len(matrix)} architecture(s), found {len(zips)}")
+              raise SystemExit(f"ERROR: Expected {2 * len(matrix)} package ZIPs for {len(matrix)} architecture(s), found {len(zips)}")
           for archive in zips:
               if archive.stat().st_size <= 0:
-                  raise SystemExit(f"Empty release archive: {archive.name}")
+                  raise SystemExit(f"ERROR: Empty release archive: {archive.name!r}")
               with zipfile.ZipFile(archive) as zf:
                   bad = zf.testzip()
                   if bad:
-                      raise SystemExit(f"Corrupt ZIP member in {archive.name}: {bad}")
+                      raise SystemExit(f"ERROR: Corrupt ZIP member in {archive.name!r}: {bad!r}")
           reports = sorted(assets.glob("build-report-*.json"))
           if len(reports) != 2 * len(matrix):
-              raise SystemExit(f"Expected {2 * len(matrix)} build reports, found {len(reports)}")
+              raise SystemExit(f"ERROR: Expected {2 * len(matrix)} build reports, found {len(reports)}")
           for report in reports:
               data = json.loads(report.read_text(encoding="utf-8"))
               if data.get("ToolchainDigest") != expected_digest:
-                  raise SystemExit(f"Toolchain digest mismatch in {report.name}")
+                  raise SystemExit(f"ERROR: Toolchain digest mismatch in {report.name!r}")
           revisions = assets / "revisions.json"
           if not revisions.is_file():
-              raise SystemExit("Missing revisions.json in release assets")
+              raise SystemExit("ERROR: Missing revisions.json in release assets")
           manifest = json.loads(revisions.read_text(encoding="utf-8"))
           if manifest.get("toolchain_digest") != expected_digest:
-              raise SystemExit("Toolchain digest mismatch in revisions.json")
+              raise SystemExit("ERROR: Toolchain digest mismatch in revisions.json")
           if not manifest.get("ffmpeg_ref") or not manifest.get("ffmpeg_commit") or not manifest.get("recipe_commit"):
-              raise SystemExit("revisions.json is missing ffmpeg_ref, ffmpeg_commit, or recipe_commit")
+              raise SystemExit("ERROR: revisions.json is missing ffmpeg_ref, ffmpeg_commit, or recipe_commit")
           PY_ASSETS
 
           {
@@ -904,7 +922,7 @@ jobs:
         run: |
           TAG="build-${BUILD_STAMP}"
           [[ "$GH_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && "$(git rev-parse HEAD)" == "$GH_SHA" ]] || {
-            echo "ERROR: release checkout differs from the workflow commit" >&2
+            python3 scripts/build_diagnostics.py release-error "Release checkout differs from the workflow commit"
             exit 1
           }
           gh release create "$TAG" -R "$GH_REPOSITORY" \
@@ -917,7 +935,7 @@ jobs:
           EXPECTED_ASSETS="$(find /tmp/release-assets -maxdepth 1 -type f -printf '%f\n' | sort)"
           ACTUAL_ASSETS="$(gh release view "$TAG" -R "$GH_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
           if [[ "$EXPECTED_ASSETS" != "$ACTUAL_ASSETS" ]]; then
-            echo "ERROR: Uploaded release asset names do not match local assets." >&2
+            python3 scripts/build_diagnostics.py release-error "Uploaded release asset names do not match local assets."
             diff -u <(printf '%s\n' "$EXPECTED_ASSETS") <(printf '%s\n' "$ACTUAL_ASSETS") || true
             exit 1
           fi
@@ -926,7 +944,7 @@ jobs:
             -f ref="refs/tags/$TAG" -f sha="$GH_SHA" --silent
           TAG_SHA="$(gh api "repos/$GH_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
           if [[ "$TAG_SHA" != "$GH_SHA" ]]; then
-            echo "ERROR: $TAG resolves to $TAG_SHA, expected $GH_SHA. Leaving release in draft." >&2
+            python3 scripts/build_diagnostics.py release-error "$TAG resolves to $TAG_SHA, expected $GH_SHA. Leaving release in draft."
             exit 1
           fi
           gh release edit "$TAG" -R "$GH_REPOSITORY" --draft=false --latest

@@ -514,25 +514,40 @@ if ($env:CASE -eq 'error') { exit 1 }
 set -e
 git() { echo "$CHECKOUT"; }
 find() { echo 'a.zip'; }
+python3() { "$PYTHON_EXE" "$@"; }
 gh() {
     echo "$*" >&2
     case "$1 $2" in
-        'release view') echo 'a.zip' ;;
+        'release view') echo "$UPLOADED" ;;
         'api --method') return "$CREATE_RC" ;;
         'api '*) echo "$TAG_SHA_MOCK" ;;
     esac
 }
 """
-        for size, mode in ((40, "ok"), (64, "ok"), (64, "checkout"), (64, "403"), (64, "drift")):
+        for size, mode in ((40, "ok"), (64, "ok"), (64, "checkout"), (64, "assets"), (64, "403"), (64, "drift")):
             sha = "a" * size
             env = dict(os.environ, GH_SHA=sha, BUILD_STAMP="20260101-0000", GH_REPOSITORY="fixture/repo",
                        CHECKOUT="b" * size if mode == "checkout" else sha, CREATE_RC="1" if mode == "403" else "0",
                        TAG_SHA_MOCK="c" * size if mode == "drift" else sha)
-            result = subprocess.run([bash, "-c", mocks + body], capture_output=True, text=True, env=env, timeout=20)
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = Path(tmp) / "summary.md"
+                env.update(PYTHON_EXE=Path(sys.executable).as_posix(), UPLOADED="b.zip" if mode == "assets" else "a.zip",
+                           GITHUB_ACTIONS="true", CI_RETRIES_LEFT="0", GITHUB_STEP_SUMMARY=summary.as_posix())
+                result = subprocess.run([bash, "-c", mocks + body], capture_output=True, text=True, env=env,
+                                        cwd=REPO_ROOT, timeout=20, check=False)
+                expected = {"checkout": "checkout differs", "assets": "asset names do not match",
+                            "drift": "Leaving release in draft"}.get(mode)
+                if expected:
+                    self.assertIn("::error title=Release blocked::[release]", result.stdout)
+                    self.assertIn(expected, " ".join(summary.read_text(encoding="utf-8").split()))
+                else:
+                    self.assertFalse(summary.exists())
             self.assertEqual(result.returncode == 0, mode == "ok", (mode, result.stderr))
             self.assertEqual("release edit " in result.stderr, mode == "ok", result.stderr)
             if mode == "checkout":
                 self.assertNotIn("release create", result.stderr)
+            elif mode == "assets":
+                self.assertNotIn("api --method", result.stderr)
             else:
                 self.assertIn(f"--target {sha} --draft", result.stderr)
                 self.assertIn(f"ref=refs/tags/build-20260101-0000 -f sha={sha}", result.stderr)
@@ -829,6 +844,36 @@ gh() {
         with mock.patch.object(metrics.subprocess, "check_output", side_effect=FileNotFoundError):
             self.assertEqual(metrics.probe("ccache", "--print-stats"), "")
 
+    def test_isolated_package_stats_and_ninja_edges(self) -> None:
+        metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "package_metrics")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = root / "metrics"
+            log = root / ".ninja_log"
+            log.write_bytes(b"0\t99000\t0\taom-stamp/aom-build\t1\n")
+            cursor = [log.stat().st_ino, log.stat().st_size]
+            with log.open("ab") as stream:
+                stream.write(b"0\t2100\t1\tpackages/openssl-prefix/src/openssl-stamp/openssl-build\t2\n"
+                             b"100\t1100\t1\tlibjxl-stamp/libjxl-build\t3\n"
+                             b"1100\t1150\t1\tlibjxl-stamp/libjxl-install\t4\n"
+                             b"1200\t3200\t1\taom-stamp/aom-build\t5\n")
+            times = metrics.build_times(log, cursor)
+            self.assertEqual(times, {"openssl": "2.10", "libjxl": "1.00", "aom": "2.00"})
+            (root / "metrics.openssl.ccache").write_text(
+                "# /secret\ncache_miss\ndirect_cache_miss\ndirect_cache_hit\npreprocessed_cache_hit\n"
+                "local_storage_write\n::error::token=PRIVATE_MARKER\n")
+            (root / "metrics.libjxl.ccache").write_text("cache_miss\ncache_miss\n")
+            # A failed build may have recorded cache events without a completed Ninja edge.
+            (root / "metrics.harfbuzz.ccache").write_text("direct_cache_hit\n")
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                metrics.package_report(times, trace)
+            text = stdout.getvalue()
+            self.assertNotRegex(text, "secret|PRIVATE_MARKER|::error")
+            self.assertIn("cacheable=3 hits=2 direct=1 preprocessed=1 misses=1 hit_rate=66.67% direct_rate=33.33%", text)
+            self.assertRegex(text, r"target=libjxl build_s=1.00 .*cacheable=2 hits=0")
+            self.assertRegex(text, r"target=aom build_s=2.00 .*cacheable=n/a")
+            self.assertRegex(text, r"target=harfbuzz build_s=n/a .*cacheable=1 hits=1")
+
     def test_runner_and_phase_metrics(self) -> None:
         metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_runner_metrics")
         runner_os = SimpleNamespace(environ={"ImageVersion": "20261225.1", "TOKEN": "secret-value"}, cpu_count=lambda: 4)
@@ -990,6 +1035,100 @@ gh() {
         self.assertIn("manifest unknown", replay("image-pull", "Error response from daemon: manifest unknown"))
         self.assertIn("ValueError: bad pin", replay("container", "Traceback (most recent call last):\nValueError: bad pin"))
 
+    def test_release_revision_rejection_annotation_and_summary(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/build_diagnostics.py run release-revisions", workflow)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary, out = root / "summary.md", root / "merged.json"
+            arches = ["x86-64-v3", "x86-64"]
+            env = dict(os.environ, GITHUB_ACTIONS="true", CI_RETRIES_LEFT="0", GITHUB_STEP_SUMMARY=str(summary))
+            cmd = [sys.executable, "scripts/build_diagnostics.py", "run", "release-revisions",
+                   sys.executable, "scripts/release_revisions.py", "--dist", tmp, "--out", str(out),
+                   "--matrix", json.dumps(arches), "--builder", "a" * 64, "--recipe", "b" * 40,
+                   "--ffmpeg", "c" * 40, "--digest", "sha256:" + "d" * 64]
+
+            def snapshot(arch, webp, mpv):
+                folder = root / f"build-{arch}"
+                folder.mkdir(exist_ok=True)
+                commits = {"ffmpeg": "c" * 40, "mpv-winbuild-cmake": "b" * 40, "libwebp": webp, "mpv": mpv}
+                data = json.dumps({
+                    "verification_complete": True, "saved_utc": "2026-01-01T00:00:00Z",
+                    "repo_sha": "a" * 64, "recipe_commit": "b" * 40, "ffmpeg_commit": "c" * 40,
+                    "toolchain_digest": "sha256:" + "d" * 64, "upstream_commits": commits,
+                    "revisions": {k: v[:12] for k, v in commits.items()},
+                })
+                (folder / "revisions.json").write_text(data, encoding="utf-8")
+                for package in ("ffmpeg", "mpv"):
+                    with zipfile.ZipFile(folder / f"{package}-gpl-win64-clang-{arch}-cfg-unit.zip", "w") as zf:
+                        zf.writestr("revisions.json", data)
+
+            snapshot("x86-64", "1" * 40, "2" * 40)
+            snapshot("x86-64-v3", "3" * 40, "4" * 40)
+            summary.write_text("Prior step\n", encoding="utf-8")
+            run = subprocess.run(cmd, env=env, cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(run.returncode, 1, run)
+            self.assertFalse(out.exists())
+            commands = [s for s in run.stdout.splitlines() if s.startswith("::")]
+            self.assertEqual(len(commands), 1, run.stdout)
+            self.assertTrue(commands[0].startswith("::error title=Release blocked::[release-revisions]"))
+            report = summary.read_text(encoding="utf-8")
+            self.assertTrue(report.startswith("Prior step\n\n### Release blocked"))
+            for message in (commands[0], " ".join(report.split())):
+                self.assertIn("cross-arch revision mismatch (x86-64 vs x86-64-v3)", message)
+                self.assertIn("libwebp 111111111111 vs 333333333333", message)
+                self.assertIn("mpv 222222222222 vs 444444444444", message)
+                self.assertNotIn("Traceback", message)
+            snapshot("x86-64-v3", "1" * 40, "2" * 40)
+            ok = subprocess.run(cmd, env=env, cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=True)
+            self.assertEqual(ok.returncode, 0, ok)
+            self.assertTrue(out.is_file())
+            self.assertNotIn("::error", ok.stdout)
+            self.assertEqual(summary.read_text(encoding="utf-8"), report)
+            # Even identical snapshots cannot substitute a checkout newer than the shared pin.
+            pins = json.loads(out.read_text(encoding="utf-8"))["upstream_commits"]
+            out.unlink()
+            pins["mpv"] = "5" * 40
+            stale = subprocess.run([*cmd, "--upstream-pins", json.dumps(pins)], env=env, cwd=REPO_ROOT,
+                                   capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(stale.returncode, 1)
+            self.assertFalse(out.exists())
+            self.assertIn("release: upstream matrix pin mismatch for mpv", stale.stdout)
+            self.assertIn("upstream matrix pin mismatch for mpv", summary.read_text(encoding="utf-8"))
+
+    def test_release_asset_rejection_is_filtered_and_preserves_failure(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/build_diagnostics.py run release-assets", workflow)
+        body = textwrap.dedent(workflow.split("<<'PY_ASSETS'\n", 1)[1].split("\n          PY_ASSETS", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / "summary.md"
+            env = dict(os.environ, GITHUB_ACTIONS="true", CI_RETRIES_LEFT="0", GITHUB_STEP_SUMMARY=str(summary))
+            cmd = [sys.executable, "scripts/build_diagnostics.py", "run", "release-assets",
+                   sys.executable, "-", tmp, '["x86-64"]', "sha256:" + "d" * 64]
+            for name in ("ffmpeg", "mpv"):
+                with zipfile.ZipFile(root / f"{name}.zip", "w") as zf:
+                    zf.writestr("ok", "ok")
+            for name in ("a-```-%0A-ghp_TOKEN_MARKER", "b"):
+                (root / f"build-report-{name}.json").write_text("{}", encoding="utf-8")
+            for target in (str(summary), tmp, ""):
+                run = subprocess.run(cmd, input=body, env=dict(env, GITHUB_STEP_SUMMARY=target),
+                                     cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(run.returncode, 1, run)
+                self.assertIn("::error title=Release blocked::[release-assets] ERROR: Toolchain digest mismatch", run.stdout)
+                self.assertIn("%250A", run.stdout)
+                self.assertNotIn("TOKEN_MARKER", run.stdout + run.stderr)
+            report = summary.read_text(encoding="utf-8")
+            self.assertIn("Toolchain digest mismatch", report)
+            self.assertNotIn("TOKEN_MARKER", report)
+            self.assertEqual(report.count("```"), 2)
+            (root / "mpv.zip").write_bytes(b"not a zip")
+            broken = subprocess.run(cmd, input=body, env=env, cwd=REPO_ROOT, capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(broken.returncode, 1)
+            self.assertIn("::error title=Release blocked::[release-assets] zipfile.BadZipFile", broken.stdout)
+            self.assertIn("BadZipFile", summary.read_text(encoding="utf-8"))
+
     def test_package_job_limits_and_install_locks(self) -> None:
         limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "test_build_limits")
         tiers = load_script_module(REPO_ROOT / "overlays/apply_full_lto_tiers.py", "test_limit_lto")
@@ -1050,8 +1189,12 @@ ExternalProject_Add(nested
                 for jobs in (2, 1):
                     subprocess.run(["cmake", "-S", str(root), "-B", str(build), "-G", "Ninja", f"-DMAKEJOBS={jobs}"],
                                    check=True, capture_output=True, timeout=30)
-                    command = next(build.rglob("opus-install-*.cmake")).read_text(encoding="utf-8")
-                    self.assertIn("CI_INSTALL_LOCK_HELD=1", command)
+                    # CMake may put the install command in a separate *-impl
+                    # script. Directory iteration order does not identify it.
+                    scripts = (p.read_text(encoding="utf-8") for p in build.rglob("opus-install-*.cmake"))
+                    commands = [s for s in scripts if "CI_INSTALL_LOCK_HELD=1" in s]
+                    self.assertEqual(len(commands), 1)
+                    command = commands[0]
                     self.assertIn(f"-j{jobs}", command)
                     self.assertIn("shared prefix/.ci-install.lock", command)
         build_script = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
@@ -3690,6 +3833,96 @@ endif
         self.assertIn('MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")', build)
         self.assertIn('MIRROR_ARGS[@]', build)
 
+    def test_matrix_git_pins_dependency_aliases_and_checkout_contract(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import check_updates as updates
+        import upstream_pins as matrix
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packages = root / "packages"
+            packages.mkdir()
+            (root / "cmake").mkdir()
+            (root / "cmake/packages_check.cmake").write_text('set(optional_codec "codec")\n')
+            (packages / "CMakeLists.txt").write_text("include(ffmpeg.cmake)\n")
+            recipe = packages / "ffmpeg.cmake"
+            recipe.write_text("""
+ExternalProject_Add(ffmpeg
+    DEPENDS ${optional_codec}
+    GIT_REPOSITORY https://example.test/ffmpeg.git
+    GIT_TAG master
+    UPDATE_COMMAND ""
+)
+ExternalProject_Add(mpv
+    DEPENDS ffmpeg
+    GIT_REPOSITORY https://example.test/mpv.git
+    GIT_SHALLOW 1
+    GIT_CLONE_FLAGS "--depth=1 --sparse --filter=tree:0"
+    GIT_SUBMODULES ""
+    UPDATE_COMMAND ""
+)
+ExternalProject_Add(codec
+    GIT_REPOSITORY https://example.test/codec.git
+    GIT_TAG main
+    GIT_RESET aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # upstream commit
+    UPDATE_COMMAND ""
+)
+ExternalProject_Add(unused
+    GIT_REPOSITORY https://example.test/unused.git
+)
+""")
+            expected = {"ffmpeg": "b" * 40, "mpv": "c" * 40, "codec": "a" * 40, matrix.RECIPE: "d" * 40}
+            found = updates.parse_packages(packages)
+            self.assertEqual(set(found), {"codec", "mpv", "ffmpeg"})
+            results = [updates.RemoteQueryResult(k, "HEAD", "OK", v[:12], v) for k, v in expected.items()]
+            # check-updates cloned the recipe before the remote moved.
+            results[-1] = updates.RemoteQueryResult(matrix.RECIPE, "master", "OK", "e" * 12, "e" * 40)
+            output = root / "check.json"
+            with mock.patch.object(updates, "query_all_upstream", return_value=(results, {})), \
+                    mock.patch.object(updates, "git_out", return_value=expected[matrix.RECIPE]):
+                self.assertEqual(updates.ci_check(root, root / "prev", "builder", output), 0)
+                pins = json.loads(output.read_text())["upstream_pins"]
+                self.assertEqual(pins, expected)
+                results[1] = updates.RemoteQueryResult("mpv", "abcdef0", "OK", "abcdef0", "")
+                self.assertEqual(updates.ci_check(root, root / "prev", "builder", output), 1)
+                self.assertEqual(json.loads(output.read_text())["missing_ref_packages"], ["mpv"])
+            for invalid in ({}, dict(pins, mpv="1" * 12), dict(pins, **{"../evil": "1" * 40})):
+                with self.assertRaises(ValueError):
+                    matrix.parse_pins(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                matrix.parse_pins('{"mpv":"bad",' + json.dumps(pins)[1:])
+            before = recipe.read_bytes()
+            for bad in (dict(pins, codec="4" * 40), dict(pins, extra="5" * 40),
+                        dict(pins, ffmpeg="6" * 40), {k: v for k, v in pins.items() if k != "mpv"}):
+                with self.assertRaises(ValueError):
+                    matrix.apply(root, found, bad, expected[matrix.RECIPE], expected["ffmpeg"])
+                self.assertEqual(recipe.read_bytes(), before)
+            matrix.apply(root, found, pins, expected[matrix.RECIPE], expected["ffmpeg"])
+            after = recipe.read_text()
+            self.assertEqual(after.count("GIT_TAG "), 3)
+            self.assertIn(f"GIT_RESET {pins['codec']} # upstream commit", after)
+            self.assertNotIn("--depth", after)
+            self.assertNotIn("GIT_SHALLOW", after)
+            self.assertIn('GIT_CLONE_FLAGS "--sparse --filter=tree:0"', after)
+            self.assertIn('GIT_SUBMODULES ""', after)
+            self.assertEqual({name: ref for name, (_, ref) in updates.parse_packages(packages).items()},
+                             {k: v for k, v in pins.items() if k != matrix.RECIPE})
+            matrix.apply(root, updates.parse_packages(packages), pins, expected[matrix.RECIPE], expected["ffmpeg"])
+            self.assertEqual(recipe.read_text(), after)
+            self.assertEqual((packages / "CMakeLists.txt").read_text().count("ci-checkout"), 1)
+            with (mock.patch.object(updates, "_query_remote_batch", side_effect=AssertionError("unexpected fallback")),
+                  self.assertRaisesRegex(ValueError, "missing pinned Git checkout")):
+                updates.save_snapshot(root, root / "src", output, recipe_commit=pins[matrix.RECIPE], matrix_pins=pins)
+            workflow = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
+            self.assertIn("steps.eval.outputs.upstream_pins", workflow)
+            self.assertEqual(workflow.count("needs.check-updates.outputs.upstream_pins"), 2)
+            self.assertIn('-e CI_UPSTREAM_PINS="${CI_UPSTREAM_PINS:?', workflow)
+            self.assertIn('--upstream-pins "$CI_UPSTREAM_PINS"', workflow)
+            build = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
+            self.assertLess(build.index("verified_mirrors.py"), build.index("--pin-matrix"))
+            self.assertLess(build.index("--pin-matrix"), build.index("apply_build_limits.py"))
+            self.assertEqual(build.count('"${PIN_ARGS[@]}"'), 2)
+
     def test_check_updates_remote_ref_resolution_and_outages(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import check_updates  # type: ignore
@@ -5369,7 +5602,7 @@ ExternalProject_Add(x265
                         sdir = bdir / "packages" / f"{pkg}-prefix" / "src" / f"{pkg}-stamp"
                         sdir.mkdir(parents=True)
                         for step in (
-                            "mkdir", "download", "update", "write-head",
+                            "mkdir", "download", "update", "ci-checkout", "write-head",
                             "patch", "force-meson-configure", "configure",
                             "build", "install", "postremovebuild", "removebuild", "delete-dir", "done",
                             "remove-build", "delete-build", "strip", "strip-binary",
@@ -5489,7 +5722,7 @@ ExternalProject_Add(x265
                         self.assertFalse((bdir / "packages" / "CMakeFiles" / f"{hot}-complete").exists(), f"{hot}-complete")
                         for deleted_step in ("patch", "configure", "build", "install", "postremovebuild", "removebuild", "delete-dir", "done", "remove-build", "delete-build", "strip", "strip-binary", "copy-binary", "move", "copy-package-dir"):
                             self.assertFalse((sdir / f"{hot}-{deleted_step}").exists(), f"{hot}-{deleted_step}")
-                        for kept_step in ("mkdir", "download", "update", "write-head", "force-meson-configure"):
+                        for kept_step in ("mkdir", "download", "update", "ci-checkout", "write-head", "force-meson-configure"):
                             self.assertTrue((sdir / f"{hot}-{kept_step}").is_file(), f"{hot}-{kept_step}")
                         for kept_file in (f"{hot}-keep.cmake", f"{hot}-build.log", f"{hot}-notes.txt", "HEAD"):
                             self.assertTrue((sdir / kept_file).is_file(), f"{hot}/{kept_file}")
@@ -5657,7 +5890,7 @@ ExternalProject_Add(x265
             "vmaf", "libplacebo", "ffmpeg", "mpv",
         )
         unused_x265 = ("x265-8+10bit", "x265-10bit")
-        kept_steps = ("mkdir", "download", "update", "write-head", "force-meson-configure")
+        kept_steps = ("mkdir", "download", "update", "ci-checkout", "write-head", "force-meson-configure")
         deleted_steps = (
             "patch", "configure", "build", "install", "done", "remove-build", "delete-build",
             "strip", "strip-binary", "copy-binary", "move", "copy-package-dir",
@@ -6500,9 +6733,11 @@ ExternalProject_Add(x265
             "/usr/local/.ghcup",
         ):
             self.assertIn(req_path, free_section)
-        self.assertIn('xargs -0 -n 1 -P 2', free_section)
-        self.assertIn('sudo rm -rf -- "$1"', free_section)
+        self.assertIn('workers=1', free_section)
+        self.assertNotIn('xargs', free_section)
+        self.assertIn('sudo rm -rf -- "$path"', free_section)
         self.assertIn('exit "$cleanup_rc"', free_section)
+        self.assertIn('elapsed_s=%s exit=%s', free_section)
         self.assertLess(daily_yml.index("scripts/build_metrics.py runner"), free_start)
         self.assertIn("steps.restore-ccache.outputs.cache-matched-key", daily_yml)
         self.assertIn("source_run_id=", daily_yml)

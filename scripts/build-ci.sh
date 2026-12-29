@@ -281,7 +281,7 @@ on_exit() {
         restore_full_lto_clang_wrappers
     fi
     [[ -z "$CI_RETRY_LOG" ]] || rm -f -- "$CI_RETRY_LOG"
-    [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" || true
+    cleanup_build_metrics
     if [[ "$CI_STAGE" != arguments ]]; then
         fix_host_ownership
     fi
@@ -792,6 +792,10 @@ verify_ccache_setup() {
 }
 
 # Keep only numeric counters in the shell. A missing probe must never fail a build.
+cleanup_build_metrics() {
+    [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" "$CI_THINLTO_TRACE".*.ccache || true
+}
+
 start_build_metrics() {
     CI_THINLTO_TRACE="$(mktemp "$WORK_DIR/.ci-thinlto.XXXXXXXX")" || CI_THINLTO_TRACE=""
     CI_TERMINAL_DRIVER=""
@@ -819,7 +823,7 @@ finish_build_metrics() {
         echo "[build-perf] phase=$1 unavailable"
     fi
     CI_METRICS_START=""
-    [[ -z "${CI_THINLTO_TRACE:-}" ]] || rm -f -- "$CI_THINLTO_TRACE" || true
+    cleanup_build_metrics
     CI_THINLTO_TRACE=""
     CI_TERMINAL_DRIVER=""
     CI_BUILD_BUDGET_LOCK=""
@@ -1181,7 +1185,7 @@ reset_hot_targets_for_pgo() {
                 [[ -f "$stamp_file" ]] || continue
                 base="$(basename "$stamp_file")"
                 case "$base" in
-                    *.cmake|*.log|*.txt|"${pkg}-mkdir"|"${pkg}-download"|"${pkg}-update"|"${pkg}-write-head"|"${pkg}-force-meson-configure")
+                    *.cmake|*.log|*.txt|"${pkg}-mkdir"|"${pkg}-download"|"${pkg}-update"|"${pkg}-ci-checkout"|"${pkg}-write-head"|"${pkg}-force-meson-configure")
                         continue
                         ;;
                 esac
@@ -2090,7 +2094,7 @@ set -Eeuo pipefail
 CI_STAGE=arguments
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
-unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE
+unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR
@@ -2406,6 +2410,14 @@ if [[ -n "${CI_MIRROR_PINS:-}" && "$CI_MIRROR_PINS" != '{}' ]]; then
     python3 "$SCRIPT_DIR/verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"
     MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")
 fi
+PIN_ARGS=()
+if [[ -v CI_UPSTREAM_PINS ]]; then
+    CI_STAGE=upstream-pins
+    PIN_ARGS=(--upstream-pins "${CI_UPSTREAM_PINS:?Missing matrix upstream pins}")
+    python3 "$SCRIPT_DIR/check_updates.py" --pin-matrix "$REPO_DIR" "${PIN_ARGS[@]}" \
+        --recipe-commit "$RECIPE_COMMIT" --ffmpeg-commit "$FFMPEG_COMMIT"
+    unset CI_UPSTREAM_PINS
+fi
 python3 "$REPO_ROOT/overlays/apply_build_limits.py" --repo "$REPO_DIR"
 
 CI_STAGE=lto-setup
@@ -2620,6 +2632,7 @@ python3 "$REPO_ROOT/scripts/check_updates.py" \
     --save "$REPO_DIR" "$SRC_DIR" "$REVISIONS_JSON" \
     --build-dir "$BUILD_DIR" \
     "${MIRROR_ARGS[@]}" \
+    "${PIN_ARGS[@]}" \
     --repo-sha "$REPO_SHA" \
     --repo-url "$REPO_URL" \
     --ffmpeg-ref "$FFMPEG_REF" \

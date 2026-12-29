@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from build_metrics import PROFILE_PACKAGES
 
 GUARD = 'flock -x -o -- "${MINGW_INSTALL_PREFIX}/.ci-install.lock" env CI_INSTALL_LOCK_HELD=1'
 STEP = re.compile(r"^([ \t]*)(INSTALL_COMMAND|BUILD_COMMAND|COMMAND)\b([ \t]*)(.*)$")
@@ -15,6 +19,11 @@ NINJA = re.compile(r"(?<!\S)ninja(?=\s+-C(?:\s|$))")
 # Both ${EXEC} and ${MAKE} enter this launcher. Ordinary packages can run
 # together. Only the optional FFmpeg object pass requests an exclusive lease.
 EXEC_GUARD = """# CI_TERMINAL_EXEC
+if [[ "${CI_BUILD_PHASE:-}" == main && -n "${CI_THINLTO_TRACE:-}" && -z "${CCACHE_DISABLE:-}" ]]; then
+    case "${CI_PROFILE_PACKAGE:-}" in
+        @PROFILE_PACKAGES@) export CCACHE_STATSLOG="$CI_THINLTO_TRACE.$CI_PROFILE_PACKAGE.ccache" ;;
+    esac
+fi
 if [[ -n "${CI_TERMINAL_DRIVER:-}" && "${CI_BUDGET_HELD:-0}" != 1 ]]; then
     export CI_BUDGET_HELD=1
     case "${CI_THINLTO_TARGET:-}" in
@@ -24,7 +33,7 @@ if [[ -n "${CI_TERMINAL_DRIVER:-}" && "${CI_BUDGET_HELD:-0}" != 1 ]]; then
         exec flock -s -o -- "$CI_BUILD_BUDGET_LOCK" bash "$0" "$@"
     fi
 fi
-"""
+""".replace("@PROFILE_PACKAGES@", "|".join(PROFILE_PACKAGES))
 
 
 def patch_commands(text: str, package: str = "") -> tuple[str, int]:
@@ -32,19 +41,24 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
     lines = text.splitlines(keepends=True)
     installing = False
     terminal = False
+    profiling = False
+    building = False
     guarded = 0
     for i, line in enumerate(lines):
         project = re.match(r"^\s*ExternalProject_Add\s*\(\s*([^\s)]+)", line)
         if project:
             terminal = package in {"ffmpeg", "mpv"} and project[1] == package
+            profiling = project[1] in PROFILE_PACKAGES and project[1] == package
         step = STEP.match(line)
         if not step:
             if OTHER_OPTION.match(line):
                 installing = False
+                building = False
             continue
         indent, keyword, space, command = step.groups()
         if keyword != "COMMAND":
             installing = keyword == "INSTALL_COMMAND"
+            building = keyword == "BUILD_COMMAND"
         # Some projects run a combined build+install (e.g. cargo xtask).
         # Include arguments on continuation lines up to the next CMake option.
         end = i + 1
@@ -67,6 +81,8 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
             marker = f"env CI_THINLTO_TARGET={package} "
             if not command.startswith(marker):
                 command = marker + command
+        if profiling and building and command.split()[0] in ("${EXEC}", "${MAKE}"):
+            command = f"env CI_PROFILE_PACKAGE={package} {command}"
         if (installing or combined) and command.split()[0] not in ('""', "''"):
             guarded += 1
             if not command.startswith(GUARD + " "):

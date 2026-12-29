@@ -3,15 +3,15 @@
 
 from __future__ import annotations
 
-from collections import deque
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-
+import textwrap
+from collections import deque
+from pathlib import Path
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07)|[\x00-\x08\x0b-\x1f\x7f]")
 SECRET = re.compile(
@@ -140,7 +140,7 @@ def annotation_cause(context: Excerpt) -> str:
             return " | ".join(failures)
     if context.cause.startswith("Traceback (most recent call last)"):
         for line in reversed(context.tail):
-            if re.match(r"^[\w.]+(?:Error|Exception): ", line):
+            if re.match(r"^[\w.]+(?:Error|Exception|BadZipFile): ", line):
                 return line
     return context.cause
 
@@ -154,7 +154,18 @@ def annotate_failure(stage: str, rc: int, cause: str) -> None:
     message = " ".join(message.split())
     if len(message) > 600:
         message = message[:570] + f"... (exit {rc})"
-    print("::error title=CI failure::" + message.replace("%", "%25"), flush=True)
+    release = stage in {"release-revisions", "release-assets", "release"}
+    title = "Release blocked" if release else "CI failure"
+    print(f"::error title={title}::" + message.replace("%", "%25"), flush=True)
+    if release and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        # Keep artifact-supplied text inert in Markdown. A reporting error must
+        # never replace the release gate's exit status.
+        try:
+            with Path(summary).open("a", encoding="utf-8", newline="\n") as out:
+                body = textwrap.fill(message.replace("`", "'"), width=100, break_on_hyphens=False)
+                out.write(f"\n### {title}\n\n```text\n{body}\n```\n")
+        except OSError:
+            print("[ci-failure] Could not append the release reason to the job summary", flush=True)
 
 
 def run_filtered(stage, command):
@@ -321,6 +332,11 @@ if __name__ == "__main__":
     action, *args = sys.argv[1:]
     if action == "run":
         sys.exit(run_filtered(args[0], args[1:]))
+    elif action == "release-error":
+        # Shell gates provide a specific reason, never raw gh output or a command line.
+        reason = " ".join(Redactor().clean(args[0]).split())
+        print(f"ERROR: {reason}", file=sys.stderr)
+        annotate_failure("release", 1, reason)
     elif action == "logs":
         dump_logs(*(Path(arg) if arg else None for arg in args))
     elif action == "resources":

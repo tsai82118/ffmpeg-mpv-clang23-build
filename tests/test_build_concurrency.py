@@ -275,12 +275,12 @@ stop_ci_heartbeat
         values = [line.split("interval_avg_cpus=")[1].split()[0] for line in run.stdout.splitlines()]
         self.assertEqual(values, ["n/a", "2.50", "n/a", "n/a", "n/a", "n/a"])
 
-    def test_workflow_cleanup_two_workers_and_failures(self):
+    def test_workflow_cleanup_serial_timing_and_failures(self):
         workflow = (ROOT / ".github/workflows/daily-build.yml").read_text()
         step = workflow.split("- name: Free runner disk space", 1)[1].split("run: |\n", 1)[1]
         body = textwrap.dedent(step.split("\n      - name:", 1)[0])
         # Isolate PATH completely. Neither a real sudo nor rm is available to this step.
-        for tool in ("bash", "xargs", "df"):
+        for tool in ("bash", "df"):
             (self.root / tool).symlink_to(shutil.which(tool))
         sudo = self.root / "sudo"
         sudo.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
@@ -295,10 +295,6 @@ stop_ci_heartbeat
             assert sys.argv[1:4] == ["rm", "-rf", "--"]
             path = sys.argv[4]
             record("start " + path)
-            for _ in range(100):
-                if Path("events").read_text().count("start ") >= 2:
-                    break
-                time.sleep(0.01)
             time.sleep(0.05)
             record("end " + path)
             sys.exit(9 if path == os.environ["FAIL_PATH"] else 0)
@@ -312,28 +308,17 @@ stop_ci_heartbeat
             env = dict(self.env, PATH=str(self.root), FAIL_PATH=failed)
             run = subprocess.run(["bash", "-e", "-c", body], env=env, cwd=self.root, timeout=10,
                                  capture_output=True, text=True)
-            self.assertEqual(run.returncode, 123 if failed else 0, run.stderr)
+            self.assertEqual(run.returncode, 9 if failed else 0, run.stderr)
             self.assertIn("prune_exit=7", run.stdout)
-            self.assertIn("workers=2", run.stdout)
+            self.assertIn("workers=1", run.stdout)
             self.assertEqual(run.stdout.count("[cleanup] path="), len(paths))
+            for path in paths:
+                self.assertRegex(run.stdout, rf"path={path} elapsed_s=\d+ exit={9 if path == failed else 0}")
             if failed:
                 self.assertIn("exit=9", run.stdout)
             rows = events.read_text().splitlines()
             self.assertEqual(rows.pop(), "prune")
-            active = set()
-            maximum = 0
-            started = []
-            for row in rows:
-                event, path = row.split()
-                if event == "start":
-                    active.add(path)
-                    started.append(path)
-                    maximum = max(maximum, len(active))
-                else:
-                    active.remove(path)
-            self.assertCountEqual(started, paths)
-            self.assertEqual(maximum, 2)
-            self.assertFalse(active)
+            self.assertEqual(rows, [f"{event} {path}" for path in paths for event in ("start", "end")])
 
     def test_workflow_clone_retry_and_masking(self):
         workflow = (ROOT / ".github/workflows/daily-build.yml").read_text()
