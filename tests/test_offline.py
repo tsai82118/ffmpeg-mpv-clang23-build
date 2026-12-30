@@ -7149,6 +7149,40 @@ PATH="$BIN_7Z:$PATH" archive_stage_zip '{stage_root.as_posix()}' 'demo-pkg' '{ou
         watcher_yml = (REPO_ROOT / ".github" / "workflows" / "toolchain-watch.yml").read_text(encoding="utf-8")
         self.assertIn("--repo-root .", watcher_yml.split("scripts/sync_toolchain_watch_issue.py", 1)[1])
 
+    def test_toolchain_watch_changelog_html(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import toolchain_changelog as cl
+
+        clean = cl.sanitize_external_markdown
+        for closing in ("</script>", "</script >", "</ScRiPt\t>", "</script\n  >"):
+            with self.subTest(closing=closing):
+                self.assertEqual(clean('before<ScRiPt title="a > b">\nignored\n' + closing + "after"),
+                                 "beforeafter")
+        self.assertEqual(clean("before<script>unfinished"), "before")
+        self.assertEqual(clean("before<style>ignored</style >after"), "beforeafter")
+        notes = cl._format_rust_release_notes(
+            "<script>\n## Compiler\n- ignored\n</script >\n## Language\n- visible\n"
+        )
+        self.assertIn("visible", notes)
+        self.assertNotIn("ignored", notes)
+        self.assertEqual(clean('<details open><summary>Title</summary >Body</details >'), "TitleBody")
+        self.assertEqual(clean('<!-- note --><a title="a > b">label</a >'), "label")
+        self.assertEqual(clean("&#39; &amp; <https://example.org/doc?a=1&b=2>"),
+                         "&#39; &amp; <https://example.org/doc?a=1&b=2>")
+        code = "`Vec<T>` and `vector<int>`\n```rust\nif a < b { Vec<T> }\n```"
+        self.assertEqual(clean(code), code)
+        self.assertEqual(clean("Use Vec<T>"), "Use Vec&lt;T>")
+        self.assertEqual(clean("<https://github.com/org/repo/issues/42> @dev"), "`#42` `@dev`")
+        section = cl.render_changelog_section([{
+            "component": "example", "details": "first<script>ignored</script >last",
+        }])
+        self.assertIn("firstlast", section)
+        self.assertNotIn("ignored", section)
+        self.assertEqual(section.count("<details>"), 1)
+        self.assertEqual(section.count("</details>"), 1)
+        self.assertTrue(section.endswith(cl.CHANGELOG_END))
+
     def test_toolchain_watch_changelog_enrichment(self) -> None:
         import base64
 

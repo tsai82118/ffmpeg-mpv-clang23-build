@@ -10,6 +10,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+from html.parser import HTMLParser
 from typing import Any, Callable
 
 
@@ -29,10 +30,6 @@ _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _ENDPOINT_RE = re.compile(r"^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\S+$")
 _FENCE_RE = re.compile(r"^(\s{0,3})(`{3,}|~{3,})")
 
-_HTML_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_HTML_STRIP_TAG_RE = re.compile(r"</?(?:a|details|summary)(?:\s+[^>]*)?>", re.IGNORECASE)
-
 _GH_PR_ISSUE_MD_LINK_RE = re.compile(
     r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\("
     r"https?://github\.com/[^/\s)]+/[^/\s)]+/(?:pull|issues)/(\d+)(?:[?#][^)\s]*)?"
@@ -43,6 +40,7 @@ _TOKEN_RE = re.compile(
     r"(`+)(?!`)(.*?)(?<!`)\1(?!`)"
     r"|(?P<gh_angle><https?://github\.com/[^/\s<>()]+/[^/\s<>()]+/(?:pull|issues)/(?P<gh_num_angle>\d+)(?:[^\s<>()]*)>)"
     r"|(?P<gh_url>https?://github\.com/[^/\s<>()]+/[^/\s<>()]+/(?:pull|issues)/(?P<gh_num>\d+)(?:[^\s<>()]*))"
+    r"|<https?://[^\s<>]+>"
     r"|(?P<url>https?://[^\s<>()]+)",
     re.IGNORECASE,
 )
@@ -126,6 +124,9 @@ def _default_fetch_url(url: str, timeout: int = 15) -> str:
 
 
 def _sanitize_plain_segment(segment: str) -> str:
+    # Escape remaining angle brackets in prose, but keep code spans,
+    # fenced examples and Markdown autolinks literal.
+    segment = segment.replace("<", "&lt;")
     segment = _MENTION_RE.sub(r"`@\1`", segment)
     segment = _CROSS_REPO_REF_RE.sub(r"`\1`", segment)
     segment = _ISSUE_REF_RE.sub(r"`\1`", segment)
@@ -159,14 +160,52 @@ def _sanitize_inline_line(line: str) -> str:
     return "".join(parts)
 
 
+class _ChangelogParser(HTMLParser):
+    """Keep Markdown text without importing upstream HTML into the issue."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            self.hidden = tag
+        elif not self.hidden:
+            # HTMLParser also treats Markdown autolinks as start tags.
+            raw = (self.get_starttag_text() or "").replace("&amp;", "&")
+            if re.fullmatch(r"<https?://[^\s<>]+>", raw, re.IGNORECASE):
+                self.parts.append(raw)
+            elif tag not in {"a", "details", "summary"} and raw[1:-1].isidentifier():
+                # Rust and C++ type arguments such as Vec<T> look like tags.
+                self.parts.append(raw)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == self.hidden:
+            self.hidden = ""
+
+    def handle_data(self, data: str) -> None:
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _strip_external_html(text: str) -> str:
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "<" not in cleaned:
+        return cleaned
+    parser = _ChangelogParser()
+    # Preserve existing Markdown entities and URL query strings through
+    # HTMLParser's single character-reference decoding pass.
+    parser.feed(cleaned.replace("&", "&amp;"))
+    parser.close()
+    return "".join(parser.parts)
+
+
 def sanitize_external_markdown(text: str) -> str:
     """Neutralize comments, unsafe tags, @mentions, #issue refs, and upstream PR/issue links."""
     if not text:
         return ""
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _HTML_SCRIPT_RE.sub("", cleaned)
-    cleaned = _HTML_COMMENT_RE.sub("", cleaned)
-    cleaned = _HTML_STRIP_TAG_RE.sub("", cleaned)
+    cleaned = _strip_external_html(text)
 
     out_lines: list[str] = []
     fence_char = ""
@@ -345,10 +384,7 @@ def describe_rust_nightly_relation(
 
 
 def _split_markdown_h2_sections(body: str) -> list[tuple[str, str]]:
-    cleaned = body.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _HTML_SCRIPT_RE.sub("", cleaned)
-    cleaned = _HTML_COMMENT_RE.sub("", cleaned)
-    cleaned = _HTML_STRIP_TAG_RE.sub("", cleaned)
+    cleaned = _strip_external_html(body)
     sections: list[tuple[str, str]] = []
     heading = ""
     buf: list[str] = []
