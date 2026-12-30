@@ -450,13 +450,18 @@ def recover_verified_mirrors(
     return pins
 
 
-def _checkout_revision(checkout: Path, head: str, stamp: Path, name: str) -> tuple[str, str]:
-    """Return the pre-patch commit and a stable digest of committed changes."""
+def _read_base(stamp: Path, name: str) -> str:
     # force_rebuild_git writes this before PATCH_COMMAND. @{u} can move
     # between download and packaging and is absent on detached checkouts.
     base = stamp.read_text(encoding="ascii").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", base):
+    if not upstream_pins.SHA.fullmatch(base):
         raise ValueError(f"{name}: invalid pre-patch revision stamp {stamp}")
+    return base
+
+
+def _checkout_revision(checkout: Path, head: str, stamp: Path, name: str) -> tuple[str, str]:
+    """Return the pre-patch commit and a stable digest of committed changes."""
+    base = _read_base(stamp, name)
     if base == head:
         return head, ""
     git = ["-C", str(checkout)]
@@ -469,6 +474,94 @@ def _checkout_revision(checkout: Path, head: str, stamp: Path, name: str) -> tup
         capture_output=True, check=True, timeout=DEFAULT_GIT_TIMEOUT,
     )
     return base, hashlib.sha256(delta.stdout).hexdigest()
+
+
+def _source_paths(src: Path, build: Path | None, name: str) -> tuple[Path, Path | None]:
+    checkout = src / name
+    if build is None:
+        return checkout, None
+    prefix = build / "packages" / f"{name}-prefix" / "src"
+    if not (checkout / ".git").exists() and (prefix / name / ".git").exists():
+        checkout = prefix / name
+    return checkout, prefix / f"{name}-stamp" / "HEAD"
+
+
+def _mirror_revisions(
+    packages: dict[str, tuple[str, str]], src: Path, build: Path | None,
+    mirrors: dict[str, str], matrix: dict[str, str] | None, *, preflight: bool,
+) -> dict[str, tuple[str, str, str]]:
+    """Validate the final recipe and the actual checkout, never a remote ref."""
+    revisions = {}
+    stage = "preflight" if preflight else "snapshot"
+    for name, expected in mirrors.items():
+        source = verified_mirrors.MIRRORS[name]
+        url, ref = packages.get(name, ("", ""))
+        checkout, stamp = _source_paths(src, build, name)
+        present = (checkout / ".git").exists()
+        head = git_out(["-C", str(checkout), "rev-parse", "--verify", "HEAD"]) if present else ""
+        stamped = stamp is not None and stamp.is_file()
+        # A fresh download has no patch stamp yet. On an incremental build
+        # accept a patched descendant only with the completed patch step.
+        patched = stamp is not None and stamp.with_name(f"{name}-patch").is_file()
+        base = head
+        digest = ""
+        mismatches = []
+        if url != source.url:
+            mismatches.append("url")
+        if ref != expected:
+            mismatches.append("ref")
+        if matrix is not None and matrix.get(name) != expected:
+            mismatches.append("matrix")
+        if not upstream_pins.SHA.fullmatch(head):
+            mismatches.append("checkout")
+        if stamp is not None and stamped:
+            try:
+                base, digest = _checkout_revision(checkout, head, stamp, name)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Preserve a well-formed observed SHA when its ancestry fails.
+                try:
+                    base = _read_base(stamp, name)
+                    mismatches.append("ancestry/diff")
+                except (OSError, ValueError):
+                    base = "invalid"
+                    mismatches.append("stamp")
+        elif build is not None and (not preflight or patched):
+            base = "missing"
+            mismatches.append("missing pre-patch stamp")
+        if preflight and not patched and head != expected:
+            mismatches.append("download")
+        if base != expected:
+            mismatches.append("base_sha")
+        if mismatches:
+            # Only print known public endpoints and bounded refs. Neither a
+            # credential-bearing URL nor arbitrary stamp bytes belong in CI.
+            safe_url = url if url in (source.url, source.origin) else ("[redacted]" if url else "missing")
+            safe_ref = ref if upstream_pins.SHA.fullmatch(ref) or ref in {"HEAD", "main", "master"} else (
+                "[redacted]" if ref else "missing")
+            safe_head = head if upstream_pins.SHA.fullmatch(head) else "unavailable"
+            if not upstream_pins.SHA.fullmatch(base) and base not in {"missing", "invalid"}:
+                base = "unavailable"
+            raise ValueError(
+                f"{name}: {stage} differs from the verified mirror pin ({','.join(mismatches)}) "
+                f"expected_url={source.url} observed_url={safe_url} "
+                f"expected_ref={expected} observed_ref={safe_ref} "
+                f"expected_base_sha={expected} observed_base_sha={base} "
+                f"checkout={'present' if present else 'missing'} head={safe_head} "
+                f"stamp={'present' if stamped else 'missing'} patch_complete={patched}"
+            )
+        revisions[name] = (base, head, digest)
+    return revisions
+
+
+def verify_pins(repo: Path, src: Path, build: Path, recipe: str,
+                mirrors: dict[str, str], matrix: dict[str, str] | None) -> None:
+    packages = parse_packages(repo / "packages")
+    _mirror_revisions(packages, src, build, mirrors, matrix, preflight=True)
+    if matrix is not None:
+        refs = {name: ref for name, (_, ref) in packages.items()}
+        upstream_pins.verify(matrix, {**refs, upstream_pins.RECIPE: recipe}, "preflight")
+    print(f"[preflight] verified pinned recipes={len(packages) if matrix else 0} "
+          f"local mirror checkouts={len(mirrors)}")
 
 
 def save_snapshot(
@@ -487,6 +580,9 @@ def save_snapshot(
     matrix_pins: dict[str, str] | None = None,
 ) -> int:
     pkgs = parse_packages(repo_dir / "packages")
+    mirror_revisions = _mirror_revisions(
+        pkgs, src_dir, build_dir, mirror_pins or {}, matrix_pins, preflight=False,
+    )
     effective_ffmpeg_ref = ffmpeg_ref or _extract_ffmpeg_ref(repo_dir)
     if "ffmpeg" in pkgs:
         pkgs["ffmpeg"] = (pkgs["ffmpeg"][0], effective_ffmpeg_ref)
@@ -502,13 +598,17 @@ def save_snapshot(
 
     for name, (url, ref) in sorted(pkgs.items()):
         repo_urls[name] = url
-        local_checkout = src_dir / name
+        if name in mirror_revisions:
+            base, head, digest = mirror_revisions[name]
+            revs[name] = base[:12]
+            full_shas[name] = base
+            if base != head:
+                patched_heads[name] = head
+                patch_digests[name] = digest
+            continue
+        local_checkout, candidate = _source_paths(src_dir, build_dir, name)
         stamp = None
-        if build_dir is not None:
-            prefix_src = build_dir / "packages" / f"{name}-prefix" / "src"
-            if not (local_checkout / ".git").exists():
-                local_checkout = prefix_src / name
-            candidate = prefix_src / f"{name}-stamp" / "HEAD"
+        if candidate is not None:
             recipe = repo_dir / "packages" / f"{name}.cmake"
             if candidate.is_file():
                 stamp = candidate
@@ -532,12 +632,6 @@ def save_snapshot(
         if stamp is not None:
             raise ValueError(f"{name}: cannot resolve checkout for pre-patch stamp {stamp}")
         remote_items.append((name, url, ref))
-
-    # A remote query cannot attest to the source actually used by the build.
-    # Compare local pre-patch revisions before any missing-checkout fallback.
-    for name, sha in (mirror_pins or {}).items():
-        if pkgs.get(name) != (verified_mirrors.MIRRORS[name].url, sha) or full_shas.get(name) != sha:
-            raise ValueError(f"{name}: source checkout differs from the verified mirror pin")
 
     if matrix_pins is not None:
         # A fresh ls-remote cannot prove which sources were compiled. Require
@@ -883,6 +977,16 @@ def main() -> int:
         ns = parser.parse_args()
         upstream_pins.apply(ns.pin_matrix, parse_packages(ns.pin_matrix / "packages"), ns.upstream_pins,
                             ns.recipe_commit, ns.ffmpeg_commit)
+        return 0
+    elif mode == "--verify-pins":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--verify-pins", nargs=2, type=Path, required=True)
+        parser.add_argument("--build-dir", type=Path, required=True)
+        parser.add_argument("--recipe-commit", required=True)
+        parser.add_argument("--mirror-pins", type=verified_mirrors.parse_pins)
+        parser.add_argument("--upstream-pins", type=upstream_pins.parse_pins)
+        ns = parser.parse_args()
+        verify_pins(*ns.verify_pins, ns.build_dir, ns.recipe_commit, ns.mirror_pins or {}, ns.upstream_pins)
         return 0
     elif mode == "--save":
         parser = argparse.ArgumentParser()

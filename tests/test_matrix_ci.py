@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "overlays")]
 
 import apply_build_limits as limits
+import apply_compat_fixes as compat
+import apply_full_lto_tiers as tiers
 import build_metrics as metrics
 import check_updates as updates
 import upstream_pins as pins
@@ -112,6 +114,139 @@ ExternalProject_Add(mujs
             self.execute("ninja", "-C", self.build, "mujs")
             self.assertTrue((path / "patched").exists())
             self.assertFalse(requests, "the main build must reuse the successful download stamp")
+
+    def test_pinned_git_am_survives_post_install_cleanup_and_snapshot(self):
+        # Exercise the Run 35 failure with a different package, a local
+        # mirror and a real git-am commit on top of a detached checkout.
+        origin = self.root / "upstream"
+        self.execute("git", "init", "-q", "--object-format=sha1", "-b", "main", origin)
+        git = ("git", "-C", origin)
+        (origin / "version").write_text("upstream\n")
+        self.execute(*git, "add", "version")
+        self.execute(*git, "commit", "-qm", "base")
+        sha = self.execute(*git, "rev-parse", "HEAD").strip()
+        (origin / "version").write_text("patched\n")
+        self.execute(*git, "commit", "-qam", "package patch")
+        (self.packages / "opus-1.patch").write_text(self.execute(*git, "format-patch", "-1", "--stdout"))
+        source = SimpleNamespace(origin="https://upstream.invalid/opus.git", url=origin.as_uri())
+        mirror = {"opus": sha}
+        matrix = {**mirror, "ffmpeg": sha, "mpv": sha, pins.RECIPE: "a" * 40}
+        (self.repo / "cmake").mkdir()
+        # Minimal upstream template. The compatibility overlay must patch
+        # the same reset condition used by the real postremovebuild step.
+        (self.repo / "cmake/custom_steps.cmake").write_text(r"""
+function(force_rebuild_git _name)
+    get_property(git_tag TARGET ${_name} PROPERTY _EP_GIT_TAG)
+    get_property(stamp_dir TARGET ${_name} PROPERTY _EP_STAMP_DIR)
+    get_property(source_dir TARGET ${_name} PROPERTY _EP_SOURCE_DIR)
+    file(WRITE ${stamp_dir}/reset_head.sh
+"#!/bin/bash
+set -e
+if [[ ! -f \"${stamp_dir}/${_name}-patch\" || \"${stamp_dir}/${_name}-download\" -nt \"${stamp_dir}/${_name}-patch\" || ! -f \"${stamp_dir}/HEAD\" || \"$(cat ${stamp_dir}/HEAD)\" != \"$(git -C ${source_dir} rev-parse @{u})\" ]]; then
+    git -C ${source_dir} reset --hard ${reset} -q
+    git -C ${source_dir} rev-parse HEAD > ${stamp_dir}/HEAD
+else
+    git -C ${source_dir} reset --hard -q
+fi")
+    ExternalProject_Add_Step(${_name} write-head
+        DEPENDERS patch
+        INDEPENDENT TRUE
+        WORKING_DIRECTORY <SOURCE_DIR>
+        COMMAND bash -c "git rev-parse HEAD > ${stamp_dir}/HEAD"
+    )
+    ExternalProject_Add_Step(${_name} postremovebuild
+        DEPENDEES install
+        COMMAND ${CMAKE_COMMAND} -E rm -f <BINARY_DIR>/compiled
+        COMMAND bash ${stamp_dir}/reset_head.sh
+    )
+endfunction()
+""")
+        (self.packages / "CMakeLists.txt").write_text("""
+include(../cmake/custom_steps.cmake)
+set_property(DIRECTORY PROPERTY EP_STEP_TARGETS download)
+include(opus.cmake)
+include(ffmpeg.cmake)
+include(mpv.cmake)
+""")
+        (self.packages / "opus.cmake").write_text(f"""
+ExternalProject_Add(opus
+    GIT_REPOSITORY {source.origin}
+    UPDATE_COMMAND ""
+    PATCH_COMMAND bash "{compat.SAFE_PATCH_SCRIPT}" <SOURCE_DIR> ${{CMAKE_CURRENT_SOURCE_DIR}} opus
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND cmake -E touch <BINARY_DIR>/compiled
+    INSTALL_COMMAND cmake -E copy <SOURCE_DIR>/version ${{CMAKE_BINARY_DIR}}/installed
+)
+force_rebuild_git(opus)
+""")
+        for target in ("ffmpeg", "mpv"):
+            (self.packages / f"{target}.cmake").write_text(f"""
+ExternalProject_Add({target}
+    DEPENDS {"opus" if target == "ffmpeg" else "ffmpeg"}
+    GIT_REPOSITORY {origin.as_uri()}
+    UPDATE_COMMAND ""
+    PATCH_COMMAND cmake -E true
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ""
+    INSTALL_COMMAND ""
+)
+""")
+        src = self.build / "src"
+        prefix = self.build / "packages/opus-prefix/src"
+        stamp = prefix / "opus-stamp/HEAD"
+        checkout = prefix / "opus"
+        with (mock.patch.dict(os.environ, dict(self.env, ENABLE_EXTRA_CODECS="0"), clear=True),
+              mock.patch.dict(mirrors.MIRRORS, opus=source),
+              mock.patch.object(updates, "_query_remote_batch", side_effect=AssertionError("remote fallback"))):
+            compat.patch_packages(self.packages)
+            mirrors.apply_pins(self.repo, mirror)
+            pins.apply(self.repo, updates.parse_packages(self.packages), matrix, matrix[pins.RECIPE], sha)
+            self.assertEqual(limits.apply(self.repo), 1)
+            self.assertEqual(tiers.patch_packages(self.repo, "gpl", ["opus"], [], False), 1)
+            self.configure()
+            self.assertEqual(mirrors.prefetch(self.build, mirror), 0)
+            updates.verify_pins(self.repo, src, self.build, matrix[pins.RECIPE], mirror, matrix)
+            self.assertFalse(stamp.exists())
+            # A damaged write-head must stop the matrix guard
+            # before git am, configure or build. Re-run the real write step.
+            written = stamp.with_name("opus-write-head")
+            self.execute("ninja", "-C", self.build, written.relative_to(self.build))
+            stamp.write_text("0" * 40)
+            error = self.execute("ninja", "-C", self.build, "opus", fail=True)
+            self.assertIn("pre-patch stamp mismatch", error)
+            self.assertFalse(stamp.with_name("opus-patch").exists())
+            self.assertFalse((self.build / "installed").exists())
+            written.unlink()
+            self.execute("ninja", "-C", self.build, "-j4", "mpv")
+            self.assertEqual((self.build / "installed").read_text(), "patched\n")
+            self.assertFalse((prefix / "opus-build/compiled").exists())
+            head = self.execute("git", "-C", checkout, "rev-parse", "HEAD").strip()
+            self.assertNotEqual(head, sha)
+            self.assertEqual(stamp.read_text().strip(), sha)
+            updates.verify_pins(self.repo, src, self.build, matrix[pins.RECIPE], mirror, matrix)
+            snapshot = self.build / "revisions.json"
+
+            def save():
+                return updates.save_snapshot(self.repo, src, snapshot, recipe_commit=matrix[pins.RECIPE],
+                                             build_dir=self.build, mirror_pins=mirror, matrix_pins=matrix)
+
+            self.assertEqual(save(), 0)
+            data = json.loads(snapshot.read_text())
+            self.assertEqual(data["upstream_commits"], matrix)
+            self.assertEqual(data["patched_heads"], {"opus": head})
+            self.assertEqual(len(data["committed_patch_sha256"]["opus"]), 64)
+            snapshot.unlink()
+            stamp.write_text(head)
+            self.execute("bash", stamp.with_name("reset_head.sh"))
+            self.assertEqual(stamp.read_text(), head, "cleanup must not manufacture evidence from the pin")
+            with self.assertRaisesRegex(ValueError, "observed_base_sha=" + head):
+                save()
+            stamp.write_text(sha)
+            unrelated = self.execute("git", "-C", checkout, "commit-tree", "HEAD^{tree}", "-m", "unrelated")
+            self.execute("git", "-C", checkout, "checkout", "--detach", unrelated.strip())
+            with self.assertRaisesRegex(ValueError, "ancestry.*observed_base_sha=" + sha):
+                save()
+            self.assertFalse(snapshot.exists())
 
     def test_branch_moves_between_builds_and_wrong_checkout_cannot_patch(self):
         origin = self.root / "origin"

@@ -506,6 +506,16 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
             def _repl_cs(m: re.Match[str]) -> str:
                 ind = m.group(1)
                 return (
+                    # A pinned checkout may have local git-am commits. Normal
+                    # post-install cleanup must discard worktree changes only.
+                    # Leave the actual write-head evidence intact, even if it is
+                    # missing or wrong. The snapshot must reject that case.
+                    'pin=\\"${git_tag}\\"\n'
+                    'if [[ \\"$pin\\" =~ ^[0-9a-f]{40}$ && -f \\"${stamp_dir}/${_name}-patch\\" '
+                    '&& ! \\"${stamp_dir}/${_name}-download\\" -nt \\"${stamp_dir}/${_name}-patch\\" ]]; then\n'
+                    f'{ind}git -C \\"${{source_dir}}\\" reset --hard -q\n'
+                    f'{ind}exit 0\n'
+                    'fi\n'
                     'upstream_rev=\\"$(git -C \\"${source_dir}\\" rev-parse --verify -q \'@{u}\' 2>/dev/null || git -C \\"${source_dir}\\" rev-parse HEAD)\\"\n'
                     'reset_target=\\"${reset}\\"\n'
                     'if [[ \\"$reset_target\\" == \\"@{u}\\" ]] && ! git -C \\"${source_dir}\\" rev-parse --verify -q \'@{u}\' >/dev/null 2>&1; then\n'
@@ -517,6 +527,13 @@ def patch_packages(pkg_dir: Path, license_mode: str = "gpl") -> None:
 
             cs_new, n = old_re.subn(_repl_cs, cs_txt, count=1)
             assert n == 1, f"Failed to patch reset_head.sh detached-HEAD check in {custom_steps}"
+            # write-head and checkout verification must observe the same
+            # completed update, including on clean parallel Ninja builds.
+            cs_new = re.sub(
+                r'(?m)^([ \t]*)ExternalProject_Add_Step\(\$\{_name\} write-head\n([ \t]*)DEPENDERS patch$',
+                r'\1ExternalProject_Add_Step(${_name} write-head\n\2DEPENDEES update\n\2DEPENDERS patch',
+                cs_new,
+            )
             custom_steps.write_text(cs_new, encoding="utf-8", newline="\n")
             print("[compat] Patched cmake/custom_steps.cmake (detached-HEAD safe reset_head.sh; preserves pinned stamps)")
 

@@ -2093,6 +2093,7 @@ main() {
 set -Eeuo pipefail
 CI_STAGE=arguments
 local -a MIRROR_ARGS=()
+local -a PIN_ARGS=()
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
 unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE
@@ -2410,7 +2411,6 @@ if [[ -n "${CI_MIRROR_PINS:-}" && "$CI_MIRROR_PINS" != '{}' ]]; then
     python3 "$SCRIPT_DIR/verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"
     MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")
 fi
-PIN_ARGS=()
 if [[ -v CI_UPSTREAM_PINS ]]; then
     CI_STAGE=upstream-pins
     PIN_ARGS=(--upstream-pins "${CI_UPSTREAM_PINS:?Missing matrix upstream pins}")
@@ -2587,6 +2587,13 @@ touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
 if (( ${#MIRROR_ARGS[@]} )); then
     python3 "$SCRIPT_DIR/verified_mirrors.py" --prefetch "$BUILD_DIR" "$CI_MIRROR_PINS" 2>&1 | tee "$NINJA_LOG"
+fi
+if (( ${#MIRROR_ARGS[@]} || ${#PIN_ARGS[@]} )); then
+    CI_STAGE=revision-preflight
+    python3 "$SCRIPT_DIR/check_updates.py" --verify-pins "$REPO_DIR" "$SRC_DIR" \
+        --build-dir "$BUILD_DIR" --recipe-commit "$RECIPE_COMMIT" \
+        "${MIRROR_ARGS[@]}" "${PIN_ARGS[@]}" 2>&1 | tee -a "$NINJA_LOG"
+    CI_STAGE=ninja
 fi
 start_build_metrics main
 ninja_line=$((LINENO + 1))

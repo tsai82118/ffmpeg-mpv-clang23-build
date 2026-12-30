@@ -4022,7 +4022,79 @@ ExternalProject_Add(unused
             build = (REPO_ROOT / "scripts/build-ci.sh").read_text(encoding="utf-8")
             self.assertLess(build.index("verified_mirrors.py"), build.index("--pin-matrix"))
             self.assertLess(build.index("--pin-matrix"), build.index("apply_build_limits.py"))
-            self.assertEqual(build.count('"${PIN_ARGS[@]}"'), 2)
+            self.assertEqual(build.count('"${PIN_ARGS[@]}"'), 3)
+            self.assertLess(build.index("--prefetch"), build.index("--verify-pins"))
+            self.assertLess(build.index("--verify-pins"), build.index("start_build_metrics main"))
+
+    def test_mirror_preflight_and_snapshot_diagnose_each_field_without_remote_fallback(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import check_updates as updates
+        import upstream_pins as matrix
+        import verified_mirrors as mirrors
+
+        source = mirrors.MIRRORS["mujs"]
+        sha, other, recipe = "1" * 40, "2" * 40, "3" * 40
+        pins = {"mujs": sha}
+        manifest = {**pins, matrix.RECIPE: recipe}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(updates, "_query_remote_batch", side_effect=AssertionError("remote fallback")), \
+                mock.patch.object(updates, "run_git", return_value=(0, sha, "")) as git:
+            root = Path(tmp)
+            src, build = root / "src", root / "build"
+            cmake = root / "packages/mujs.cmake"
+            cmake.parent.mkdir()
+            text = f"ExternalProject_Add(mujs\n  GIT_REPOSITORY {source.url}\n  GIT_TAG {sha}\n)\n"
+            cmake.write_text(text)
+            stamp = build / "packages/mujs-prefix/src/mujs-stamp/HEAD"
+            stamp.parent.mkdir(parents=True)
+            target = root / "snapshot.json"
+
+            def preflight():
+                updates.verify_pins(root, src, build, recipe, pins, manifest)
+
+            def snapshot():
+                updates.save_snapshot(root, src, target, recipe_commit=recipe, build_dir=build,
+                                      mirror_pins=pins, matrix_pins=manifest)
+
+            with self.assertRaisesRegex(ValueError, "checkout=missing"):
+                preflight()
+            (src / "mujs/.git").mkdir(parents=True)
+            preflight()  # Downloaded, write-head has not run yet.
+            with self.assertRaisesRegex(ValueError, "stamp=missing"):
+                snapshot()
+            git.return_value = (0, other, "")
+            with self.assertRaisesRegex(ValueError, "download.*observed_base_sha=" + other):
+                preflight()
+            stamp.write_text(other)
+            with self.assertRaisesRegex(ValueError, "expected_base_sha=" + sha + " observed_base_sha=" + other):
+                snapshot()  # Run 35 overwrote the pre-patch stamp with the patched HEAD.
+            git.return_value = (0, sha, "")
+            stamp.write_text("invalid-secret")
+            with self.assertRaisesRegex(ValueError, "observed_base_sha=invalid") as exc:
+                snapshot()
+            self.assertNotIn("invalid-secret", str(exc.exception))
+            stamp.write_text(sha)
+            for bad, detail in (
+                (text.replace(source.url, source.origin), f"observed_url={source.origin}"),
+                (text.replace(sha, "HEAD"), "observed_ref=HEAD"),
+                (text.replace(source.url, "https://user:secret@example.org/pkg.git?token=hidden"),
+                 "observed_url=[redacted]"),
+            ):
+                cmake.write_text(bad)
+                for check in (preflight, snapshot):
+                    with self.assertRaisesRegex(ValueError, "verified mirror pin") as exc:
+                        check()
+                    message = str(exc.exception)
+                    self.assertIn(detail, message)
+                    self.assertIn("expected_url=" + source.url, message)
+                    self.assertIn("expected_ref=" + sha, message)
+                    self.assertNotRegex(message, r"secret|hidden")
+            cmake.write_text(text)
+            manifest["mujs"] = other
+            with self.assertRaisesRegex(ValueError, "matrix"):
+                preflight()
+            self.assertFalse(target.exists())
 
     def test_check_updates_remote_ref_resolution_and_outages(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

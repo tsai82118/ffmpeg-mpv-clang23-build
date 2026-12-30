@@ -115,11 +115,19 @@ def apply(repo: Path, packages: dict[str, tuple[str, str]], pins: dict[str, str]
 foreach(_ci_target IN LISTS _ci_targets)
     get_property(_ci_git TARGET ${_ci_target} PROPERTY _EP_GIT_REPOSITORY)
     if(_ci_git)
+        get_property(_ci_steps TARGET ${_ci_target} PROPERTY _EP_STEPS)
+        set(_ci_before_checkout update)
+        set(_ci_stamp "")
+        if("write-head" IN_LIST _ci_steps)
+            list(APPEND _ci_before_checkout write-head)
+            get_property(_ci_stamp_dir TARGET ${_ci_target} PROPERTY _EP_STAMP_DIR)
+            set(_ci_stamp "${_ci_stamp_dir}/HEAD")
+        endif()
         ExternalProject_Add_Step(${_ci_target} ci-checkout
-            DEPENDEES update
+            DEPENDEES ${_ci_before_checkout}
             DEPENDERS patch
             INDEPENDENT TRUE
-            COMMAND bash "@GUARD@" "<SOURCE_DIR>" "${_ci_target}" "${_ci_pin_${_ci_target}}"
+            COMMAND bash "@GUARD@" "<SOURCE_DIR>" "${_ci_target}" "${_ci_pin_${_ci_target}}" "${_ci_stamp}"
         )
     endif()
 endforeach()'''.replace("@GUARD@", guard))

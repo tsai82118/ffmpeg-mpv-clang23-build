@@ -180,6 +180,31 @@ exit 37
         self.assertNotIn("[build-perf] phase=main", result.stdout)
         self.assertNotIn("missing.h", result.stderr)
 
+        # A successful download process is not proof of a checkout. Exercise
+        # the real preflight and outer Actions filter before any compilation.
+        fake_ninja.write_text("#!/bin/bash\nexit 0\n")
+        packages = self.root / "mpv-winbuild-cmake/packages"
+        packages.mkdir(parents=True)
+        (packages / "mujs.cmake").write_text("""ExternalProject_Add(mujs
+    GIT_REPOSITORY https://user:sentinel@example.invalid/lib.git?token=hidden
+    GIT_TAG HEAD
+)
+""")
+        env.update(RECIPE_COMMIT="b" * 40, GITHUB_ACTIONS="true", CI_RETRIES_LEFT="0")
+        result = subprocess.run(
+            [sys.executable, "-B", ROOT / "scripts/build_diagnostics.py", "run", "build",
+             "bash", "-c", driver, "_", script, "--work-dir", self.root,
+             "--ccache-dir", self.root / "cache", "--out-dir", self.root / "out"],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        errors = [line for line in result.stdout.splitlines() if line.startswith("::error ")]
+        self.assertEqual(len(errors), 1, result.stdout)
+        for field in ("revision-preflight", "mujs", "observed_url=[redacted]", "observed_ref=HEAD",
+                      "observed_base_sha=", "checkout=missing", "stamp=missing", "(exit 1)"):
+            self.assertIn(field, errors[0])
+        self.assertNotRegex(result.stdout + result.stderr, r"sentinel|hidden|missing\.h|phase=main")
+
     def test_terminal_link_probe_runs_inside_lock_and_preserves_flags(self):
         script = ROOT / "scripts/build-ci.sh"
         wrapper = self.root / "ld"
