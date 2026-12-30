@@ -135,6 +135,7 @@ ninja() {
 ensure_host_deps() {
     TOP_NINJA_JOBS=2
     HEARTBEAT_INTERVAL=0
+    if [[ -n "${CI_MIRROR_PINS:-}" ]]; then MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS"); fi
 """ + source[start:end] + """
 }
 main "$@"
@@ -149,6 +150,35 @@ main "$@"
         self.assertLess(result.stderr.index("[FIRST ERROR]"), result.stderr.index("pruned"))
         self.assertIn("[build-perf] phase=main", result.stdout)
         self.assertIn("[ccache] phase=main delta", result.stdout)
+
+        # A failed prefetch must preserve both the actual download error and
+        # the fallback status through tee and EXIT without starting mpv.
+        fake_ninja = self.root / "ninja"
+        fake_ninja.write_text("""#!/bin/bash
+set -eu
+[[ "$3" == mujs-download ]]
+stamp=packages/mujs-prefix/src/mujs-stamp
+mkdir -p "$2/$stamp"
+echo "FAILED: $stamp/mujs-download"
+if [[ -z "${GIT_CONFIG_COUNT:-}" || "$GIT_CONFIG_COUNT" == 0 ]]; then
+    echo "fatal: HTTP 504" > "$2/$stamp/mujs-download-err.log"
+    exit 1
+fi
+echo "fatal: HTTP 503" > "$2/$stamp/mujs-download-err.log"
+exit 37
+""")
+        fake_ninja.chmod(0o755)
+        env = dict(self.env, CI_MIRROR_PINS=json.dumps({"mujs": "a" * 40}),
+                   GIT_CONFIG_COUNT="0", PATH=f"{self.root}:{self.env['PATH']}")
+        result = subprocess.run(["bash", "-c", driver, "_", str(script), "--work-dir", str(self.root),
+                                 "--ccache-dir", str(self.root / "cache"), "--out-dir", str(self.root / "out")],
+                                cwd=self.root, env=env, capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertIn("HTTP 504, retrying", result.stdout)
+        self.assertIn("exit_code=37", result.stderr)
+        self.assertIn("mujs-download-err.log:1 fatal: HTTP 503", result.stderr)
+        self.assertNotIn("[build-perf] phase=main", result.stdout)
+        self.assertNotIn("missing.h", result.stderr)
 
     def test_terminal_link_probe_runs_inside_lock_and_preserves_flags(self):
         script = ROOT / "scripts/build-ci.sh"

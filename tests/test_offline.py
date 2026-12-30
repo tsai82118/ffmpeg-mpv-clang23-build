@@ -3772,6 +3772,105 @@ endif
                 self.assertFalse(checked["should_build"])
                 self.assertEqual(checked["error_details"]["mujs"]["error"], "HTTP 504")
 
+    def test_verified_mirror_api_transient_retry_only(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import verified_mirrors as mirrors
+
+        with mock.patch.object(mirrors.time, "sleep") as pause:
+            for exc in (TimeoutError(), mirrors.HTTPError("url", 504, "timeout", {}, None)):
+                with mock.patch.object(mirrors, "_read_api_once", side_effect=[exc, {"ok": True}]) as read:
+                    self.assertEqual(mirrors._read_api("url"), {"ok": True})
+                    self.assertEqual(read.call_count, 2)
+            self.assertEqual(pause.call_count, 2)
+            for exc in (ValueError(), mirrors.HTTPError("url", 403, "denied", {}, None), TimeoutError()):
+                with (mock.patch.object(mirrors, "_read_api_once", side_effect=exc) as read,
+                      self.assertRaises(type(exc))):
+                    mirrors._read_api("url")
+                self.assertEqual(read.call_count, 2 if isinstance(exc, TimeoutError) else 1)
+
+    def test_verified_mirror_selected_when_origin_refs_succeed(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import check_updates as updates
+        import verified_mirrors as mirrors
+
+        source = mirrors.MIRRORS["mujs"]
+        sha = "a" * 40
+        ok = updates.RemoteQueryResult("mujs", "HEAD", "OK", sha[:12], sha)
+        urls = {"mujs": source.origin}
+        with (mock.patch.object(mirrors, "codeberg_head", side_effect=AssertionError("second origin lookup")),
+              mock.patch.object(updates, "query_remote", return_value=ok) as probe):
+            for other in (ok._replace(name="other"), ok._replace(ref="v1"), ok._replace(full_sha=sha[:12]),
+                          ok._replace(status="MISSING_REF"), ok._replace(status="AMBIGUOUS_REF")):
+                self.assertEqual(updates.recover_verified_mirrors([other], urls), {})
+            self.assertEqual(updates.recover_verified_mirrors([ok], {"mujs": source.url}), {})
+            probe.assert_not_called()
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / "check.json"
+                for enabled, mirror, expected in (
+                    (False, ok, {}),
+                    (True, ok, {"mujs": sha}),
+                    (True, ok._replace(full_sha=sha[:-1] + "b"), {}),
+                    (True, ok._replace(status="UNREACHABLE", full_sha=""), {}),
+                ):
+                    probe.reset_mock()
+                    probe.return_value = mirror
+                    with (mock.patch.object(updates, "query_all_upstream", return_value=([ok], urls)),
+                          mock.patch.object(updates, "git_out", return_value="b" * 40)):
+                        rc = updates.ci_check(root, root / "previous", "builder", out, allow_verified_mirrors=enabled)
+                    self.assertEqual(rc, 0)
+                    check = json.loads(out.read_text())
+                    self.assertEqual(check["mirror_pins"], expected)
+                    self.assertEqual(check["upstream_pins"]["mujs"], sha)
+                    if enabled:
+                        probe.assert_called_once_with("mujs", source.url, "HEAD")
+                    else:
+                        probe.assert_not_called()
+
+    def test_verified_mirror_prefetch_retries_only_fresh_transport_failures(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import verified_mirrors as mirrors
+
+        source = mirrors.MIRRORS["mujs"]
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            log = build / "packages/mujs-prefix/src/mujs-stamp/mujs-download-err.log"
+            log.parent.mkdir(parents=True)
+            for message, statuses in (
+                ("", [0]), ("", [1]), ("fatal: reference is not a tree", [1]),
+                ("HTTP 504\nCloning into 'mujs'...\nfatal: reference is not a tree", [1]),
+                ("HTTP 403", [1]), ("error: RPC failed; HTTP 504 curl 22", [1, 0]),
+                ("fatal: unable to access repository: The requested URL returned error: 504", [1, 7]),
+                ("Connection reset by peer", [1, 0]),
+            ):
+                log.write_text("stale HTTP 504")
+                os.utime(log, (100, 100))
+                calls = []
+
+                def fake_run(command, *, env, calls=calls, statuses=statuses, message=message, **kwargs):
+                    self.assertEqual(command, ["ninja", "-C", str(build), "mujs-download"])
+                    if not calls and message:
+                        log.write_text(message)
+                    calls.append(env.copy())
+                    return subprocess.CompletedProcess(command, statuses[len(calls) - 1], b"", b"")
+
+                with (mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="test.existing",
+                                      GIT_CONFIG_VALUE_0="keep", GIT_HTTP_LOW_SPEED_TIME="60"),
+                      mock.patch.object(mirrors.subprocess, "run", side_effect=fake_run)):
+                    self.assertEqual(mirrors.prefetch(build, {"mujs": "a" * 40}), statuses[-1])
+                    self.assertEqual(os.environ["GIT_CONFIG_COUNT"], "1")
+                self.assertEqual(len(calls), len(statuses))
+                self.assertEqual(calls[0]["GIT_CONFIG_COUNT"], "1")
+                self.assertEqual(calls[0]["GIT_HTTP_LOW_SPEED_TIME"], "25")
+                if len(calls) == 2:
+                    self.assertEqual(calls[1]["GIT_CONFIG_COUNT"], "2")
+                    self.assertEqual(calls[1]["GIT_CONFIG_VALUE_0"], "keep")
+                    self.assertEqual(calls[1]["GIT_CONFIG_KEY_1"], f"url.{source.origin}.insteadOf")
+                    self.assertEqual(calls[1]["GIT_CONFIG_VALUE_1"], source.url)
+
     def test_verified_mirror_pin_reaches_build_and_snapshot(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         self.addCleanup(sys.path.pop, 0)
@@ -3832,6 +3931,8 @@ endif
         self.assertIn('verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"', build)
         self.assertIn('MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")', build)
         self.assertIn('MIRROR_ARGS[@]', build)
+        self.assertLess(build.index('--prefetch "$BUILD_DIR" "$CI_MIRROR_PINS"'), build.index("start_build_metrics main"))
+        self.assertIn('if (( ${#MIRROR_ARGS[@]} )); then', build)
 
     def test_matrix_git_pins_dependency_aliases_and_checkout_contract(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

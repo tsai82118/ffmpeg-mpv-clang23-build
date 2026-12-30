@@ -2092,6 +2092,7 @@ archive_stage_zip() {
 main() {
 set -Eeuo pipefail
 CI_STAGE=arguments
+local -a MIRROR_ARGS=()
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
 unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE
@@ -2405,7 +2406,6 @@ if [[ "$WHISPER_CPU_ONLY" -eq 1 ]]; then
     WAVE3_ARGS+=(--whisper-cpu-only)
 fi
 python3 "$REPO_ROOT/overlays/apply_wave3_parity.py" "${WAVE3_ARGS[@]}"
-MIRROR_ARGS=()
 if [[ -n "${CI_MIRROR_PINS:-}" && "$CI_MIRROR_PINS" != '{}' ]]; then
     python3 "$SCRIPT_DIR/verified_mirrors.py" "$REPO_DIR" "$CI_MIRROR_PINS"
     MIRROR_ARGS=(--mirror-pins "$CI_MIRROR_PINS")
@@ -2585,6 +2585,9 @@ log "Building FFmpeg + mpv + dependencies (ninja mpv)"
 start_ci_heartbeat "$BUILD_DIR" "$HEARTBEAT_INTERVAL" "ci:${LICENSE}:${GCC_ARCH}"
 touch "$BUILD_DIR/.build-start-stamp"
 BUILD_START_STAMP="$BUILD_DIR/.build-start-stamp"
+if (( ${#MIRROR_ARGS[@]} )); then
+    python3 "$SCRIPT_DIR/verified_mirrors.py" --prefetch "$BUILD_DIR" "$CI_MIRROR_PINS" 2>&1 | tee "$NINJA_LOG"
+fi
 start_build_metrics main
 ninja_line=$((LINENO + 1))
 if ! ninja -C "$BUILD_DIR" -j "$TOP_NINJA_JOBS" mpv 2>&1 | tee "$NINJA_LOG"; then

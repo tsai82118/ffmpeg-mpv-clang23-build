@@ -415,25 +415,37 @@ def query_all_upstream(repo_dir: Path, ffmpeg_ref: str = "") -> tuple[list[Remot
 def recover_verified_mirrors(
     results: list[RemoteQueryResult], repo_urls: dict[str, str],
 ) -> dict[str, str]:
-    """Only recover failed HEAD transport after all normal retry waves."""
+    """Choose one verified transport per matrix, including after a successful ls-remote."""
     pins = {}
     for i, result in enumerate(results):
         source = verified_mirrors.MIRRORS.get(result.name)
-        if (result.status != "UNREACHABLE" or result.ref != "HEAD" or not source
+        if (result.status not in {"OK", "UNREACHABLE"} or result.ref != "HEAD" or not source
                 or repo_urls.get(result.name) != source.origin):
             continue
-        try:
-            head = verified_mirrors.codeberg_head(source)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            print(f"[mirror] {result.name}: Codeberg API verification failed ({type(exc).__name__})", file=sys.stderr)
-            continue
+        # A small refs query can succeed while the later clone fails.
+        # Use the authoritative SHA already seen by this job. Never resolve a
+        # moving HEAD again independently on the two build runners.
+        if result.status == "OK":
+            head = result.full_sha
+            if not upstream_pins.SHA.fullmatch(head) or result.sha != head[:12]:
+                continue
+            authority = "origin Git HEAD"
+        else:
+            try:
+                head = verified_mirrors.codeberg_head(source)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                print(f"[mirror] {result.name}: Codeberg API verification failed ({type(exc).__name__})", file=sys.stderr)
+                continue
+            authority = "Codeberg API"
         mirror = query_remote(result.name, source.url, "HEAD")
         if mirror.status != "OK" or mirror.full_sha != head:
+            action = "keeping pinned origin" if result.status == "OK" else "verification incomplete"
             print(f"[mirror] {result.name}: refusing mirror HEAD {mirror.full_sha or mirror.status}, "
-                  f"Codeberg HEAD is {head}", file=sys.stderr)
+                  f"{authority} is {head}, {action}", file=sys.stderr)
             continue
-        print(f"[mirror] {result.name}: verified {source.url} @ {head} against Codeberg API", file=sys.stderr)
-        results[i] = mirror
+        print(f"[mirror] {result.name}: verified {source.url} @ {head} against {authority}", file=sys.stderr)
+        if result.status == "UNREACHABLE":
+            results[i] = mirror
         pins[result.name] = head
     return pins
 

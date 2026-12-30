@@ -8,9 +8,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "overlays")]
@@ -19,6 +23,7 @@ import apply_build_limits as limits
 import build_metrics as metrics
 import check_updates as updates
 import upstream_pins as pins
+import verified_mirrors as mirrors
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("cmake") and shutil.which("ninja"),
@@ -51,6 +56,62 @@ add_subdirectory(packages)
 
     def configure(self):
         self.execute("cmake", "-G", "Ninja", "-S", self.repo, "-B", self.build)
+
+    def test_verified_download_survives_http_504_on_either_endpoint(self):
+        requests = []
+
+        class Unavailable(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(504)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Unavailable)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        down = f"http://127.0.0.1:{server.server_port}/mujs.git"
+        origin = self.root / "upstream"
+        self.execute("git", "init", "-q", "--object-format=sha1", "-b", "main", origin)
+        self.execute("git", "-C", origin, "commit", "--allow-empty", "-qm", "verified")
+        sha = self.execute("git", "-C", origin, "rev-parse", "HEAD").strip()
+        self.execute("git", "-C", origin, "commit", "--allow-empty", "-qm", "newer")
+        self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", GIT_CONFIG_COUNT="0")
+        for side, expected_requests in (("origin", False), ("mirror", True)):
+            self.build = self.root / side
+            requests.clear()
+            source = SimpleNamespace(origin=down if side == "origin" else origin.as_uri(),
+                                     url=down if side == "mirror" else origin.as_uri())
+            (self.packages / "CMakeLists.txt").write_text(
+                "set_property(DIRECTORY PROPERTY EP_STEP_TARGETS download)\ninclude(mujs.cmake)\n")
+            (self.packages / "mujs.cmake").write_text(f"""
+ExternalProject_Add(mujs
+    GIT_REPOSITORY {source.origin}
+    UPDATE_COMMAND ""
+    LOG_DOWNLOAD 1
+    PATCH_COMMAND ${{CMAKE_COMMAND}} -E touch <SOURCE_DIR>/patched
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ""
+    INSTALL_COMMAND ""
+)
+""")
+            with (mock.patch.dict(mirrors.MIRRORS, mujs=source), mock.patch.dict(os.environ, self.env, clear=True)):
+                mirrors.apply_pins(self.repo, {"mujs": sha})
+                self.configure()
+                self.assertEqual(mirrors.prefetch(self.build, {"mujs": sha}), 0)
+            path = self.build / "packages/mujs-prefix/src/mujs"
+            self.assertEqual(bool(requests), expected_requests)
+            self.assertEqual(self.execute("git", "-C", path, "rev-parse", "HEAD").strip(), sha)
+            self.assertFalse((path / "patched").exists())
+            requests.clear()
+            self.execute("ninja", "-C", self.build, "mujs")
+            self.assertTrue((path / "patched").exists())
+            self.assertFalse(requests, "the main build must reuse the successful download stamp")
 
     def test_branch_moves_between_builds_and_wrong_checkout_cannot_patch(self):
         origin = self.root / "origin"

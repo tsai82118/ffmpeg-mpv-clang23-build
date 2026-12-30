@@ -180,7 +180,8 @@ Daily workflow 在排程與手動執行時都預設依根目錄 `toolchain.lock.
 - 每日建置由 `check-updates` 一次解析啟用的 Git 套件與配方完整 SHA。矩陣使用同一份 `upstream_pins`，經核准的備援鏡像仍須通過原本的驗證。可搜尋 `[upstream-pins]` 查看鎖定數量。每個 Git 套件下載後、套用補丁前都會核對 checkout，封裝時只接受實際取得的本機版本。發布前仍比對架構與 ZIP 內容，並再次與矩陣的版本清單核對。未指定矩陣清單的本機建置沿用原有方式。
 - 若發布因版本快照、ZIP、建置報告、SHA256SUMS、checkout、上傳清單或標籤比對失敗而停止，請在 Annotations 或 Job Summary 查看 `Release blocked`。跨架構版本不一致時會依顯示的架構順序列出差異套件和對應的提交或補丁雜湊。摘要經過濾且限制長度，詳細差異保留在該步驟的 console，不另存診斷 artifact。
 - 在 Actions 的 Annotations 查看上游檢查、配方下載、shader 預備、映像下載與建置容器的最終失敗原因。上游檢查會列出失敗套件、狀態、來源、ref 和可辨識的 HTTP 錯誤。重試成功不會新增錯誤註記。GitHub Runner 仍可能另列退出碼。
-- 上游 Git 查詢最多執行四輪。只有允許清單中的 Codeberg 套件（目前為 `mujs`）在查詢 `HEAD` 持續無法連線時，Daily Build 才會透過 Codeberg API 查詢預設分支，並比對 Artifex GitHub 鏡像的完整提交 SHA。兩者相同才會在兩個架構使用該鏡像並鎖定該 SHA，打包前再核對套用補丁前的本機版本。API 無法確認、版本不符或 ref 有誤都會停止建置。搜尋 `[mirror]` 可查看核對結果。
+- 上游 Git 查詢最多執行四輪。對允許清單中的 Codeberg 套件（目前為 `mujs`），即使查詢 `HEAD` 成功，Daily Build 也會核對 Artifex GitHub 鏡像。兩邊完整 SHA 相同才優先使用鏡像。若鏡像無法核對，保留已確認的原站版本。若原站 Git 持續無法連線，則須由 Codeberg API 確認預設分支，再與鏡像比對。API 遇到暫時性連線錯誤會重試一次，仍無法核實版本或 ref 有誤時停止建置。
+- 兩個架構共用相同的版本和鏡像選擇。已驗證的鏡像套件會先執行 Ninja 的下載步驟，主建置沿用其完成紀錄。若鏡像下載出現 HTTP 504 等暫時性傳輸錯誤，僅該下載步驟改從原站重試一次，保留指定 SHA。套用補丁前、打包和發布時仍須核對版本。搜尋 `[mirror]` 可查看來源與重試結果。
 - 在 Actions 的建置步驟搜尋 `[ci-failure]`，可查看失敗階段、`build-ci.sh` 行號和退出碼。`[FIRST ERROR]` 標出第一個可辨識的錯誤及前後各 30 行。失敗套件最多列出 8 份日誌，每份保留最後 100 行。找不到明確錯誤時可從 `Tail of` 追查。
 - `[resources]` 列出失敗時的 RAM、swap、磁碟與 cgroup OOM 累計數。計數不代表本次一定發生 OOM。容器若被直接終止而無法執行 EXIT，會改列 runner 端的資源快照。
 - `[retry]` 記錄首次失敗與重試結果。Make 以相同 ID 配對，失敗時最多印出最近 40 筆事件。成功建置不掃描套件日誌，暫存追蹤檔會在離開時清除。
