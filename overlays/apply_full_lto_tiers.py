@@ -62,7 +62,7 @@ PACKAGE_ALIASES = {
 GPL_FORBIDDEN = {"fdk-aac", "fdk-xhe-aac", "libfdk-aac", "libfdk-xhe-aac", "mpeghdec"}
 RE_CMD_TARGET = re.compile(
     r"((?:CONFIGURE_COMMAND|BUILD_COMMAND|INSTALL_COMMAND|COMMAND|CI_INSTALL_LOCK_HELD=1)[ \t]+)"
-    r"(?:env CI_(?:THINLTO_TARGET=(?:ffmpeg|mpv)|PROFILE_PACKAGE=[a-z0-9.+-]+)[ \t]+)?"
+    r"(?:env CI_(?:THINLTO_TARGET=(?:ffmpeg|mpv)|CONFIGURE_TARGET=ffmpeg|PROFILE_PACKAGE=[a-z0-9.+-]+)[ \t]+)?"
     r"(?!env\b|\"\"|''|\$\{CMAKE_COMMAND\}[ \t]+-E[ \t]+(?:echo|touch|make_directory|remove|copy|create_symlink|rename))"
     r"(\$\{EXEC\}|\$\{MAKE\}|\$\{NINJA\}|ninja\b|make\b|cmake\b|meson\b|cargo(?:-cbuild|-cinstall)?\b|python3\b)"
 )

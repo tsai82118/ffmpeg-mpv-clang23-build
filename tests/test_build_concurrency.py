@@ -303,6 +303,46 @@ fi
             else:
                 self.assertNotIn("[thinlto]", run.stdout)
 
+    def test_terminal_ffmpeg_four_job_export_gating(self):
+        script = ROOT / "scripts/build-ci.sh"
+        source = script.read_text()
+        start = source.index('THINLTO_JOBS="${USER_LTO_JOBS_OVERRIDE')
+        end = source.index("export CI_TERMINAL_FFMPEG_LINK_MAX", start) + len("export CI_TERMINAL_FFMPEG_LINK_MAX")
+        body = """
+source "$1"
+shift
+parse_args "$@"
+CI_THINLTO_HELPER=""
+AUTO_THINLTO_JOBS=2
+AUTO_TERMINAL_THINLTO_JOBS=3
+AUTO_TERMINAL_FFMPEG_THINLTO_JOBS="${FAKE_FF_MAX:-4}"
+SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-2}"
+AUTO_JOB_BUDGET="${FAKE_BUDGET:-4}"
+""" + source[start:end] + """
+echo "ff_limit=$TERMINAL_FFMPEG_THINLTO_JOBS env=${CI_TERMINAL_FFMPEG_LINK_MAX:-off}"
+"""
+        cases = [
+            ([], {}, "ff_limit=4 env=4"),
+            (["--jobs", "2"], {}, "ff_limit=3 env=off"),
+            (["--top-jobs", "2"], {}, "ff_limit=3 env=off"),
+            (["--lto-jobs", "2"], {}, "ff_limit=2 env=off"),
+            (["--cargo-jobs", "2"], {}, "ff_limit=3 env=off"),
+            ([], {"CARGO_BUILD_JOBS": "2"}, "ff_limit=3 env=off"),
+            (["--no-fast-opt"], {}, "ff_limit=2 env=off"),
+            ([], {"SERIALIZE_LLD_LINKS": "0"}, "ff_limit=2 env=off"),
+            ([], {"FAKE_BUDGET": "3"}, "ff_limit=3 env=off"),
+            ([], {"FAKE_FF_MAX": "3"}, "ff_limit=3 env=off"),
+        ]
+        for args, extra, expected in cases:
+            with self.subTest(args=args, extra=extra):
+                env = dict(self.env, **extra)
+                if "CARGO_BUILD_JOBS" in extra:
+                    env["USER_CARGO_JOBS_ENV"] = extra["CARGO_BUILD_JOBS"]
+                run = subprocess.run(["bash", "-eu", "-c", body, "_", str(script), *args], check=False, cwd=self.root,
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn(expected, run.stdout)
+
     def test_cpu_heartbeat_interval_and_phase_reset(self):
         body = """
 source "$1"

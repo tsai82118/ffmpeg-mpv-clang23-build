@@ -101,7 +101,7 @@ class TerminalBuildTests(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def test_live_resource_gates_and_unsupported_commands(self):
-        vm = terminal.vm
+        vm = terminal.thin.vm
         ram = {"eff_ram_gb": 15.61, "avail_ram_gb": 14, "cgroup_ram_gb": None, "cgroup_swap_gb": 6}
         swap = self.root / "memory.swap.current"
         events = self.root / "memory.events"
@@ -308,6 +308,215 @@ finish_build_metrics "$2"
         self.assertEqual(fixed.returncode, 37, fixed.stderr)
         self.assertEqual(fixed.stdout, "input.o --guard-cf profile.a --thinlto-jobs=2\n")
         self.assertIn("link mpv 2 fixed", self.trace.read_text())
+
+    def test_four_job_peer_lease_no_deadlock_and_circuit_breaker(self):
+        cg = self.root / "cg"
+        cg.mkdir()
+        (cg / "cpu.max").write_text("max 100000\n")
+        (cg / "cpu.stat").write_text("usage_usec 1000000\nnr_throttled 0\nthrottled_usec 0\n")
+        (cg / "memory.max").write_text("max\n")
+        (cg / "memory.high").write_text(str(15 * 2**30) + "\n")
+        (cg / "memory.current").write_text(str(2 * 2**30) + "\n")
+        (cg / "memory.swap.max").write_text(str(6 * 2**30) + "\n")
+        (cg / "memory.swap.current").write_text("0\n")
+        (cg / "memory.events").write_text("oom 0\noom_kill 0\n")
+        (self.root / "peer_gate").write_text("")
+
+        mock_ld = self.root / "mock-ld4"
+        mock_ld.write_text(textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import os, sys, time
+            from pathlib import Path
+            with open("ld.args", "a") as f:
+                f.write(" ".join(sys.argv[1:]) + "\\n")
+            if os.environ.get("CHECK_PEER_HELD") == "1":
+                Path("link_started").touch()
+                time.sleep(0.25)
+            rc = int(os.environ.get("FAKE_RC", "0"))
+            if os.environ.get("SIM_OOM_AFTER") == "1":
+                Path(os.environ["SIM_CG_EVENTS"]).write_text("oom 1\\noom_kill 0\\n")
+            sys.exit(rc)
+        """))
+        mock_ld.chmod(0o755)
+
+        driver = self.root / "drv4.py"
+        driver.write_text(textwrap.dedent(f"""\
+            import os, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(ROOT / 'scripts')!r})
+            import terminal_build as build
+            import terminal_thinlto as thin
+            cg = Path(os.environ["FAKE_CG"])
+            ram = {{"eff_ram_gb": 15.61, "avail_ram_gb": 14.0, "cgroup_ram_gb": None, "cgroup_swap_gb": 6.0}}
+            thin.vm.detect_memory = lambda: ram
+            thin.vm._meminfo_bytes = lambda k: 14 * 2**30 if k == "MemAvailable" else 6 * 2**30
+            thin.vm.detect_cpus = lambda: (4, 4, 4.0, 4)
+            sys.exit(build.link("ffmpeg", sys.argv[2], sys.argv[3:], cgroup=cg))
+        """))
+        env4 = dict(self.env, CI_TERMINAL_FFMPEG_LINK_MAX="4", FAKE_CG=str(cg),
+                    SIM_CG_EVENTS=str(cg / "memory.events"))
+        ld_cmd = [sys.executable, "-B", str(driver), "link", self.env["CI_LLD_LOCK_FILE"],
+                  str(mock_ld), "a.o", "--thinlto-jobs=2"]
+
+        # 1) No peer active -> 4 jobs, holds .peers exclusive until link exits.
+        with subprocess.Popen(ld_cmd, cwd=self.root, env=dict(env4, CHECK_PEER_HELD="1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            for _ in range(100):
+                if (self.root / "link_started").exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue((self.root / "link_started").exists())
+            peer_file = Path(self.env["CI_BUILD_BUDGET_LOCK"] + ".peers")
+            with peer_file.open("a") as pfd, self.assertRaises(BlockingIOError):
+                fcntl.flock(pfd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Spawn a concurrent ordinary package launcher; it must wait until the 4-job link ends.
+            t0 = time.monotonic()
+            with subprocess.Popen([str(self.launcher), "echo", "peer-done"], cwd=self.root,
+                                  env=dict(self.env, CI_THINLTO_TARGET=""), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as peer_proc:
+                _, proc_err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, proc_err)
+                peer_out, peer_err = peer_proc.communicate(timeout=10)
+                self.assertEqual(peer_proc.returncode, 0, peer_err)
+        self.assertEqual(peer_out, "peer-done\n")
+        self.assertGreater(time.monotonic() - t0, 0.15)
+        self.assertIn("--thinlto-jobs=4", (self.root / "ld.args").read_text().splitlines()[-1])
+        self.assertIn("linkres ffmpeg 2 4 available v2 4 max", self.trace.read_text())
+
+        # 2) Peer ALREADY holds .peers -> immediate 3 busy fallback, no wait or deadlock.
+        with peer_file.open("a") as pfd:
+            fcntl.flock(pfd, fcntl.LOCK_SH)
+            t1 = time.monotonic()
+            res_busy = subprocess.run(ld_cmd, check=False, cwd=self.root, env=env4, capture_output=True, text=True, timeout=5)
+            self.assertEqual(res_busy.returncode, 0, res_busy.stderr)
+            self.assertLess(time.monotonic() - t1, 2.0)
+        self.assertIn("--thinlto-jobs=3", (self.root / "ld.args").read_text().splitlines()[-1])
+        self.assertIn("ffmpeg 3 busy", self.trace.read_text())
+
+        # 3) Parent FFmpeg build holding LOCK_SH on budget lock (NOT .peers) -> zero self-deadlock, 4 jobs.
+        with self.trace.open("a") as bfd:
+            fcntl.flock(bfd, fcntl.LOCK_SH)
+            res_parent = subprocess.run(ld_cmd, check=False, cwd=self.root, env=env4, capture_output=True, text=True, timeout=5)
+            self.assertEqual(res_parent.returncode, 0, res_parent.stderr)
+        self.assertIn("--thinlto-jobs=4", (self.root / "ld.args").read_text().splitlines()[-1])
+
+        # 4) Ordinary linker failure (rc=37, healthy resources) does NOT trip circuit breaker.
+        res_ord = subprocess.run(ld_cmd, check=False, cwd=self.root, env=dict(env4, FAKE_RC="37"),
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_ord.returncode, 37)
+        self.assertFalse(Path(f"{self.trace}.no4").exists())
+        res_after_ord = subprocess.run(ld_cmd, check=False, cwd=self.root, env=env4,
+                                       capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_after_ord.returncode, 0)
+        self.assertIn("--thinlto-jobs=4", (self.root / "ld.args").read_text().splitlines()[-1])
+
+        # 5) Resource failure (oom delta > 0 with rc=137) trips .no4 -> next link forced to 3 cooldown.
+        res_oom = subprocess.run(ld_cmd, check=False, cwd=self.root, env=dict(env4, FAKE_RC="137", SIM_OOM_AFTER="1"),
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_oom.returncode, 137)
+        self.assertTrue(Path(f"{self.trace}.no4").exists())
+        (cg / "memory.events").write_text("oom 0\noom_kill 0\n")
+        res_cool = subprocess.run(ld_cmd, check=False, cwd=self.root, env=env4, capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_cool.returncode, 0)
+        self.assertIn("--thinlto-jobs=3", (self.root / "ld.args").read_text().splitlines()[-1])
+        self.assertIn("ffmpeg 3 cooldown", self.trace.read_text())
+
+        # 6) Diagnostic failure (unreadable/corrupt cgroup) degrades to n/a without masking rc.
+        bad_cg = self.root / "missing_cg"
+        res_diag = subprocess.run(ld_cmd, check=False, cwd=self.root, env=dict(env4, FAKE_CG=str(bad_cg), FAKE_RC="29"),
+                                  capture_output=True, text=True, timeout=5)
+        self.assertEqual(res_diag.returncode, 29)
+        self.assertIn("linkres ffmpeg 2 3 ", self.trace.read_text())
+
+        # 7) FFmpeg object pass remains capped at -j3 even when CI_TERMINAL_FFMPEG_LINK_MAX=4.
+        fake_obj = self.root / "obj4.py"
+        fake_obj.write_text(textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(ROOT / 'scripts')!r})
+            import terminal_build as build
+            build.compile_limit = lambda argv: (3, 'available')
+            sys.exit(build.build('ffmpeg', sys.argv[2:]))
+        """))
+        (self.root / "Makefile").write_text(
+            "FF_STATIC_DEP_LIBS := obj.a\nall: obj.a\n\t@echo main $(MAKEFLAGS) >> obj.phases\n"
+            "obj.a:\n\t@echo pre $(MAKEFLAGS) >> obj.phases; touch obj.a\n"
+        )
+        res_obj = self.invoke(*self.command, CI_TERMINAL_DRIVER=str(fake_obj), CI_TERMINAL_FFMPEG_LINK_MAX="4")
+        self.assertEqual(res_obj.returncode, 0, res_obj.stderr)
+        obj_phases = (self.root / "obj.phases").read_text().splitlines()
+        self.assertIn("-j3", obj_phases[0])
+        self.assertNotIn("-j4", obj_phases[0])
+        self.assertIn("-j2", obj_phases[1])
+
+    def test_ffmpeg_configure_independent_timing_and_counters(self):
+        llvm = self.root / "toolchain/llvm"
+        llvm.mkdir(parents=True)
+        cc_tmpl = llvm / "llvm-compiler.in"
+        cc_tmpl.write_text('#!/bin/bash\nPROG="$PWD/cfg-cc"\n$CCACHE "$PROG" "$@"\n')
+        ld_tmpl = self.root / "cfg-ld"
+        ld_tmpl.write_text('#!/bin/bash\nPROG="$PWD/cfg-ld-bin"\n"$PROG" "$@"\n')
+        ld_tmpl.chmod(0o755)
+        cfg_cc = self.root / "cfg-cc"
+        cfg_cc.write_text('#!/bin/bash\n[ "${CONF:-0}" = "1" ] || exit 91\nsleep 0.01\nexit 0\n')
+        cfg_cc.chmod(0o755)
+        cfg_ld = self.root / "cfg-ld-bin"
+        cfg_ld.write_text('#!/bin/bash\n[ "${CONF:-0}" = "1" ] || exit 92\nexit 0\n')
+        cfg_ld.chmod(0o755)
+        setup = (
+            'source "$1"; REPO_DIR=$PWD; THINLTO_CACHE_DIR="$PWD"; '
+            'LLD_LINK_LOCK_FILE="$CI_LLD_LOCK_FILE"; '
+            'patch_llvm_compiler_template; patch_llvm_compiler_template; '
+            'rewrite_llvm_ld_wrapper cfg-ld template; rewrite_llvm_ld_wrapper cfg-ld wrapper'
+        )
+        self.invoke("bash", "-euc", setup, "_", str(self.script)).check_returncode()
+
+        mini_cfg = self.root / "mini_configure"
+        mini_cfg.write_text(textwrap.dedent("""\
+            #!/bin/bash
+            set -e
+            echo "argv=$*"
+            echo "stderr-check" >&2
+            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe1.c
+            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe2.c
+            CONF=1 bash "$PWD/cfg-ld" probe.o --thinlto-jobs=2 -o probe.exe
+            exit "${CFG_RC:-0}"
+        """))
+        mini_cfg.chmod(0o755)
+
+        cfg_env = dict(self.env, CI_THINLTO_TARGET="", CI_CONFIGURE_TARGET="ffmpeg",
+                       CI_TERMINAL_FFMPEG_LINK_MAX="4")
+        res = subprocess.run([str(self.launcher), "bash", str(mini_cfg), "--enable-test"],
+                             check=False, cwd=self.root, env=cfg_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("argv=--enable-test", res.stdout)
+        self.assertIn("stderr-check", res.stderr)
+        lines = self.trace.read_text().splitlines()
+        # No final-link or clang-c lines emitted for CONF=1 configure probes.
+        self.assertFalse(any(line.startswith(("link ", "linkres ", "cc ", "ffmpeg ")) for line in lines), lines)
+        cfg_lines = [line for line in lines if line.startswith("configure ffmpeg ")]
+        self.assertEqual(len(cfg_lines), 1, lines)
+        match = metrics.CONFIGURE.fullmatch(cfg_lines[0])
+        self.assertIsNotNone(match, cfg_lines[0])
+        self.assertGreater(float(match[2]), 0)
+        self.assertEqual(match[7], "2")
+        self.assertEqual(match[8], "1")
+        self.assertEqual(match[15], "0")
+
+        # Peer holding budget lock -> peer_overlap=yes, and failing configure preserves exact rc.
+        with self.trace.open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            failed = subprocess.run([str(self.launcher), "bash", str(mini_cfg)],
+                                    check=False, cwd=self.root, env=dict(cfg_env, CFG_RC="42"),
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(failed.returncode, 42)
+        cfg_lines = [line for line in self.trace.read_text().splitlines() if line.startswith("configure ffmpeg ")]
+        self.assertEqual(len(cfg_lines), 2)
+        match2 = metrics.CONFIGURE.fullmatch(cfg_lines[1])
+        self.assertIsNotNone(match2, cfg_lines[1])
+        self.assertEqual(match2[6], "yes")
+        self.assertEqual(match2[15], "42")
+        # Per-invocation temporary counter/statslog files are cleaned up.
+        self.assertEqual(list(self.root.glob("trace.ffmpeg-cfg.*")), [])
 
 
 if __name__ == "__main__":

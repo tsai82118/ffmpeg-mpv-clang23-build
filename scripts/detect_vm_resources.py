@@ -186,6 +186,14 @@ def terminal_thinlto_jobs(base: int, cpus: int, ram_gb: float, available_gb: flo
     return base
 
 
+def terminal_ffmpeg_thinlto_jobs(base: int, cpus: int, ram_gb: float, available_gb: float, swap_gb: float) -> int:
+    """Allow an eligible serialized FFmpeg main final link to borrow up to 4 jobs when headroom is wide."""
+    if (base == 2 and cpus >= 4 and ram_gb >= 14.5 and available_gb >= 12.0
+            and (ram_gb >= 16.0 or swap_gb >= 4.0)):
+        return 4
+    return terminal_thinlto_jobs(base, cpus, ram_gb, available_gb, swap_gb)
+
+
 def compute_profile(
     eff_cpus: int,
     eff_ram_gb: float,
@@ -292,6 +300,8 @@ def compute_profile(
         "THINLTO_JOBS": thinlto_jobs,
         "TERMINAL_THINLTO_JOBS": terminal_thinlto_jobs(
             thinlto_jobs, budget, eff_ram_gb, avail_ram_gb, swap_gb),
+        "TERMINAL_FFMPEG_THINLTO_JOBS": terminal_ffmpeg_thinlto_jobs(
+            thinlto_jobs, budget, eff_ram_gb, avail_ram_gb, swap_gb),
         "LLD_LTO_ALL_THREADS": "OFF",
         "CARGO_BUILD_JOBS": cargo_build_jobs,
         "CARGO_CODEGEN_UNITS": cargo_codegen_units,
@@ -374,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         for key in (
             "AUTO_VM_TIER", "AUTO_EFF_CPUS", "AUTO_EFF_RAM_GB", "AUTO_DISK_FREE_GB", "AUTO_TOP_NINJA_JOBS",
             "AUTO_JOB_BUDGET", "AUTO_AVAIL_RAM_GB", "AUTO_TERMINAL_THINLTO_JOBS",
+            "AUTO_TERMINAL_FFMPEG_THINLTO_JOBS",
             "AUTO_SUB_MAKEJOBS", "AUTO_THINLTO_JOBS", "AUTO_LLD_LTO_ALL_THREADS", "AUTO_CARGO_BUILD_JOBS",
             "AUTO_CARGO_CODEGEN_UNITS", "AUTO_RUST_LTO", "AUTO_LLVM_PARALLEL_LINK_JOBS", "AUTO_USE_MIMALLOC",
             "AUTO_MIMALLOC_PURGE_DELAY", "AUTO_CCACHE_MAXSIZE", "AUTO_AUTO_PRUNE_BUILD", "AUTO_FULL_LTO_TIER",

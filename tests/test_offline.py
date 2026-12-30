@@ -627,10 +627,15 @@ gh() {
         self.assertEqual(clean_gha["AUTO_SUB_MAKEJOBS"], 2)
         self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_TERMINAL_THINLTO_JOBS"], 3)
+        self.assertEqual(clean_gha["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], 4)
+        for avail_gb, expected_ff in ((12.0, 4), (11.9, 3), (10.0, 3), (9.9, 2)):
+            p = vm.compute_profile(4, 15.61, avail_gb, 6.0, 140.0)
+            self.assertEqual(p["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], expected_ff)
         for cpus, ram, avail, swap in ((3, 15.61, 14, 6), (4, 15.61, 9.9, 6), (4, 15.61, 14, 0),
                                        (4, 14, 12, 8), (2, 16, 11, 6), (8, 24, 16, 0), (16, 52, 50, 0)):
             p = vm.compute_profile(cpus, ram, avail, swap, 100)
             self.assertEqual(p["AUTO_TERMINAL_THINLTO_JOBS"], p["AUTO_THINLTO_JOBS"])
+            self.assertEqual(p["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], p["AUTO_THINLTO_JOBS"])
         self.assertEqual(clean_gha["AUTO_CARGO_BUILD_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_FULL_LTO_TIER"], "0")
         busy_wsl = vm.compute_profile(8, 32.0, 7.0, 0.0, 140.0)
@@ -807,6 +812,235 @@ gh() {
             self.assertEqual(trace.read_text().splitlines(),
                              ["ffmpeg 3 available", "mpv 3 available", "ffmpeg 2 unknown"])
 
+    def test_terminal_ffmpeg_four_job_policy_and_separation(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        link = load_script_module(REPO_ROOT / "scripts/terminal_thinlto.py", "test_terminal_thinlto_p1")
+
+        def make_v2(root: Path, *, cpu_max: str = "max 100000", mem_max: str = "max", mem_high: str = "max",
+                    mem_cur: str = str(2 * 2**30), swap_max: str = str(6 * 2**30), swap_cur: str = "0",
+                    events: str = "oom 0\noom_kill 0\n") -> None:
+            (root / "cpu.max").write_text(cpu_max)
+            (root / "cpu.stat").write_text("usage_usec 5000000\nnr_throttled 1\nthrottled_usec 2500\n")
+            (root / "memory.max").write_text(mem_max)
+            (root / "memory.high").write_text(mem_high)
+            (root / "memory.current").write_text(mem_cur)
+            (root / "memory.swap.max").write_text(swap_max)
+            (root / "memory.swap.current").write_text(swap_cur)
+            (root / "memory.events").write_text(events)
+
+        def make_v1(root: Path, *, quota: str = "-1", period: str = "100000", failcnt: str = "0",
+                    limit: str = str(16 * 2**30), usage: str = str(2 * 2**30),
+                    memsw_usage: str | None = None, memsw_limit: str | None = None) -> None:
+            (root / "cpu").mkdir(exist_ok=True)
+            (root / "cpuacct").mkdir(exist_ok=True)
+            (root / "memory").mkdir(exist_ok=True)
+            (root / "cpu/cpu.cfs_quota_us").write_text(quota)
+            (root / "cpu/cpu.cfs_period_us").write_text(period)
+            (root / "cpu/cpu.stat").write_text("nr_throttled 2\nthrottled_time 5000000\n")
+            (root / "cpuacct/cpuacct.usage").write_text("9000000000\n")
+            (root / "memory/memory.failcnt").write_text(failcnt)
+            (root / "memory/memory.limit_in_bytes").write_text(limit)
+            (root / "memory/memory.usage_in_bytes").write_text(usage)
+            if memsw_usage is not None:
+                (root / "memory/memory.memsw.usage_in_bytes").write_text(memsw_usage)
+            if memsw_limit is not None:
+                (root / "memory/memory.memsw.limit_in_bytes").write_text(memsw_limit)
+
+        ram = {"eff_ram_gb": 15.61, "avail_ram_gb": 14.0, "cgroup_ram_gb": None, "cgroup_swap_gb": 6.0}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(link.vm, "detect_memory", return_value=ram), \
+                mock.patch.object(link.vm, "_meminfo_bytes", side_effect=lambda k: 14 * 2**30 if k == "MemAvailable" else 6 * 2**30), \
+                mock.patch.object(link.vm, "detect_cpus", return_value=(4, 4, 4.0, 4)):
+            v2 = Path(tmp) / "v2"
+            v2.mkdir()
+            make_v2(v2)
+            # Eligible FFmpeg main final link borrows 4 jobs.
+            jobs, reason, snap = link.link_limit(
+                "ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2
+            )
+            self.assertEqual((jobs, reason), (4, "available"))
+            self.assertEqual(snap["cgroup_mode"], "v2")
+            self.assertTrue(snap["strict_accounting_ok"])
+            # Compile policy is strictly capped at 3 even on abundant resources.
+            self.assertEqual(link.compile_resource_limit(v2), (3, "available"))
+            with mock.patch.dict(os.environ, {"CI_TERMINAL_FFMPEG_LINK_MAX": "4"}):
+                self.assertEqual(link.compile_resource_limit(v2), (3, "available"))
+
+            # Non-eligible targets/phases/PGO/missing lock stay <= 3.
+            for kwargs in (
+                {"target": "mpv", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "pgo-gen", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 3, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": ""},
+                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b", "pgo_active": True},
+            ):
+                self.assertEqual(link.link_limit(cgroup=v2, **kwargs)[:2], (3, "available"))
+
+            # Cooldown & busy fallbacks stay at 3.
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b",
+                                cgroup=v2, four_disabled=True)[:2],
+                (3, "cooldown"),
+            )
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b",
+                                cgroup=v2, peer_busy=True)[:2],
+                (3, "busy"),
+            )
+
+            # Tight memory.high (11 GiB free) -> 3 limited; very tight (7 GiB free) -> 2 limited.
+            make_v2(v2, mem_high=str(13 * 2**30), mem_cur=str(2 * 2**30))
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (3, "limited"),
+            )
+            make_v2(v2, mem_high=str(9 * 2**30), mem_cur=str(2 * 2**30))
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (2, "limited"),
+            )
+
+            # CPU quota 3.5 -> 3 limited for link, 2 limited for compile.
+            make_v2(v2, cpu_max="350000 100000")
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (2, "limited"),
+            )
+            make_v2(v2, cpu_max="399999 100000")
+            self.assertEqual(link.compile_resource_limit(v2), (2, "limited"))
+
+            # Missing cpu.max -> accounting fallback for 4-job link, unknown for compile.
+            (v2 / "cpu.max").unlink()
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (3, "accounting"),
+            )
+            self.assertEqual(link.compile_resource_limit(v2), (2, "unknown"))
+
+            # Swap and OOM fall back to 2.
+            make_v2(v2, swap_cur="4096")
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (2, "swap"),
+            )
+            make_v2(v2, events="oom 1\noom_kill 0\n")
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (2, "oom"),
+            )
+
+            # Available RAM 11 GiB -> 3 limited for link; 9 GiB -> 2 limited.
+            make_v2(v2)
+            ram["avail_ram_gb"] = 11.0
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                (3, "limited"),
+            )
+            ram["avail_ram_gb"] = 14.0
+
+            # cgroup v1 healthy / failcnt / swap / missing limit.
+            v1 = Path(tmp) / "v1"
+            v1.mkdir()
+            make_v1(v1, memsw_usage=str(2 * 2**30), memsw_limit=str(22 * 2**30))
+            jobs_v1, reason_v1, snap_v1 = link.link_limit(
+                "ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1
+            )
+            self.assertEqual((jobs_v1, reason_v1, snap_v1["cgroup_mode"]), (4, "available", "v1"))
+            self.assertEqual(link.compile_resource_limit(v1), (3, "available"))
+            make_v1(v1, failcnt="3")
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
+                (2, "pressure"),
+            )
+            self.assertEqual(link.compile_resource_limit(v1), (2, "pressure"))
+            make_v1(v1, memsw_usage=str(2 * 2**30 + 4096), memsw_limit=str(22 * 2**30))
+            self.assertEqual(
+                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
+                (2, "swap"),
+            )
+            (v1 / "memory/memory.limit_in_bytes").unlink()
+            self.assertEqual(link.compile_resource_limit(v1), (2, "unknown"))
+
+            # Response-file and lldltojobs guards.
+            clean_rsp = Path(tmp) / "clean.rsp"
+            clean_rsp.write_text("a.o b.o\n", encoding="utf-8")
+            conflict_rsp = Path(tmp) / "conflict.rsp"
+            conflict_rsp.write_text("a.o --thinlto-jobs=1\n", encoding="utf-8")
+            reloc_rsp = Path(tmp) / "reloc.rsp"
+            reloc_rsp.write_text("a.o -r\n", encoding="utf-8")
+            self.assertEqual(link.link_jobs(["ld.lld", f"@{clean_rsp}", "--thinlto-jobs=2"]), "2")
+            for bad_args in (
+                ["ld.lld", f"@{conflict_rsp}", "--thinlto-jobs=2"],
+                ["ld.lld", f"@{reloc_rsp}", "--thinlto-jobs=2"],
+                ["ld.lld", f"@{Path(tmp) / 'missing.rsp'}", "--thinlto-jobs=2"],
+                ["ld.lld", "-Xlink=-opt:lldltojobs=1", "--thinlto-jobs=2"],
+                ["ld.lld", "-Wl,--thinlto-jobs=2"],
+                ["ld.lld", "--thinlto-jobs=2", "--relocatable"],
+            ):
+                self.assertIsNone(link.link_jobs(bad_args), bad_args)
+
+            # High-RAM 16-CPU compile still capped at 3.
+            ram["eff_ram_gb"] = 64.0
+            ram["avail_ram_gb"] = 60.0
+            with mock.patch.object(link.vm, "detect_cpus", return_value=(16, 16, 16.0, 16)):
+                self.assertEqual(link.compile_resource_limit(v2), (3, "available"))
+
+    def test_terminal_link_and_configure_trace_reporting(self) -> None:
+        metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_p1_metrics")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            metrics.terminal_report("main", [
+                "configure ffmpeg 12.345678 4.500000 0.36 18.250 yes 45 12 0 0 0 11 3 5 0",
+                "configure ffmpeg 1.000000 0.500000 na na unknown na na na na na na na na 2",
+                "configure ffmpeg 1.000000 0.500000 0.50 1.000 no 1 1 0 0 0 0 0 0 0 ::error::SECRET",
+                "configure mpv 1.000000 0.500000 0.50 1.000 no 1 1 0 0 0 0 0 0 0",
+                "link ffmpeg 4 available 10.000000 30.000000 4096 0.500000 0",
+                "linkres ffmpeg 2 4 available v2 4 max 14000 11500 10500 2000 4500 4800 max 15360 0 0 0 6144 6144 0 0 na 32.500 1 1200 0",
+                "linkres ffmpeg 2 3 accounting none na na na na na na na na na na na na na na na na na na na na na 1",
+                "linkres ffmpeg 2 4 available v2 4 max 1 1 1 1 1 1 max max 0 0 0 0 0 0 0 0 1.0 0 0 0 /secret/path",
+                "linkres ffmpeg 2 4 available v2 4 nan 1 1 1 1 1 1 max max 0 0 0 0 0 0 0 0 1.0 0 0 0",
+            ])
+        text = output.getvalue()
+        self.assertIn(
+            "[ffmpeg-configure] phase=main target=ffmpeg wall_s=12.345678 child_cpu_s=4.500000 "
+            "avg_cpus=0.36 cg_cpu_s=18.250 peer_overlap=yes cc_calls=45 ld_calls=12 "
+            "cache_scope=configure-subprocess cache_hits=0 cache_misses=0 cache_uncacheable=0 "
+            "shared_cache_scope=global-shared-window shared_cache_hits=11 shared_cache_misses=3 "
+            "shared_cache_uncacheable=5 exit_code=0",
+            text,
+        )
+        self.assertIn("avg_cpus=n/a cg_cpu_s=n/a peer_overlap=unknown cc_calls=n/a ld_calls=n/a", text)
+        self.assertIn(
+            "[thinlto-res] phase=main target=ffmpeg link=1 cg=v2 eff_cpus=4 cpu_quota=max "
+            "base_jobs=2 jobs=4 reason=available mem_avail_mib=14000->11500(obs_min=10500) "
+            "cg_mem_mib=2000->4500(obs_peak=4800,max=max,high=15360) "
+            "cg_swap_mib=0->0(obs_peak=0) swap_free_mib=6144->6144 "
+            "oom_delta=0 oom_kill_delta=0 failcnt_delta=n/a cg_cpu_s=32.500 "
+            "nr_throttled_delta=1 throttled_usec_delta=1200 exit_code=0",
+            text,
+        )
+        self.assertIn("link=2 cg=none eff_cpus=n/a cpu_quota=n/a base_jobs=2 jobs=3 reason=accounting", text)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("/secret/path", text)
+        self.assertNotIn("nan", text)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(metrics, "CGROUP", Path(tmp)), \
+                mock.patch.object(metrics, "probe", return_value=""), \
+                mock.patch.object(metrics.time, "monotonic", side_effect=[1.0, 2.0]), \
+                mock.patch.dict(os.environ, {"CI_THINLTO_TRACE": str(Path(tmp) / "trace")}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            (Path(tmp) / "trace").write_text(
+                "ffmpeg 4 available\nffmpeg 3 busy\nffmpeg 3 cooldown\nffmpeg 3 accounting\n",
+                encoding="utf-8",
+            )
+            log = Path(tmp) / ".ninja_log"
+            log.write_bytes(b"")
+            metrics.report("main", log, {"time": 1.0, "ccache": {}})
+            rep = stdout.getvalue()
+            for expected in ("jobs=4 reason=available", "jobs=3 reason=busy",
+                             "jobs=3 reason=cooldown", "jobs=3 reason=accounting"):
+                self.assertIn(expected, rep)
+
     def test_terminal_link_markers_preserve_compile_and_full_lto(self) -> None:
         limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "test_terminal_limits")
         tiers = load_script_module(REPO_ROOT / "overlays/apply_full_lto_tiers.py", "test_terminal_tiers")
@@ -820,11 +1054,35 @@ gh() {
             self.assertIn("BUILD_COMMAND " + marker, patched)
             self.assertEqual(limits.patch_commands(patched, name)[0], patched)
             self.assertNotIn("CI_THINLTO_TARGET", limits.patch_commands(text, "other")[0])
+            if name == "ffmpeg":
+                self.assertEqual(patched.count("env CI_CONFIGURE_TARGET=ffmpeg "), 1)
+                self.assertIn("CONFIGURE_COMMAND env CI_CONFIGURE_TARGET=ffmpeg ${EXEC} CONF=1 configure", patched)
+            else:
+                self.assertNotIn("CI_CONFIGURE_TARGET", patched)
+            self.assertNotIn("CI_CONFIGURE_TARGET", limits.patch_commands(text, "other")[0])
             if name == "mpv":
                 self.assertIn("LTO_JOB=1 PDB=1 ninja -j${MAKEJOBS} -C", patched)
             promoted = tiers.mark_commands(patched, tiers.C_ENV_PREFIX)
             self.assertIn(marker + tiers.C_ENV_PREFIX, promoted)
+            if name == "ffmpeg":
+                self.assertIn("env CI_CONFIGURE_TARGET=ffmpeg " + tiers.C_ENV_PREFIX + " ${EXEC}", promoted)
             self.assertEqual(tiers.strip_markers(promoted), patched)
+        # Wave-3 pre-configure curl hook keeps CI_CONFIGURE_TARGET=ffmpeg on the ${EXEC} COMMAND line.
+        w3 = (
+            "ExternalProject_Add(ffmpeg\n"
+            "    CONFIGURE_COMMAND python3 wave3_helper.py fix curl --prefix ${MINGW_INSTALL_PREFIX}\n"
+            "        COMMAND ${EXEC} CONF=1 <SOURCE_DIR>/configure\n"
+            "    BUILD_COMMAND ${MAKE}\n"
+            "    INSTALL_COMMAND ${MAKE} install\n"
+            ")\n"
+        )
+        w3_patched, _ = limits.patch_commands(w3, "ffmpeg")
+        self.assertEqual(w3_patched.count("env CI_CONFIGURE_TARGET=ffmpeg "), 1)
+        self.assertIn("COMMAND env CI_CONFIGURE_TARGET=ffmpeg ${EXEC} CONF=1", w3_patched)
+        self.assertEqual(limits.patch_commands(w3_patched, "ffmpeg")[0], w3_patched)
+        w3_promoted = tiers.mark_commands(w3_patched, tiers.C_ENV_PREFIX)
+        self.assertIn("env CI_CONFIGURE_TARGET=ffmpeg " + tiers.C_ENV_PREFIX + " ${EXEC}", w3_promoted)
+        self.assertEqual(tiers.strip_markers(w3_promoted), w3_patched)
 
     def test_ccache_per_build_stats_and_reset(self) -> None:
         metrics = load_script_module(REPO_ROOT / "scripts/build_metrics.py", "test_cache_metrics")
@@ -5533,6 +5791,8 @@ ExternalProject_Add(x265
             self.assertIn("--thinlto-cache-dir=/work/thinlto-cache", ld_txt)
             self.assertIn('POLICY="cache_size_bytes=8g:prune_interval=1h"', ld_txt)
             self.assertEqual(ld_txt.count("# CI_PGO_LLD_BEGIN"), 1)
+            self.assertEqual(ld_txt.count("# CI_CONFIGURE_LD_BEGIN"), 1)
+            self.assertIn("CI_CONFIGURE_COUNTER", ld_txt)
             self.assertIn("CI_PGO_LLD_FLAGS", ld_txt)
             pgo_lld_block = ld_txt.split("# CI_PGO_LLD_BEGIN", 1)[1].split("# CI_PGO_LLD_END", 1)[0]
             self.assertNotIn("CONF:-0", pgo_lld_block)
@@ -5580,6 +5840,7 @@ ExternalProject_Add(x265
             self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD"), 2)  # begin + end marker prefix
             self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD\n"), 1)
             self.assertEqual(comp_txt.count("# CI_NO_PROFILE_OPT_GUARD_END"), 1)
+            self.assertEqual(comp_txt.count("CI_CONFIGURE_COUNTER"), 2)
             self.assertEqual(comp_txt.count("CI_PGO_CLANG_FLAGS"), 3)
             self.assertEqual(comp_txt.count("$_CI_PGO_C"), 1)
             self.assertEqual(comp_txt.count("${_CI_PGO_C}"), 1)

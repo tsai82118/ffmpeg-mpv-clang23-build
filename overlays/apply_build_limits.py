@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from build_metrics import PROFILE_PACKAGES
 
 GUARD = 'flock -x -o -- "${MINGW_INSTALL_PREFIX}/.ci-install.lock" env CI_INSTALL_LOCK_HELD=1'
-STEP = re.compile(r"^([ \t]*)(INSTALL_COMMAND|BUILD_COMMAND|COMMAND)\b([ \t]*)(.*)$")
+STEP = re.compile(r"^([ \t]*)(CONFIGURE_COMMAND|INSTALL_COMMAND|BUILD_COMMAND|COMMAND)\b([ \t]*)(.*)$")
 OTHER_OPTION = re.compile(r"^\s*(?:\)|[A-Z][A-Z_0-9]+(?:\s|$))")
 NINJA = re.compile(r"(?<!\S)ninja(?=\s+-C(?:\s|$))")
 
@@ -29,8 +29,11 @@ if [[ -n "${CI_TERMINAL_DRIVER:-}" && "${CI_BUDGET_HELD:-0}" != 1 ]]; then
     case "${CI_THINLTO_TARGET:-}" in
         ffmpeg|mpv) exec python3 -B "$CI_TERMINAL_DRIVER" build "$0" "$@" ;;
     esac
+    case "${CI_CONFIGURE_TARGET:-}" in
+        ffmpeg) exec python3 -B "$CI_TERMINAL_DRIVER" configure "$0" "$@" ;;
+    esac
     if [[ -n "${CI_BUILD_BUDGET_LOCK:-}" ]]; then
-        exec flock -s -o -- "$CI_BUILD_BUDGET_LOCK" bash "$0" "$@"
+        exec flock -s -o -- "$CI_BUILD_BUDGET_LOCK" flock -s -o -- "${CI_BUILD_BUDGET_LOCK}.peers" bash "$0" "$@"
     fi
 fi
 """.replace("@PROFILE_PACKAGES@", "|".join(PROFILE_PACKAGES))
@@ -43,6 +46,7 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
     terminal = False
     profiling = False
     building = False
+    configuring = False
     guarded = 0
     for i, line in enumerate(lines):
         project = re.match(r"^\s*ExternalProject_Add\s*\(\s*([^\s)]+)", line)
@@ -54,11 +58,13 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
             if OTHER_OPTION.match(line):
                 installing = False
                 building = False
+                configuring = False
             continue
         indent, keyword, space, command = step.groups()
         if keyword != "COMMAND":
             installing = keyword == "INSTALL_COMMAND"
             building = keyword == "BUILD_COMMAND"
+            configuring = keyword == "CONFIGURE_COMMAND"
         # Some projects run a combined build+install (e.g. cargo xtask).
         # Include arguments on continuation lines up to the next CMake option.
         end = i + 1
@@ -73,6 +79,13 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
             command = lines[first].strip()
             lines[first] = ""
             space = " "
+        if configuring:
+            if terminal and package == "ffmpeg" and command.split()[0] == "${EXEC}":
+                marker = "env CI_CONFIGURE_TARGET=ffmpeg "
+                if not command.startswith(marker):
+                    command = marker + command
+                lines[i] = indent + keyword + space + command + ("\n" if line.endswith("\n") else "")
+            continue
         args = command + " " + " ".join(lines[i + 1:end])
         combined = re.search(r"\b(?:xtask\s+install|cargo\s+cinstall|cargo-cinstall)\b", args)
         if not re.search(r"(?:^|\s)(?:-j|--jobs)", args):
