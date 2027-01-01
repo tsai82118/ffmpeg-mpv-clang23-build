@@ -46,7 +46,7 @@ PROFILE_PACKAGES = ("openssl", "libjxl", "harfbuzz", "aom", "openal-soft", "svta
 # paths, command strings, command hashes or arbitrary Ninja bindings.
 STAMP = re.compile(
     rb"(?:^|/)([a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,95})-stamp/\1-"
-    rb"(mkdir|download|update|patch|configure|build|install|test|done)$"
+    rb"(mkdir|archive|download|update|patch|configure|build|install|test|done)$"
 )
 Edge = namedtuple("Edge", "start end package step")
 
@@ -544,6 +544,23 @@ def terminal_report(phase, lines):
                   f"max_rss_mib={peak / 1024:.2f} fallback_count={fallbacks} failed={failures}")
 
 
+def archive_report(phase, lines):
+    results = Counter()
+    cooldown = 0
+    for line in lines:
+        match = re.fullmatch(
+            r"archive ([A-Za-z0-9_][A-Za-z0-9_.+-]{0,95}) (cached|primary|recovered|failed) "
+            r"([a-z0-9.,=-]{1,384})", line)
+        if match:
+            package, result, detail = match.groups()
+            results[result] += 1
+            cooldown += detail.count("=cooldown")
+            print(f"[archive-mirror] phase={phase} package={package} result={result} sources={detail}")
+    print(f"[archive-mirror-summary] phase={phase} completed={sum(results.values())} "
+          f"cached={results['cached']} primary={results['primary']} recovered={results['recovered']} "
+          f"failed={results['failed']} cooldowns={cooldown}")
+
+
 def report(phase, log, before):
     after = snapshot(phase, log)
     elapsed = after["time"] - before["time"]
@@ -571,6 +588,7 @@ def report(phase, log, before):
         if not counts and os.environ.get("CI_THINLTO_HELPER"):
             print(f"[thinlto] phase={phase} no eligible links observed")
         terminal_report(phase, lines)
+        archive_report(phase, lines)
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
         package_report(times, trace)

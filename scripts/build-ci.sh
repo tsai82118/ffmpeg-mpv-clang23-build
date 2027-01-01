@@ -2481,6 +2481,7 @@ if [[ -v CI_UPSTREAM_PINS ]]; then
         --recipe-commit "$RECIPE_COMMIT" --ffmpeg-commit "$FFMPEG_COMMIT"
     unset CI_UPSTREAM_PINS
 fi
+python3 "$SCRIPT_DIR/archive_mirrors.py" apply "$REPO_DIR/packages"
 python3 "$REPO_ROOT/overlays/apply_build_limits.py" --repo "$REPO_DIR"
 
 CI_STAGE=lto-setup

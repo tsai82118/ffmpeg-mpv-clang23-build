@@ -35,7 +35,7 @@ ERROR = re.compile(
     r"|^ninja: error:|^configure: error:|^ERROR\s+\S|^(?:docker: )?Error response from daemon:"
 )
 TARGET = re.compile(r"(?:^|[\s/])packages/([\w.+-]+)-prefix/src/\1-stamp/([\w.+-]+)")
-STEPS = ("configure", "build", "install", "download", "patch", "update")
+STEPS = ("archive", "configure", "build", "install", "download", "patch", "update")
 SUFFIXES = tuple(f"-{step}-{side}.log" for step in STEPS for side in ("err", "out"))
 
 
@@ -123,6 +123,25 @@ def resource_summary(work: Path, cgroup=Path("/sys/fs/cgroup")):
     print(f"[resources] KiB RAM available/total={mem.get('MemAvailable', 'n/a')}/{mem.get('MemTotal', 'n/a')} "
           f"swap free/total={mem.get('SwapFree', 'n/a')}/{mem.get('SwapTotal', 'n/a')} disk free/total={space}")
     print(f"[resources] cgroup counters (cumulative) {counters}")
+
+
+def download_cause(context):
+    """Extract libcurl status even when a generated CMake header comes first."""
+    host = ""
+    for line in [*context.context, *context.tail]:
+        if match := re.search(r"downloading 'https?://([a-zA-Z0-9.-]{1,128})/", line):
+            host = match[1]
+        if match := re.search(r"status_code:\s*(\d{1,3})\b", line):
+            code = match[1]
+            reason = {"6": "DNS failure", "7": "connection failed", "28": "timeout",
+                      "35": "TLS handshake failure", "60": "TLS certificate failure"}.get(code)
+            if reason:
+                return f"{host} {reason} (curl {code})".strip()
+        if match := re.search(r"(?:HTTP/\S+\s+|returned error: )([45]\d\d)\b", line):
+            return f"{host} HTTP {match[1]}".strip()
+        if re.search(r"hash mismatch|hash does not match", line, re.I):
+            return "archive hash mismatch"
+    return ""
 
 
 def annotation_cause(context: Excerpt) -> str:
@@ -215,6 +234,7 @@ def dump_logs(build: Path, ninja: Path | None, stamp: Path | None = None):
     cutoff = stamp.stat().st_mtime_ns if stamp and stamp.is_file() else 0
     ninja_excerpt = Excerpt()
     auxiliary = set()
+    failed = set()
 
     def eligible(path):
         try:
@@ -238,6 +258,8 @@ def dump_logs(build: Path, ninja: Path | None, stamp: Path | None = None):
                     for pkg, step in TARGET.findall(line):
                         src = packages / f"{pkg}-prefix" / "src"
                         step = re.sub(r"-(?:err|out)\.log$|-$", "", step)
+                        if line.startswith("FAILED:"):
+                            failed.add(step)
                         for side in ("err", "out"):
                             add(src / f"{pkg}-stamp" / f"{step}-{side}.log", "FAILED TARGET")
                         if len(auxiliary) < 8:
@@ -280,9 +302,32 @@ def dump_logs(build: Path, ninja: Path | None, stamp: Path | None = None):
     fallback = [item for item in logs if item not in primary]
     if ninja_excerpt.tail:
         primary.append(("BUILD", "build console", ninja_excerpt))
+    # Merge only explicit failed Ninja targets. Ignore stale probe/auxiliary
+    # logs, and retain the original first-error context and tails below.
+    causes = {}
+    for tag, name, excerpt in primary:
+        if tag != "FAILED TARGET":
+            continue
+        step = re.sub(r"-(err|out)\.log$", "", Path(name).name)
+        if step not in failed or step in causes:
+            continue
+        cause = download_cause(excerpt) if step.endswith("-download") else ""
+        if step.endswith("-archive"):
+            cause = excerpt.cause.removeprefix("ERROR: archive ")
+        if cause:
+            causes[step] = cause if step.endswith("-archive") else f"{step}: {cause}"
+        elif excerpt.line:
+            causes[step] = f"{step}: {annotation_cause(excerpt)}"
+    combined = ""
+    if len(causes) > 1:
+        limit = min(240, 500 // len(causes))
+        combined = " | ".join(reason[:limit] for reason in causes.values())
+        print(f"[ci-cause] {combined}")
     for _, name, excerpt in primary + fallback:
         if excerpt.line:
-            print(f"[ci-cause] {name}:{excerpt.line} {annotation_cause(excerpt)}")
+            if not combined:
+                detail = download_cause(excerpt) if name.endswith(("-download-err.log", "-download-out.log")) else ""
+                print(f"[ci-cause] {name}:{excerpt.line} {detail or annotation_cause(excerpt)}")
             excerpt.report(name)
             break
     if not logs:
