@@ -6,10 +6,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
-from collections import Counter, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from pathlib import Path
 
 NA = "n/a"
@@ -41,7 +42,19 @@ UNCACHEABLE_KEYS = (
 )
 EXTRA_KEYS = ("local_storage_write", "cleanups_performed", "compile_failed", "internal_error")
 PROFILE_PACKAGES = ("openssl", "libjxl", "harfbuzz", "aom", "openal-soft", "svtav1")
-STAMP = re.compile(rb"(?:^|/)([a-z0-9.+-]+)-stamp/\1-build$")
+# Restrict trace labels to ExternalProject names and known steps. Never emit
+# paths, command strings, command hashes or arbitrary Ninja bindings.
+STAMP = re.compile(
+    rb"(?:^|/)([a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,95})-stamp/\1-"
+    rb"(mkdir|download|update|patch|configure|build|install|test|done)$"
+)
+Edge = namedtuple("Edge", "start end package step")
+
+
+def stamp_key(path):
+    match = STAMP.search(path.replace(b"\\", b"/"))
+    if match:
+        return tuple(part.decode("ascii") for part in match.groups())
 
 
 def read(path):
@@ -178,31 +191,180 @@ def cache_summary(before, after):
     return " ".join(parts)
 
 
-def build_times(log, cursor):
-    """ExternalProject build edges include linking. Ignore old and compacted logs."""
-    times = {}
+def ninja_edges(log, cursor):
+    """Only completed stamp edges appended during this invocation."""
     if cursor is None:
-        return times
+        return "missing-cursor", [], 0
     inode, offset = cursor
+    edges = {}
+    bad = 0
     try:
         with log.open("rb") as stream:
             stat = os.fstat(stream.fileno())
             if (inode is not None and stat.st_ino != inode) or stat.st_size < offset:
-                return times
+                return "log-reset", [], 0
             stream.seek(offset)
             for line in stream:
-                fields = line.split(b"\t", 4)
-                if len(fields) != 5 or not (match := STAMP.search(fields[3])):
+                if line.startswith(b"#"):
                     continue
-                package = match[1].decode()
-                if package not in ("ffmpeg", "mpv", *PROFILE_PACKAGES):
+                fields = line.rstrip(b"\r\n").split(b"\t", 4)
+                if len(fields) != 5 or not all(v.isdigit() and len(v) <= 12 for v in fields[:2]):
+                    bad += 1
                     continue
-                start, end = int(fields[0]), int(fields[1])
-                if 0 <= start <= end:
-                    times[package] = f"{(end - start) / 1000:.2f}"
-    except (OSError, ValueError):
+                start, end = map(int, fields[:2])
+                if end < start:
+                    bad += 1
+                    continue
+                key = stamp_key(fields[3])
+                if key:
+                    # CMake may log both relative and absolute aliases for one command.
+                    edge = Edge(start, end, *key)
+                    edges[edge] = None
+    except FileNotFoundError:
+        return "missing-log", [], 0
+    except OSError:
+        return "unreadable-log", [], 0
+    return "ok" if edges else "no-new-stamps", list(edges), bad
+
+
+def build_times(log, cursor):
+    return build_durations(ninja_edges(log, cursor)[1])
+
+
+def build_durations(edges):
+    return {e.package: f"{(e.end - e.start) / 1000:.2f}" for e in edges
+            if e.step == "build" and e.package in ("ffmpeg", "mpv", *PROFILE_PACKAGES)}
+
+
+def stamp_pools(manifest):
+    """Read CMake's per-edge pool binding, not pool names inside COMMAND."""
+    pools = {}
+    current = []
+    try:
+        with manifest.open("rb") as stream:
+            pending = b""
+            for raw in stream:
+                line = pending + (raw.lstrip() if pending else raw).rstrip(b"\r\n")
+                if line.endswith(b"$") and not line.endswith(b"$$"):
+                    pending = line[:-1]
+                    continue
+                pending = b""
+                if line.startswith(b"build "):
+                    outputs = line[6:].partition(b": ")[0]
+                    current = [key for path in outputs.split() if (key := stamp_key(path))]
+                    for key in current:
+                        pools[key] = "default"
+                elif line and not line[:1].isspace():
+                    current = []
+                elif current and (match := re.fullmatch(rb"\s+pool\s*=\s*(\S+)\s*", line)):
+                    for key in current:
+                        pools[key] = "console" if match[1] == b"console" else "custom"
+    except OSError:
         return {}
-    return times
+    return pools
+
+
+def stamp_overlap(edges):
+    """Sweep half-open time intervals. Solo means no other tracked stamp."""
+    events = defaultdict(list)
+    for edge in edges:
+        if edge.end > edge.start:
+            events[edge.start].append((edge, True))
+            events[edge.end].append((edge, False))
+    active = set()
+    solo = Counter()
+    histogram = Counter()
+    previous = min(events, default=0)
+    for now in sorted(events):
+        if now > previous:
+            histogram[len(active)] += now - previous
+            if len(active) == 1:
+                solo[next(iter(active))] += now - previous
+        for edge, entering in events[now]:
+            if entering:
+                active.add(edge)
+            else:
+                active.remove(edge)
+        previous = now
+    return histogram, solo
+
+
+def ninja_report(phase, directory, status, edges, bad):
+    pools = stamp_pools(directory / "build.ninja")
+    hist, solo = stamp_overlap(edges)
+    rows = defaultdict(list)
+    totals = Counter()
+    console = 0
+    unknown = 0
+    for edge in sorted(edges):
+        key = edge.package, edge.step
+        pool = pools.get(key, "unknown")
+        console += pool == "console"
+        unknown += pool == "unknown"
+        duration = edge.end - edge.start
+        totals[edge.step] += duration
+        rows[edge.package].append([edge.step, edge.start, duration, solo[edge], pool])
+    print(f"[ninja-summary] phase={phase} status={status} scope=external-project-stamps "
+          f"packages={len(rows)} edges={len(edges)} malformed={bad} "
+          f"pool_mapped={len(edges) - unknown} console_declared={sum(p == 'console' for p in pools.values())} "
+          f"console_executed={console} peak={max(hist, default=0)} "
+          f"gap_ms={hist[0]} solo_ms={hist[1]} overlap_ms={sum(v for k, v in hist.items() if k >= 2)}")
+    if not rows:
+        return
+    print(f"[ninja-steps] phase={phase} cumulative_ms={json.dumps(dict(totals), separators=(',', ':'))} "
+          "columns=step,start_ms,duration_ms,solo_ms,pool")
+    # Count solo time against ALL observed stamps, including FFmpeg and mpv.
+    libraries = [e for e in edges if e.package not in ("ffmpeg", "mpv")]
+    if libraries:
+        slowest = max(libraries, key=lambda e: e.end - e.start)
+        serial = max(libraries, key=lambda e: solo[e])
+        print(f"[ninja-libraries] phase={phase} scope=excluding-ffmpeg-mpv "
+              f"slowest={slowest.package}/{slowest.step} duration_ms={slowest.end - slowest.start} "
+              f"most_solo={serial.package}/{serial.step} solo_ms={solo[serial]} "
+              f"console_solo_ms={sum(solo[e] for e in libraries if pools.get((e.package, e.step)) == 'console')}")
+    # Keep one parseable JSON record per package. Bound output even on malformed inputs.
+    ranked = sorted(rows, key=lambda p: -sum(row[2] for row in rows[p]))
+    for package in ranked[:256]:
+        row = dict(phase=phase, package=package, steps=rows[package][:32], omitted=max(0, len(rows[package]) - 32))
+        print("[ninja-package]", json.dumps(row, separators=(",", ":")))
+    if len(ranked) > 256:
+        print(f"[ninja-summary] phase={phase} omitted_packages={len(ranked) - 256}")
+
+
+def cache_inventory(directory):
+    # Snapshot before cleanup. File counts are not hit rates.
+    files = size = 0
+    try:
+        with os.scandir(directory / "thinlto-cache") as entries:
+            for entry in entries:
+                if entry.name.startswith("llvmcache-") and entry.is_file(follow_symlinks=False):
+                    size += entry.stat(follow_symlinks=False).st_size
+                    files += 1
+        cache = f"thinlto_files={files} thinlto_mib={size / 2**20:.1f}"
+    except OSError:
+        cache = "thinlto_files=n/a thinlto_mib=n/a"
+    rust = os.environ.get("RUSTC_WRAPPER", "")
+    wrapper = "sccache" if Path(rust).name == "sccache" else ("other" if rust else "unset")
+    installed = bool(shutil.which("sccache"))
+    print(f"[ninja-cache] phase=main {cache} sccache_installed={int(installed)} "
+          f"rustc_wrapper={wrapper} ccache_basedir_set={int(bool(os.environ.get('CCACHE_BASEDIR')))}")
+    if installed:
+        try:
+            stats = json.loads(probe("sccache", "--show-stats", "--stats-format=json"))["stats"]
+
+            def count(key):
+                value = stats.get(key)
+                if isinstance(value, dict) and isinstance(value.get("counts"), dict):
+                    values = value["counts"].values()
+                    value = sum(values) if all(type(n) is int for n in values) else None
+                return value if type(value) is int and 0 <= value < 10**15 else NA
+
+            print(f"[ninja-sccache] phase=main scope=server-total requests={count('compile_requests')} "
+                  f"hits={count('cache_hits')} misses={count('cache_misses')} "
+                  f"non_cacheable={count('non_cacheable_compilations')} "
+                  f"non_cacheable_calls={count('requests_not_cacheable')}")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            print("[ninja-sccache] phase=main status=stats-unavailable")
 
 
 def package_report(times, trace):
@@ -387,7 +549,8 @@ def report(phase, log, before):
     elapsed = after["time"] - before["time"]
     usage = delta(before, after, "usage_usec")
     cores = f"{usage / 1e6 / elapsed:.2f}" if usage is not None and elapsed > 0 else NA
-    times = build_times(log, before.get("log"))
+    status, edges, bad = ninja_edges(log, before.get("log"))
+    times = build_durations(edges)
     parts = [f"[build-perf] phase={phase} wall_s={elapsed:.2f} avg_cpus={cores}",
              f"ffmpeg_build_s={times.get('ffmpeg', NA)} mpv_build_s={times.get('mpv', NA)}"]
     for key in ("nr_throttled", "throttled_usec", "oom", "oom_kill"):
@@ -411,6 +574,13 @@ def report(phase, log, before):
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
         package_report(times, trace)
+    try:
+        ninja_report(phase, log.parent, status, edges, bad)
+        if phase == "main":
+            cache_inventory(log.parent)
+    except Exception:
+        # Optional observations must not change the build result or expose paths.
+        print(f"[ninja-summary] phase={phase} status=diagnostics-unavailable")
 
 
 if __name__ == "__main__":
