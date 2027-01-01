@@ -139,6 +139,9 @@ fi
 # The outer ExternalProject step normally owns this lock. Also protect direct
 # invocations and mixed targets without taking the same lock recursively.
 if [[ "$has_install" -eq 1 && -n "${CI_INSTALL_LOCK_FILE:-}" && "${CI_INSTALL_LOCK_HELD:-0}" != 1 ]]; then
+    if [[ -n "${CI_THINLTO_TRACE:-}" ]]; then
+        exec python3 -B "$(dirname "$0")/install_lock.py" "$CI_INSTALL_LOCK_FILE" safe-make env CI_INSTALL_LOCK_HELD=1 bash "$0" "$@"
+    fi
     exec flock -x -o -- "$CI_INSTALL_LOCK_FILE" env CI_INSTALL_LOCK_HELD=1 bash "$0" "$@"
 fi
 if [[ "$is_install_only" -eq 1 && "${CI_SAFE_MAKE_SERIAL_INSTALL:-1}" != "0" ]]; then

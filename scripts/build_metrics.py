@@ -41,6 +41,7 @@ UNCACHEABLE_KEYS = (
     "empty_output",
 )
 EXTRA_KEYS = ("local_storage_write", "cleanups_performed", "compile_failed", "internal_error")
+CONFIGURE_PACKAGES = ("ffmpeg", "c-ares", "libarchive", "libsdl2", "ngtcp2", "curl", "cairo")
 PROFILE_PACKAGES = ("openssl", "libjxl", "harfbuzz", "aom", "openal-soft", "svtav1")
 # Restrict trace labels to ExternalProject names and known steps. Never emit
 # paths, command strings, command hashes or arbitrary Ninja bindings.
@@ -407,9 +408,9 @@ LINKRES = re.compile(
     rf"{OPT_SEC} {OPT_INT} {OPT_BIG_INT} ([0-9]{{1,3}})"
 )
 CONFIGURE = re.compile(
-    rf"configure (ffmpeg) {SECONDS} {SECONDS} (na|[0-9]{{1,6}}\.[0-9]{{1,2}}) "
+    rf"configure ({'|'.join(map(re.escape, CONFIGURE_PACKAGES))}) {SECONDS} {SECONDS} (na|[0-9]{{1,6}}\.[0-9]{{1,2}}) "
     rf"{OPT_SEC} (yes|no|unknown) {OPT_INT} {OPT_INT} "
-    rf"{OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} ([0-9]{{1,3}})"
+    rf"{OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} {OPT_INT} ([0-9]{{1,3}})(?: ([0-9]{{1,10}}))?"
 )
 BUILD = re.compile(rf"build (ffmpeg|mpv) ([0-9]{{1,9}}) ({REASON}|config) {SECONDS} "
                    r"(na|[0-9]{1,20}) (na|[0-9]{1,20}) ([0-9]{1,3})")
@@ -438,14 +439,14 @@ def compile_summary(calls):
 # Only bounded categories and timings from the Bash wrappers, never command lines.
 PROBE = re.compile(
     rf"probe ([cl]) (zero|other|none) (off|on|none) (zero|other|none) (zero|other|none) ([01]) ([01]) "
-    rf"{SECONDS} {SECONDS} {SECONDS}"
+    rf"{SECONDS} {SECONDS} {SECONDS}(?: ([0-9]{{1,10}}))?"
 )
 
 
 Probe = namedtuple("Probe", "kind opt lto llvm cgo rsp xlink wall user system")
 
 
-def report_probes(phase, tool, calls, samples):
+def report_probes(phase, target, tool, calls, samples):
     if tool == "compiler":
         flags = "O0,fno-lto"
         details = f"fno_lto={sum(s.lto == 'off' for s in samples)}"
@@ -460,28 +461,34 @@ def report_probes(phase, tool, calls, samples):
         def expected(s):
             return s.opt == s.llvm == s.cgo == "zero"
 
-    matched = sum(expected(s) and s.rsp == s.xlink == "0" for s in samples)
+    # curl and ngtcp2 retain their normal flags. Do not grade those probes.
+    if target in ("curl", "ngtcp2"):
+        assessment = "expected=observe-only matched=n/a unverified=n/a"
+        if tool == "linker":
+            assessment += " lock_wait=included-if-serialized"
+    else:
+        matched = sum(expected(s) and s.rsp == s.xlink == "0" for s in samples)
+        assessment = f"expected={flags} matched={matched} unverified={len(samples) - matched}"
     print(
-        f"[ffmpeg-configure-{tool}] phase={phase} timed={len(samples)}/{calls} "
+        f"[{target}-configure-{tool}] phase={phase} timed={len(samples)}/{calls} "
         f"wall_sum_s={sum(float(s.wall) for s in samples):.3f} "
         f"cpu_sum_s={sum(float(s.user) + float(s.system) for s in samples):.3f} "
-        f"scope=inclusive expected={flags} matched={matched} "
-        f"unverified={len(samples) - matched} rsp={sum(s.rsp == '1' for s in samples)} "
+        f"scope=inclusive {assessment} rsp={sum(s.rsp == '1' for s in samples)} "
         f"xlink_lto={sum(s.xlink == '1' for s in samples)} O0={sum(s.opt == 'zero' for s in samples)} {details}"
     )
 
 
 def terminal_report(phase, lines):
-    probes = {"c": [], "l": []}
+    probes = defaultdict(list)
     for line in lines:
         if sample := PROBE.fullmatch(line.replace(",", ".")):
-            probes[sample[1]].append(Probe(*sample.groups()))
+            probes[sample[11], sample[1]].append(Probe(*sample.groups()[:-1]))
         elif match := CONFIGURE.fullmatch(line):
             (target, wall_s, child_cpu_s, avg_cpus, cg_cpu_s, peer_overlap,
              cc_calls, ld_calls, cfg_hits, cfg_misses, cfg_unc,
-             sh_hits, sh_misses, sh_unc, rc) = match.groups()
+             sh_hits, sh_misses, sh_unc, rc, invocation) = match.groups()
             print(
-                f"[ffmpeg-configure] phase={phase} target={target} wall_s={wall_s} "
+                f"[{target}-configure] phase={phase} target={target} wall_s={wall_s} "
                 f"child_cpu_s={child_cpu_s} avg_cpus={_fmt_opt(avg_cpus)} cg_cpu_s={_fmt_opt(cg_cpu_s)} "
                 f"peer_overlap={peer_overlap} cc_calls={_fmt_opt(cc_calls)} ld_calls={_fmt_opt(ld_calls)} "
                 f"cache_scope=configure-subprocess cache_hits={_fmt_opt(cfg_hits)} "
@@ -491,8 +498,7 @@ def terminal_report(phase, lines):
                 f"exit_code={rc}"
             )
             for kind, tool, calls in (("c", "compiler", cc_calls), ("l", "linker", ld_calls)):
-                report_probes(phase, tool, calls, probes[kind])
-                probes[kind].clear()
+                report_probes(phase, target, tool, calls, probes.pop((invocation, kind), []))
     for target in ("ffmpeg", "mpv"):
         tag = f"phase={phase} target={target}"
         calls = []
@@ -544,6 +550,26 @@ def terminal_report(phase, lines):
                   f"max_rss_mib={peak / 1024:.2f} fallback_count={fallbacks} failed={failures}")
 
 
+def install_report(phase, lines):
+    samples = defaultdict(list)
+    for line in lines:
+        match = re.fullmatch(rf"install ([a-zA-Z0-9_][a-zA-Z0-9_.+-]{{0,95}}) {SECONDS} {SECONDS}", line)
+        if match:
+            samples[match[1]].append((float(match[2]), float(match[3])))
+    if not samples:
+        return
+    total_wait = total_held = 0.0
+    for package, rows in sorted(samples.items()):
+        wait, held = zip(*rows)
+        total_wait += sum(wait)
+        total_held += sum(held)
+        print(f"[install-lock] phase={phase} package={package} calls={len(rows)} "
+              f"wait_s={sum(wait):.3f} held_s={sum(held):.3f} "
+              f"max_wait_s={max(wait):.3f} max_held_s={max(held):.3f}")
+    print(f"[install-lock-summary] phase={phase} packages={len(samples)} "
+          f"calls={sum(map(len, samples.values()))} wait_sum_s={total_wait:.3f} held_sum_s={total_held:.3f}")
+
+
 def archive_report(phase, lines):
     results = Counter()
     cooldown = 0
@@ -588,6 +614,7 @@ def report(phase, log, before):
         if not counts and os.environ.get("CI_THINLTO_HELPER"):
             print(f"[thinlto] phase={phase} no eligible links observed")
         terminal_report(phase, lines)
+        install_report(phase, lines)
         archive_report(phase, lines)
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))

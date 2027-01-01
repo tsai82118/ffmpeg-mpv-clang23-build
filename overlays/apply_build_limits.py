@@ -9,9 +9,18 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from build_metrics import PROFILE_PACKAGES
+from build_metrics import CONFIGURE_PACKAGES, PROFILE_PACKAGES
 
-GUARD = 'flock -x -o -- "${MINGW_INSTALL_PREFIX}/.ci-install.lock" env CI_INSTALL_LOCK_HELD=1'
+LOCK_HELPER = Path(__file__).resolve().with_name("install_lock.py").as_posix()
+
+
+def install_guard(package: str) -> str:
+    name = package if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,95}", package) else "unknown"
+    # Keep the inner env marker so the Full LTO overlay targets the actual tool.
+    return (f'env python3 -B "{LOCK_HELPER}" "${{MINGW_INSTALL_PREFIX}}/.ci-install.lock" '
+            f'{name} env CI_INSTALL_LOCK_HELD=1')
+
+
 STEP = re.compile(r"^([ \t]*)(CONFIGURE_COMMAND|INSTALL_COMMAND|BUILD_COMMAND|COMMAND)\b([ \t]*)(.*)$")
 OTHER_OPTION = re.compile(r"^\s*(?:\)|[A-Z][A-Z_0-9]+(?:\s|$))")
 NINJA = re.compile(r"(?<!\S)ninja(?=\s+-C(?:\s|$))")
@@ -30,13 +39,14 @@ if [[ -n "${CI_TERMINAL_DRIVER:-}" && "${CI_BUDGET_HELD:-0}" != 1 ]]; then
         ffmpeg|mpv) exec python3 -B "$CI_TERMINAL_DRIVER" build "$0" "$@" ;;
     esac
     case "${CI_CONFIGURE_TARGET:-}" in
-        ffmpeg) exec python3 -B "$CI_TERMINAL_DRIVER" configure "$0" "$@" ;;
+        @CONFIGURE_PACKAGES@) exec python3 -B "$CI_TERMINAL_DRIVER" configure "$0" "$@" ;;
     esac
     if [[ -n "${CI_BUILD_BUDGET_LOCK:-}" ]]; then
         exec flock -s -o -- "$CI_BUILD_BUDGET_LOCK" flock -s -o -- "${CI_BUILD_BUDGET_LOCK}.peers" bash "$0" "$@"
     fi
 fi
-""".replace("@PROFILE_PACKAGES@", "|".join(PROFILE_PACKAGES))
+""".replace("@PROFILE_PACKAGES@", "|".join(PROFILE_PACKAGES)).replace(
+    "@CONFIGURE_PACKAGES@", "|".join(CONFIGURE_PACKAGES))
 
 
 def patch_commands(text: str, package: str = "") -> tuple[str, int]:
@@ -48,9 +58,11 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
     building = False
     configuring = False
     guarded = 0
+    project_name = ""
     for i, line in enumerate(lines):
         project = re.match(r"^\s*ExternalProject_Add\s*\(\s*([^\s)]+)", line)
         if project:
+            project_name = project[1]
             terminal = package in {"ffmpeg", "mpv"} and project[1] == package
             profiling = project[1] in PROFILE_PACKAGES and project[1] == package
         step = STEP.match(line)
@@ -80,11 +92,12 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
             lines[first] = ""
             space = " "
         if configuring:
-            if terminal and package == "ffmpeg" and command.split()[0] == "${EXEC}":
-                marker = "env CI_CONFIGURE_TARGET=ffmpeg "
-                if not command.startswith(marker):
-                    command = marker + command
-                lines[i] = indent + keyword + space + command + ("\n" if line.endswith("\n") else "")
+            if project_name == package and package in CONFIGURE_PACKAGES and command.split()[0] == "${EXEC}":
+                if package == "c-ares":
+                    command = re.sub(r"^\$\{EXEC\}\s+(?=\$\{CMAKE_COMMAND\}|cmake\b)",
+                                     "${EXEC} CONF=1 ", command)
+                command = f"env CI_CONFIGURE_TARGET={package} {command}"
+            lines[i] = indent + keyword + space + command + ("\n" if line.endswith("\n") else "")
             continue
         args = command + " " + " ".join(lines[i + 1:end])
         combined = re.search(r"\b(?:xtask\s+install|cargo\s+cinstall|cargo-cinstall)\b", args)
@@ -98,8 +111,9 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
             command = f"env CI_PROFILE_PACKAGE={package} {command}"
         if (installing or combined) and command.split()[0] not in ('""', "''"):
             guarded += 1
-            if not command.startswith(GUARD + " "):
-                command = f"{GUARD} {command}"
+            guard = install_guard(project_name)
+            if not command.startswith(guard + " "):
+                command = f"{guard} {command}"
         lines[i] = indent + keyword + space + command + ("\n" if line.endswith("\n") else "")
     return "".join(lines), guarded
 

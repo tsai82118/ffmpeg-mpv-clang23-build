@@ -431,15 +431,14 @@ def cmd_install_ladspa(args: argparse.Namespace) -> int:
 
 
 @contextmanager
-def install_lock():
+def install_lock(package: str = "wave3"):
     """Share the ExternalProject lock only while writing the target sysroot."""
     path = os.environ.get("CI_INSTALL_LOCK_FILE")
     if not path or os.environ.get("CI_INSTALL_LOCK_HELD") == "1":
         yield
         return
-    import fcntl
-    with open(path, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    from install_lock import timed_lock
+    with timed_lock(path, package):
         yield
 
 
@@ -472,7 +471,7 @@ def cmd_build_quirc(args: argparse.Namespace) -> int:
     return _install_quirc(args, archive, lib_dir_src)
 
 
-@install_lock()
+@install_lock("quirc")
 def _install_quirc(args: argparse.Namespace, archive: Path, lib_dir_src: Path) -> int:
     dst_lib = args.prefix / "lib" / "libquirc.a"
     dst_hdr = args.prefix / "include" / "quirc.h"
@@ -543,7 +542,7 @@ def cmd_build_flite(args: argparse.Namespace) -> int:
     return _install_flite(args, work_src, ranlib)
 
 
-@install_lock()
+@install_lock("flite")
 def _install_flite(args: argparse.Namespace, work_src: Path, ranlib: str) -> int:
     req_libs = [
         "libflite.a",
@@ -604,7 +603,7 @@ def cmd_build_pystring(args: argparse.Namespace) -> int:
     return _install_pystring(args, archive, hdr_src)
 
 
-@install_lock()
+@install_lock("pystring")
 def _install_pystring(args: argparse.Namespace, archive: Path, hdr_src: Path) -> int:
     (args.prefix / "lib").mkdir(parents=True, exist_ok=True)
     (args.prefix / "include" / "pystring").mkdir(parents=True, exist_ok=True)
@@ -760,7 +759,7 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
     return _install_librsvg(args, env)
 
 
-@install_lock()
+@install_lock("librsvg")
 def _install_librsvg(args: argparse.Namespace, env: dict[str, str]) -> int:
     subprocess.run(["meson", "install", "-C", str(args.build), "--no-rebuild"], env=env, check=True)
 
@@ -895,7 +894,7 @@ set(CMAKE_EXE_LINKER_FLAGS "" CACHE STRING "" FORCE)
     return _install_whisper(args, lib_dir)
 
 
-@install_lock()
+@install_lock("whisper")
 def _install_whisper(args: argparse.Namespace, lib_dir: Path) -> int:
     subprocess.run(["ninja", "-C", str(args.build), "-j1", "install"], check=True)
 

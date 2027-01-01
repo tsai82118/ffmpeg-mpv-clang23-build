@@ -26,6 +26,26 @@ if sys.platform == "linux":
 
 
 class TerminalMetricsTests(unittest.TestCase):
+    def test_concurrent_probes_and_install_summary(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            metrics.terminal_report("main", [
+                "probe c zero off none none 0 0 1.0 0.3 0.4 123",
+                "probe c other on none none 0 0 2.0 0.1 0.1 456",
+                "configure curl 2.0 1.0 0.50 na yes 1 0 na na na na na na 0 456",
+                "configure c-ares 1.0 1.0 1.00 na yes 1 0 na na na na na na 0 123",
+            ])
+            metrics.install_report("main", [
+                "install rav1e 0.001 10.000", "install rav1e 0.004 1.000",
+                "install c-ares 9.0 0.05", "install secret 1.0 1.0 ::error::secret",
+            ])
+        text = output.getvalue()
+        self.assertIn("[curl-configure-compiler] phase=main timed=1/1 wall_sum_s=2.000", text)
+        self.assertIn("[c-ares-configure-compiler] phase=main timed=1/1 wall_sum_s=1.000", text)
+        self.assertIn("package=rav1e calls=2 wait_s=0.005 held_s=11.000 max_wait_s=0.004", text)
+        self.assertIn("packages=2 calls=3 wait_sum_s=9.005 held_sum_s=11.050", text)
+        self.assertNotIn("secret", text)
+
     def test_overlap_idle_gaps_failures_and_untrusted_fields(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -69,7 +89,7 @@ class TerminalMetricsTests(unittest.TestCase):
                 limits.apply(root)
             self.assertEqual(launcher.read_text().count("# CI_TERMINAL_EXEC"), 1)
             self.assertEqual(recipe.read_text().count("CI_THINLTO_TARGET=ffmpeg"), 1)
-            self.assertIn("INSTALL_COMMAND " + limits.GUARD, recipe.read_text())
+            self.assertIn("INSTALL_COMMAND " + limits.install_guard("ffmpeg"), recipe.read_text())
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("make") and shutil.which("flock"),
@@ -99,6 +119,22 @@ class TerminalBuildTests(unittest.TestCase):
     def invoke(self, *cmd, **overrides):
         return subprocess.run(cmd, cwd=self.root, env={**self.env, **overrides}, timeout=15,
                               capture_output=True, text=True, check=False)
+
+    def test_real_shell_profile_drives_mpv_link_cap(self):
+        source = self.script.read_text()
+        snippet = source[source.index('PROFILE_SHELL="$(python3'):source.index("export CI_TERMINAL_FFMPEG_LINK_MAX")]
+        for override, expected in (("", "4"), ("2", "3")):
+            result = self.invoke("bash", "-euc", """
+                REPO_ROOT=$1
+                SCRIPT_DIR=$1/scripts
+                PROFILE_ARGS=(--simulate-cpus 4 --simulate-ram-gb 15.61 --simulate-swap-gb 9 --simulate-disk-gb 96)
+                USER_JOBS_OVERRIDE=$2 USER_TOP_JOBS_OVERRIDE= USER_LTO_JOBS_OVERRIDE=
+                ENABLE_FAST_OPT=1 SERIALIZE_LLD_LINKS=1 CI_THINLTO_HELPER=
+            """ + snippet + """
+                PYTHONPATH=$SCRIPT_DIR python3 -c 'import terminal_thinlto as t; print(t.link_cap("mpv"))'
+            """, "_", str(ROOT), override)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
 
     def test_live_resource_gates_and_unsupported_commands(self):
         vm = terminal.thin.vm
@@ -469,6 +505,30 @@ finish_build_metrics "$2"
         self.assertNotIn("-j4", obj_phases[0])
         self.assertIn("-j2", obj_phases[1])
 
+    def test_configure_ld_scope_without_metrics_and_serialized_probes(self):
+        wrapper = self.root / "cfg-ld"
+        wrapper.write_text('#!/bin/bash\nPROG="$PWD/mock-ld"\n'
+                           'exec "$PROG" "$@" -Xlink=-opt:lldlto=3 -Xlink=-opt:lldltocgo=3 --thinlto-jobs=2\n')
+        linker = self.root / "mock-ld"
+        linker.write_text('#!/bin/bash\nif [[ "$CONF" != 1 ]] && flock -n "$CI_LLD_LOCK_FILE" true; '
+                          'then exit 90; fi\nprintf "%s\\n" "$@"\nexit 37\n')
+        linker.chmod(0o755)
+        self.invoke("bash", "-euc", 'source "$1"; THINLTO_CACHE_DIR="$PWD"; '
+                    'LLD_LINK_LOCK_FILE="$CI_LLD_LOCK_FILE"; rewrite_llvm_ld_wrapper cfg-ld wrapper',
+                    "_", str(self.script)).check_returncode()
+        for target, conf in (("ffmpeg", "1"), ("ffmpeg", "0"), ("c-ares", "1"), ("curl", "0")):
+            for timed in (False, True):
+                result = self.invoke("bash", str(wrapper), "two words", "-Xlink=-opt:lldlto=2",
+                                     CI_THINLTO_TARGET="", CONF=conf, CI_CONFIGURE_TARGET=target,
+                                     CI_CONFIGURE_COUNTER=str(self.root / "cnt") if timed else "",
+                                     CI_CONFIGURE_TIMER=str(ROOT / "scripts/configure_probe.sh"))
+                self.assertEqual(result.returncode, 37, result.stderr)
+                expected = ["two words", "-Xlink=-opt:lldlto=2"]
+                if (target, conf) != ("ffmpeg", "1"):
+                    expected += ["-Xlink=-opt:lldlto=3", "-Xlink=-opt:lldltocgo=3"]
+                self.assertEqual(result.stdout.splitlines(), expected + ["--thinlto-jobs=2"])
+        self.assertEqual(self.trace.read_text().count("probe l "), 4)
+
     def test_ffmpeg_configure_independent_timing_and_counters(self):
         llvm = self.root / "toolchain/llvm"
         llvm.mkdir(parents=True)
@@ -531,7 +591,7 @@ finish_build_metrics "$2"
         self.assertIn("[ffmpeg-configure-compiler] phase=main timed=2/2", summary)
         self.assertIn("expected=O0,fno-lto matched=1 unverified=1 rsp=1", summary)
         self.assertIn("[ffmpeg-configure-linker] phase=main timed=2/2", summary)
-        self.assertIn("expected=O0,lto-O0,lto-CGO0 matched=1 unverified=1 rsp=0 xlink_lto=1 O0=2 lto_O0=2 lto_CGO0=2", summary)
+        self.assertIn("expected=O0,lto-O0,lto-CGO0 matched=2 unverified=0 rsp=0 xlink_lto=0 O0=2 lto_O0=2 lto_CGO0=2", summary)
         self.assertIn("O0=1 fno_lto=2", summary)
         self.assertNotIn("PRIVATE_VALUE", self.trace.read_text())
         self.assertNotIn("private.rsp", self.trace.read_text())

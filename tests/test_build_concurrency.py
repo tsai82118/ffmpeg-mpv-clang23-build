@@ -453,12 +453,14 @@ stop_ci_heartbeat
         import fcntl
         sys.path.insert(0, str(ROOT / "overlays"))
         self.addCleanup(sys.path.pop, 0)
-        from apply_build_limits import GUARD
+        from apply_build_limits import install_guard
 
         (self.root / "Makefile").write_text(
             "install:\n\t@echo installed >> result\n"
             "compile:\n\t@echo compiled > build\n", encoding="utf-8")
-        guard = shlex.split(GUARD.replace("${MINGW_INSTALL_PREFIX}/.ci-install.lock", self.env["CI_INSTALL_LOCK_FILE"]))
+        trace = self.root / "install.trace"
+        self.env["CI_THINLTO_TRACE"] = str(trace)
+        guard = shlex.split(install_guard("fixture").replace("${MINGW_INSTALL_PREFIX}/.ci-install.lock", self.env["CI_INSTALL_LOCK_FILE"]))
         helper = ("import sys; sys.path.insert(0,sys.argv[1]); from wave3_helper import install_lock\n"
                   "with install_lock():\n    open('helper', 'w').close()")
         # A Python helper, a standalone make and a CMake-wrapped make must
@@ -488,6 +490,15 @@ stop_ci_heartbeat
                 self.assertEqual(proc.wait(timeout=10), 0)
             self.assertEqual((self.root / "result").read_text().splitlines(), ["installed"] * 2)
             self.assertTrue((self.root / "helper").exists())
+            samples = [line.split() for line in trace.read_text().splitlines()]
+            self.assertCountEqual([row[1] for row in samples], ["fixture", "safe-make", "safe-make", "wave3"])
+            self.assertGreaterEqual(sum(float(row[2]) > 0.1 for row in samples), 3)
+            self.assertTrue(all(float(row[3]) >= 0 for row in samples))
+            for dest in (trace, self.root):
+                result = subprocess.run([*guard, "bash", "-c", "exit 37"], cwd=self.root,
+                                        env=dict(self.env, CI_THINLTO_TRACE=str(dest)), timeout=10)
+                self.assertEqual(result.returncode, 37)
+            self.assertEqual(len(trace.read_text().splitlines()), 5)
         finally:
             for proc in workers:
                 if proc.poll() is None:

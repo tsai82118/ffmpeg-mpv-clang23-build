@@ -628,6 +628,13 @@ gh() {
         self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_TERMINAL_THINLTO_JOBS"], 3)
         self.assertEqual(clean_gha["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], 4)
+        shell = subprocess.check_output([
+            sys.executable, "-B", str(REPO_ROOT / "scripts/detect_vm_resources.py"),
+            "--simulate-cpus", "4", "--simulate-ram-gb", "15.61", "--simulate-swap-gb", "9",
+            "--simulate-disk-gb", "96", "--shell",
+        ], text=True).splitlines()
+        for target in ("MPV", "FFMPEG"):
+            self.assertIn(f"AUTO_TERMINAL_{target}_THINLTO_JOBS='4'", shell)
         for available, expected in ((13.0, 4), (12.99, 3), (9.9, 2)):
             profile = vm.compute_profile(4, 15.61, available, 6.0, 140.0)
             self.assertEqual(profile["AUTO_TERMINAL_MPV_THINLTO_JOBS"], expected)
@@ -1443,13 +1450,13 @@ ExternalProject_Add(nested
                     self.assertEqual(actual, previous)
                 previous = actual
             self.assertIn("BUILD_COMMAND env FULL_LTO_PROMOTE=1 CCACHE_NAMESPACE=full-lto ninja -j${MAKEJOBS}", actual[1])
-            self.assertIn("INSTALL_COMMAND " + limits.GUARD + " env FULL_LTO_PROMOTE=1", actual[1])
-            self.assertIn("COMMAND " + limits.GUARD + " ${CMAKE_COMMAND}", actual[1])
+            self.assertIn("INSTALL_COMMAND " + limits.install_guard("opus") + " env FULL_LTO_PROMOTE=1", actual[1])
+            self.assertIn("COMMAND " + limits.install_guard("opus") + " ${CMAKE_COMMAND}", actual[1])
             self.assertIn('INSTALL_COMMAND ""', actual[2])
-            self.assertIn("BUILD_COMMAND " + limits.GUARD + " ${EXEC}", actual[2])
+            self.assertIn("BUILD_COMMAND " + limits.install_guard("mixed") + " ${EXEC}", actual[2])
             self.assertIn("BUILD_COMMAND ninja -C <BINARY_DIR> -j1", actual[2])
-            self.assertIn("INSTALL_COMMAND " + limits.GUARD + " ${MAKE} install", actual[2])
-            self.assertIn("COMMAND " + limits.GUARD + " python3 post_install.py", actual[2])
+            self.assertIn("INSTALL_COMMAND " + limits.install_guard("nested") + " ${MAKE} install", actual[2])
+            self.assertIn("COMMAND " + limits.install_guard("nested") + " python3 post_install.py", actual[2])
             if shutil.which("cmake") and shutil.which("ninja"):
                 build = root / "build"
                 for jobs in (2, 1):
@@ -1467,6 +1474,20 @@ ExternalProject_Add(nested
         self.assertLess(build_script.index("apply_wave3_parity.py"), build_script.index("apply_build_limits.py"))
         self.assertLess(build_script.index("apply_build_limits.py"), build_script.index("apply_full_lto_tiers.py"))
         self.assertIn('export CI_INSTALL_LOCK_FILE="$MINGW_PREFIX/.ci-install.lock"', build_script)
+
+    def test_configure_scope_and_idempotence(self):
+        limits = load_script_module(REPO_ROOT / "overlays/apply_build_limits.py", "configure_limits")
+        for pkg in ("c-ares", "libarchive", "libsdl2", "ngtcp2", "curl", "cairo", "other"):
+            base = "CONF=1 " if pkg in ("libarchive", "libsdl2", "cairo") else ""
+            recipe = (f"ExternalProject_Add({pkg}\n    CONFIGURE_COMMAND\n"
+                      "        ${EXEC} " + base + "${CMAKE_COMMAND} -GNinja\n"
+                      "    BUILD_COMMAND ${EXEC} cmake --build .\n)\n")
+            actual = limits.patch_commands(recipe, pkg)[0]
+            self.assertEqual(actual, limits.patch_commands(actual, pkg)[0])
+            self.assertEqual(actual.count("CONF=1"), int(bool(base) or pkg == "c-ares"))
+            self.assertEqual(actual.count(f"CI_CONFIGURE_TARGET={pkg} "), int(pkg != "other"))
+            self.assertIn("BUILD_COMMAND ${EXEC} cmake --build .", actual)
+            self.assertIn("${CMAKE_COMMAND} -GNinja", actual)
 
     def test_extract_whisper_version_fallbacks(self) -> None:
         helper = load_script_module(REPO_ROOT / "overlays" / "wave3_helper.py", "test_wave3_whisper_version")

@@ -969,12 +969,32 @@ if m_prog_cfg:
         f"{cfg_indent}_ci_ld_exec=(exec)\n"
         f'{cfg_indent}if [ -n "${{CI_CONFIGURE_COUNTER:-}}" ]; then\n'
         f"{cfg_indent}    printf 'l\\n' >> \"$CI_CONFIGURE_COUNTER\" 2>/dev/null || true\n"
-        f'{cfg_indent}    if [ "${{CONF:-0}}" = 1 ] && [ -r "${{CI_CONFIGURE_TIMER:-}}" ] && . "$CI_CONFIGURE_TIMER"; then\n'
-        f"{cfg_indent}        _ci_ld_prefix=(_ci_probe l)\n"
-        f"{cfg_indent}        _ci_ld_exec=(_ci_probe l)\n"
-        f'{cfg_indent}    fi\n'
-        f"{cfg_indent}fi\n"
-        f"{cfg_indent}# CI_CONFIGURE_LD_END\n"
+        + r"""    if [ -r "${CI_CONFIGURE_TIMER:-}" ] && . "$CI_CONFIGURE_TIMER"; then
+        _ci_ld_prefix=(_ci_probe l)
+        _ci_ld_exec=(_ci_probe l)
+    fi
+fi
+# MinGW forwards Xlink options after translating --lto-O0/--lto-CGO0.
+# Filter only the fast-build overrides for FFmpeg feature checks, even
+# when counters are unavailable. Keep all other arguments in order.
+if [[ "${CI_CONFIGURE_TARGET:-}" == ffmpeg && "${CONF:-0}" == 1 ]]; then
+    _ci_ffmpeg_probe_ld() {
+        local arg
+        local -a args=()
+        for arg in "$@"; do
+            case "$arg" in
+                -Xlink=-opt:lldlto=3|-Xlink=-opt:lldltocgo=3) continue ;;
+            esac
+            args+=("$arg")
+        done
+        "${_ci_probe_prefix[@]}" "${args[@]}"
+    }
+    _ci_probe_prefix=("${_ci_ld_prefix[@]}")
+    _ci_ld_prefix=(_ci_ffmpeg_probe_ld)
+    _ci_ld_exec=(_ci_ffmpeg_probe_ld)
+fi
+"""
+        + f"{cfg_indent}# CI_CONFIGURE_LD_END\n"
     )
     txt = txt[: m_prog_cfg.start()] + cfg_block + txt[m_prog_cfg.start() :]
 
@@ -1004,7 +1024,13 @@ if lock_file:
             f'{indent}            fi ;;\n'
             f'{indent}    esac\n'
             f'{indent}    if [ "$_ci_timed" = 0 ]; then\n'
-            f'{indent}        exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
+            # Timed non-CONF probes (curl/ngtcp2) include the existing LLD lock wait.
+            f'{indent}        if (( ${{#_ci_ld_prefix[@]}} )); then\n'
+            f'{indent}            set -- -x -o -- "$_CI_LLD_LOCK" "$PROG" "$@"\n'
+            f'{indent}            PROG=flock\n'
+            f'{indent}        else\n'
+            f'{indent}            exec flock -x -o -- "$_CI_LLD_LOCK" {cmd_body}\n'
+            f'{indent}        fi\n'
             f'{indent}    fi\n'
             f"{indent}fi\n"
             f"{indent}# CI_LLD_SERIALIZE_END\n"
@@ -1049,7 +1075,7 @@ counter_start = r"""if [[ -n "${CI_CONFIGURE_COUNTER:-}" ]]; then
 """
 counter = counter_start + "fi\n"
 hook = counter_start + r"""
-    if [[ "${CONF:-0}" == 1 && -r "${CI_CONFIGURE_TIMER:-}" ]] && source "$CI_CONFIGURE_TIMER"; then
+    if [[ -r "${CI_CONFIGURE_TIMER:-}" ]] && source "$CI_CONFIGURE_TIMER"; then
         CCACHE="_ci_probe c ${CCACHE:-}"
     fi
 fi
@@ -2141,7 +2167,7 @@ local -a MIRROR_ARGS=()
 local -a PIN_ARGS=()
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
-unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_TERMINAL_MPV_LINK_MAX CI_CONFIGURE_TIMER CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
+unset CI_CONFIGURE_ID CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_TERMINAL_MPV_LINK_MAX CI_CONFIGURE_TIMER CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR

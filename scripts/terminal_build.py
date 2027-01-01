@@ -367,16 +367,19 @@ def build(target: str, argv: list[str]) -> int:
 
 
 def configure(target: str, argv: list[str], cgroup: Path = Path("/sys/fs/cgroup")) -> int:
-    """Measure FFmpeg ExternalProject configure independently with explicit scope attribution."""
+    """Measure each selected ExternalProject configure independently with explicit scope attribution."""
+    if target not in metrics.CONFIGURE_PACKAGES:
+        return run(argv)
     trace = os.environ.get("CI_THINLTO_TRACE", "")
     budget_lock = os.environ.get("CI_BUILD_BUDGET_LOCK", "")
     child_env = dict(os.environ)
-    child_env.pop("CI_CONFIGURE_TARGET", None)
+    # CI_BUDGET_HELD prevents launcher recursion. Keep the target for LLD.
+    child_env["CI_CONFIGURE_ID"] = str(os.getpid())
 
     counter_path: Path | None = None
     statslog_path: Path | None = None
     if trace:
-        candidate = Path(f"{trace}.ffmpeg-cfg.{os.getpid()}.cnt")
+        candidate = Path(f"{trace}.{target}-cfg.{os.getpid()}.cnt")
         try:
             candidate.write_text("", encoding="ascii")
             counter_path = candidate
@@ -385,7 +388,7 @@ def configure(target: str, argv: list[str], cgroup: Path = Path("/sys/fs/cgroup"
         except OSError:
             counter_path = None
         if os.environ.get("CI_BUILD_PHASE") == "main" and not os.environ.get("CCACHE_DISABLE"):
-            statslog_path = Path(f"{trace}.ffmpeg-cfg.{os.getpid()}.ccache")
+            statslog_path = Path(f"{trace}.{target}-cfg.{os.getpid()}.ccache")
             child_env["CCACHE_STATSLOG"] = str(statslog_path)
 
     start_overlap = False
@@ -482,25 +485,25 @@ def configure(target: str, argv: list[str], cgroup: Path = Path("/sys/fs/cgroup"
             if sunc is not None:
                 shared_uncacheable = str(sunc)
 
-            if target == "ffmpeg":
-                record(
-                    "configure",
-                    target,
-                    f"{wall:.6f}",
-                    f"{child_cpu:.6f}",
-                    avg_cpus,
-                    cg_cpu_s,
-                    peer_overlap,
-                    cc_calls,
-                    ld_calls,
-                    cfg_hits,
-                    cfg_misses,
-                    cfg_uncacheable,
-                    shared_hits,
-                    shared_misses,
-                    shared_uncacheable,
-                    rc,
-                )
+            record(
+                "configure",
+                target,
+                f"{wall:.6f}",
+                f"{child_cpu:.6f}",
+                avg_cpus,
+                cg_cpu_s,
+                peer_overlap,
+                cc_calls,
+                ld_calls,
+                cfg_hits,
+                cfg_misses,
+                cfg_uncacheable,
+                shared_hits,
+                shared_misses,
+                shared_uncacheable,
+                rc,
+                os.getpid(),
+            )
         except Exception:
             pass
         return rc
