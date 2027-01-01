@@ -430,6 +430,15 @@ def cmd_install_ladspa(args: argparse.Namespace) -> int:
     return 0
 
 
+def report_stage_jobs(tool, jobs):
+    if os.environ.get("CI_STAGE_ID") and os.environ.get("CI_THINLTO_TRACE"):
+        try:
+            with open(os.environ["CI_THINLTO_TRACE"], "a", encoding="ascii") as stream:
+                print("stage-jobs", os.environ["CI_STAGE_ID"], tool, jobs, file=stream)
+        except (OSError, ValueError):
+            pass
+
+
 @contextmanager
 def install_lock(package: str = "wave3"):
     """Share the ExternalProject lock only while writing the target sysroot."""
@@ -755,6 +764,7 @@ def cmd_build_librsvg(args: argparse.Namespace) -> int:
     )
 
     jobs = str(effective_jobs)
+    report_stage_jobs("meson", jobs)
     subprocess.run(["meson", "compile", "-C", str(args.build), "-j", jobs], env=env, check=True)
     return _install_librsvg(args, env)
 
@@ -890,12 +900,14 @@ set(CMAKE_EXE_LINKER_FLAGS "" CACHE STRING "" FORCE)
         subprocess.run([*base_cmake, "-DGGML_VULKAN=OFF"], check=True)
 
     jobs = str(max(1, args.jobs))
+    report_stage_jobs("ninja", jobs)
     subprocess.run(["ninja", "-C", str(args.build), "-j", jobs], check=True)
     return _install_whisper(args, lib_dir)
 
 
 @install_lock("whisper")
 def _install_whisper(args: argparse.Namespace, lib_dir: Path) -> int:
+    report_stage_jobs("install", 1)
     subprocess.run(["ninja", "-C", str(args.build), "-j1", "install"], check=True)
 
     strip_shared_artifacts(args.prefix, ["*whisper*.dll*", "*ggml*.dll*"])

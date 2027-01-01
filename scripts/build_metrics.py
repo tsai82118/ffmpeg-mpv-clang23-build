@@ -135,6 +135,12 @@ def snapshot(phase, log):
         data["log"] = [None, 0]
     except OSError:
         pass
+    try:
+        from detect_vm_resources import detect_cpus
+        physical, affinity, quota, _ = detect_cpus()
+        data["cap"] = min(physical, affinity, quota or physical)
+    except Exception:
+        data["cap"] = None
     data["time"] = time.monotonic()
     return data
 
@@ -616,6 +622,12 @@ def report(phase, log, before):
         terminal_report(phase, lines)
         install_report(phase, lines)
         archive_report(phase, lines)
+        try:
+            from package_stage_report import stage_report
+            stage_report(phase, lines, before["time"], before.get("cap"),
+                         stamp_pools(log.parent / "build.ninja"), edges)
+        except Exception:
+            print(f"[package-stage-summary] phase={phase} status=diagnostics-unavailable")
     if phase == "main":
         print("[ccache] phase=main delta", cache_summary(before["ccache"], after["ccache"]))
         package_report(times, trace)

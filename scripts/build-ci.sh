@@ -963,8 +963,15 @@ if m_prog_pgo:
 m_prog_cfg = re.search(r'(?m)^([ \t]*)(?:exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$', txt)
 if m_prog_cfg:
     cfg_indent = m_prog_cfg.group(1)
+    # A literal wrapper flag is only a configured limit. Terminal drivers
+    # report the final backend decision independently after acquiring LLD.
+    limits = re.findall(r"(?<!\S)--thinlto-jobs=([1-9][0-9]{0,3})(?=\s|$)", m_prog_cfg[2])
+    limit = limits[0] if len(limits) == 1 else "na"
     cfg_block = (
         f"{cfg_indent}# CI_CONFIGURE_LD_BEGIN\n"
+        f'{cfg_indent}if [[ -n "${{CI_STAGE_ID:-}}" && -n "${{CI_THINLTO_TRACE:-}}" ]]; then\n'
+        f"""    {{ printf 'stage-ld %s {limit}\\n' "$CI_STAGE_ID" >> "$CI_THINLTO_TRACE"; }} 2>/dev/null || true\n"""
+        f"{cfg_indent}fi\n"
         f"{cfg_indent}_ci_ld_prefix=()\n"
         f"{cfg_indent}_ci_ld_exec=(exec)\n"
         f'{cfg_indent}if [ -n "${{CI_CONFIGURE_COUNTER:-}}" ]; then\n'
@@ -2167,7 +2174,7 @@ local -a MIRROR_ARGS=()
 local -a PIN_ARGS=()
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
-unset CI_CONFIGURE_ID CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_TERMINAL_MPV_LINK_MAX CI_CONFIGURE_TIMER CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
+unset CI_STAGE_ID CI_CONFIGURE_ID CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_TERMINAL_MPV_LINK_MAX CI_CONFIGURE_TIMER CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR

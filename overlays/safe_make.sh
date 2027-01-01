@@ -144,11 +144,22 @@ if [[ "$has_install" -eq 1 && -n "${CI_INSTALL_LOCK_FILE:-}" && "${CI_INSTALL_LO
     fi
     exec flock -x -o -- "$CI_INSTALL_LOCK_FILE" env CI_INSTALL_LOCK_HELD=1 bash "$0" "$@"
 fi
+stage_make_jobs() {
+    if [[ -n "${CI_STAGE_ID:-}" && -n "${CI_THINLTO_TRACE:-}" && "$1" =~ ^[1-9][0-9]{0,3}$ ]]; then
+        { printf 'stage-jobs %s %s %s\n' "$CI_STAGE_ID" "$2" "$1" >> "$CI_THINLTO_TRACE"; } 2>/dev/null || true
+    fi
+}
 if [[ "$is_install_only" -eq 1 && "${CI_SAFE_MAKE_SERIAL_INSTALL:-1}" != "0" ]]; then
+    stage_make_jobs 1 install
     clean_mf="$(_sanitize_makeflags_serial)"
     MAKEFLAGS="$clean_mf" MFLAGS="" CI_SAFE_MAKE_ACTIVE=1 exec "$make_bin" "${serial_args[@]}"
 fi
 
+if [[ " $* " == *" ci-terminal-objects "* ]]; then
+    stage_make_jobs "$effective_jobs" objects
+else
+    stage_make_jobs "$effective_jobs" make
+fi
 # Never replay an install or a serial failure. GNU make returns 2 for all
 # recipe failures, including compiler errors, OOM kills and disk exhaustion.
 export CI_SAFE_MAKE_ACTIVE=1
@@ -191,6 +202,7 @@ trace_retry() {
 trace_retry "first_exit=$rc reason=ETXTBSY retry=-B,-j1"
 echo "[safe-make] Text file busy in $PWD, forcing one serial rebuild (-B -j1)" >&2
 clean_mf="$(_sanitize_makeflags_serial)"
+stage_make_jobs 1 retry
 retry_rc=0
 MAKEFLAGS="$clean_mf" MFLAGS="" "$make_bin" --eval='.DELETE_ON_ERROR:' -B "${serial_args[@]}" || retry_rc=$?
 trace_retry "retry_exit=$retry_rc"

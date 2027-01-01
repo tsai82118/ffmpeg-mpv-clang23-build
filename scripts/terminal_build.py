@@ -273,6 +273,8 @@ def link(target: str, lock_path: str, argv: list[str], cgroup: Path | None = Non
             pass
 
         child_cpu = max(0.0, (ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime))
+        if os.environ.get("CI_STAGE_ID"):
+            record("stage-link", os.environ["CI_STAGE_ID"], jobs, f"{wait:.6f}")
         record("link", target, jobs, reason, f"{elapsed:.6f}", f"{child_cpu:.6f}",
                ru_after.ru_maxrss, f"{wait:.6f}", rc)
         try:

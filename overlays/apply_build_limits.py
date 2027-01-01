@@ -119,6 +119,14 @@ def patch_commands(text: str, package: str = "") -> tuple[str, int]:
 
 
 def apply(repo: Path) -> int:
+    loader = repo / "cmake/download_externalproject.cmake"
+    if loader.is_file():
+        source = loader.read_text(encoding="utf-8")
+        anchor = "include(${CMAKE_CURRENT_BINARY_DIR}/cmake/Modules/ExternalProject.cmake)"
+        hook = Path(__file__).resolve().with_name("package_stage.cmake")
+        if anchor in source and hook.is_file():
+            loader.write_text(source.replace(anchor, f'include("{hook.as_posix()}")', 1),
+                              encoding="utf-8", newline="\n")
     launcher = repo / "exec.in"
     if launcher.is_file():
         original = launcher.read_text(encoding="utf-8")

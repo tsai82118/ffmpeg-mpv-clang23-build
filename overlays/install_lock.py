@@ -25,6 +25,8 @@ def timed_lock(path, package):
                 try:
                     with open(trace, "a", encoding="ascii") as stream:
                         print(f"install {package} {acquired - start:.6f} {end - acquired:.6f}", file=stream)
+                        if os.environ.get("CI_STAGE_ID"):
+                            print("stage-wait", os.environ["CI_STAGE_ID"], f"{acquired - start:.6f}", file=stream)
                 except (OSError, UnicodeError):
                     pass
 
