@@ -306,23 +306,29 @@ def compile_resource_limit(cgroup: Path = Path("/sys/fs/cgroup")) -> tuple[int, 
     return jobs, "available" if jobs == 3 else "limited"
 
 
+def link_cap(target: str) -> int:
+    if target in ("ffmpeg", "mpv") and os.environ.get(f"CI_TERMINAL_{target.upper()}_LINK_MAX") == "4":
+        return 4
+    return 3
+
+
 def link_limit(
     target: str,
     *,
     phase: str = "",
-    max_ffmpeg_jobs: int = 3,
+    max_link_jobs: int = 3,
     budget_lock: str = "",
     cgroup: Path | None = None,
     peer_busy: bool = False,
     four_disabled: bool = False,
     pgo_active: bool = False,
 ) -> tuple[int, str, dict[str, Any]]:
-    """Separate link policy: mpv stays 2->3; only eligible FFmpeg main final links may reach 4."""
+    """Only isolated main links with reliable live accounting can borrow a fourth job."""
     snap = probe_resources(cgroup if cgroup is not None else Path("/sys/fs/cgroup"))
     jobs, reason = live_limit() if cgroup is None else live_limit(cgroup)
     if jobs < 3:
         return 2, reason, snap
-    if not (target == "ffmpeg" and phase == "main" and max_ffmpeg_jobs >= 4 and budget_lock and not pgo_active):
+    if not (target in ("ffmpeg", "mpv") and phase == "main" and max_link_jobs == 4 and budget_lock and not pgo_active):
         return 3, "available", snap
     if four_disabled:
         return 3, "cooldown", snap
@@ -347,7 +353,7 @@ def link_limit(
         return 2, "limited", snap
     if vm.terminal_thinlto_jobs(2, eff_cpus, eff_ram, avail_ram, free_swap) < 3:
         return 2, "limited", snap
-    selected = vm.terminal_ffmpeg_thinlto_jobs(2, eff_cpus, eff_ram, avail_ram, free_swap)
+    selected = vm.terminal_link_jobs(target, 2, eff_cpus, eff_ram, avail_ram, free_swap)
     return (4, "available", snap) if selected >= 4 else (3, "limited", snap)
 
 
@@ -394,13 +400,12 @@ def adjust_link(
     if target not in ("ffmpeg", "mpv") or base != "2":
         return base, base, "fixed", {}
     environ = os.environ
-    max_ffmpeg_jobs = 4 if environ.get("CI_TERMINAL_FFMPEG_LINK_MAX") == "4" else 3
     pgo_active = bool(environ.get("CI_PGO_CLANG_FLAGS") or environ.get("CI_PGO_LLD_FLAGS"))
     try:
         jobs, reason, snap = link_limit(
             target,
             phase=environ.get("CI_BUILD_PHASE", ""),
-            max_ffmpeg_jobs=max_ffmpeg_jobs,
+            max_link_jobs=link_cap(target),
             budget_lock=environ.get("CI_BUILD_BUDGET_LOCK", ""),
             cgroup=cgroup,
             peer_busy=peer_busy,
@@ -436,5 +441,5 @@ def adjust(
 
 if __name__ == "__main__":
     command = sys.argv[1:]
-    adjust(command, os.environ.get("CI_THINLTO_TARGET", ""))
+    adjust(command, os.environ.get("CI_THINLTO_TARGET", ""), peer_busy=True)  # No exclusive peer lease.
     os.execvp(command[0], command)

@@ -351,7 +351,7 @@ finish_build_metrics "$2"
             thin.vm.detect_memory = lambda: ram
             thin.vm._meminfo_bytes = lambda k: 14 * 2**30 if k == "MemAvailable" else 6 * 2**30
             thin.vm.detect_cpus = lambda: (4, 4, 4.0, 4)
-            sys.exit(build.link("ffmpeg", sys.argv[2], sys.argv[3:], cgroup=cg))
+            sys.exit(build.link(os.environ.get("TEST_TARGET", "ffmpeg"), sys.argv[2], sys.argv[3:], cgroup=cg))
         """))
         env4 = dict(self.env, CI_TERMINAL_FFMPEG_LINK_MAX="4", FAKE_CG=str(cg),
                     SIM_CG_EVENTS=str(cg / "memory.events"))
@@ -400,6 +400,25 @@ finish_build_metrics "$2"
             self.assertEqual(res_parent.returncode, 0, res_parent.stderr)
         self.assertIn("--thinlto-jobs=4", (self.root / "ld.args").read_text().splitlines()[-1])
 
+        mpv_env = dict(env4, TEST_TARGET="mpv", CI_TERMINAL_MPV_LINK_MAX="4")
+
+        def check_link(env, expected):
+            subprocess.run(ld_cmd, check=True, cwd=self.root, env=env, capture_output=True, timeout=5)
+            self.assertIn(f"--thinlto-jobs={expected}", (self.root / "ld.args").read_text().splitlines()[-1])
+
+        # Exercise the actual parent lease through the overlay launcher too.
+        parent = subprocess.run([str(self.launcher), *ld_cmd], cwd=self.root, timeout=10,
+                                env=dict(mpv_env, CI_THINLTO_TARGET="mpv"), capture_output=True, text=True)
+        self.assertEqual(parent.returncode, 0, parent.stderr)
+        self.assertIn("--thinlto-jobs=4", (self.root / "ld.args").read_text().splitlines()[-1])
+        for target, own, other in (("mpv", mpv_env, env4), ("ffmpeg", env4, mpv_env)):
+            with open(f"{self.trace}.{target}.active", "a") as active:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                check_link(own, 4)
+                check_link(other, 3)
+        check_link(dict(env4, TEST_TARGET="mpv"), 3)
+        check_link(dict(mpv_env, CI_PGO_LLD_FLAGS="enabled"), 3)
+
         # 4) Ordinary linker failure (rc=37, healthy resources) does NOT trip circuit breaker.
         res_ord = subprocess.run(ld_cmd, check=False, cwd=self.root, env=dict(env4, FAKE_RC="37"),
                                  capture_output=True, text=True, timeout=5)
@@ -420,6 +439,8 @@ finish_build_metrics "$2"
         self.assertEqual(res_cool.returncode, 0)
         self.assertIn("--thinlto-jobs=3", (self.root / "ld.args").read_text().splitlines()[-1])
         self.assertIn("ffmpeg 3 cooldown", self.trace.read_text())
+        check_link(mpv_env, 3)
+        self.assertIn("mpv 3 cooldown", self.trace.read_text())
 
         # 6) Diagnostic failure (unreadable/corrupt cgroup) degrades to n/a without masking rc.
         bad_cg = self.root / "missing_cg"
@@ -476,9 +497,10 @@ finish_build_metrics "$2"
             set -e
             echo "argv=$*"
             echo "stderr-check" >&2
-            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe1.c
-            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe2.c
-            CONF=1 bash "$PWD/cfg-ld" probe.o --thinlto-jobs=2 -o probe.exe
+            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe1.c -O3 -flto -O0 -fno-lto -DPRIVATE_VALUE
+            CONF=1 bash "$PWD/toolchain/llvm/llvm-compiler.in" -c probe2.c -O0 -fno-lto -O3 @private.rsp
+            CONF=1 bash "$PWD/cfg-ld" probe.o --thinlto-jobs=2 -o probe.exe -O0 --lto-O0 --lto-CGO0
+            CONF=1 bash "$PWD/cfg-ld" -Xlink=-opt:lldlto=3 -O0 --lto-O0 --lto-CGO0
             exit "${CFG_RC:-0}"
         """))
         mini_cfg.chmod(0o755)
@@ -499,8 +521,21 @@ finish_build_metrics "$2"
         self.assertIsNotNone(match, cfg_lines[0])
         self.assertGreater(float(match[2]), 0)
         self.assertEqual(match[7], "2")
-        self.assertEqual(match[8], "1")
+        self.assertEqual(match[8], "2")
         self.assertEqual(match[15], "0")
+
+        report = io.StringIO()
+        with contextlib.redirect_stdout(report):
+            metrics.terminal_report("main", lines)
+        summary = report.getvalue()
+        self.assertIn("[ffmpeg-configure-compiler] phase=main timed=2/2", summary)
+        self.assertIn("expected=O0,fno-lto matched=1 unverified=1 rsp=1", summary)
+        self.assertIn("[ffmpeg-configure-linker] phase=main timed=2/2", summary)
+        self.assertIn("expected=O0,lto-O0,lto-CGO0 matched=1 unverified=1 rsp=0 xlink_lto=1 O0=2 lto_O0=2 lto_CGO0=2", summary)
+        self.assertIn("O0=1 fno_lto=2", summary)
+        self.assertNotIn("PRIVATE_VALUE", self.trace.read_text())
+        self.assertNotIn("private.rsp", self.trace.read_text())
+        self.assertGreater(sum(float(m[8]) for line in lines if (m := metrics.PROBE.fullmatch(line))), 0)
 
         # Peer holding budget lock -> peer_overlap=yes, and failing configure preserves exact rc.
         with self.trace.open("a") as lease:

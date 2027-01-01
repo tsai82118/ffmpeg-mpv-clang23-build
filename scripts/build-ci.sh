@@ -871,6 +871,10 @@ txt = re.sub(
     txt,
 )
 
+# Restore the vendor invocation before reapplying the wrapper.
+ld_prefix = '"${_ci_ld_prefix[@]}" '
+exec_prefix = '"${_ci_ld_exec[@]}" '
+txt = txt.replace(ld_prefix + '"$PROG"', '"$PROG"').replace(exec_prefix + '"$PROG"', 'exec "$PROG"')
 txt = re.sub(
     r'(?ms)^[ \t]*# CI_CONFIGURE_LD_BEGIN\n.*?^[ \t]*# CI_CONFIGURE_LD_END\n',
     "",
@@ -961,8 +965,14 @@ if m_prog_cfg:
     cfg_indent = m_prog_cfg.group(1)
     cfg_block = (
         f"{cfg_indent}# CI_CONFIGURE_LD_BEGIN\n"
+        f"{cfg_indent}_ci_ld_prefix=()\n"
+        f"{cfg_indent}_ci_ld_exec=(exec)\n"
         f'{cfg_indent}if [ -n "${{CI_CONFIGURE_COUNTER:-}}" ]; then\n'
         f"{cfg_indent}    printf 'l\\n' >> \"$CI_CONFIGURE_COUNTER\" 2>/dev/null || true\n"
+        f'{cfg_indent}    if [ "${{CONF:-0}}" = 1 ] && [ -r "${{CI_CONFIGURE_TIMER:-}}" ] && . "$CI_CONFIGURE_TIMER"; then\n'
+        f"{cfg_indent}        _ci_ld_prefix=(_ci_probe l)\n"
+        f"{cfg_indent}        _ci_ld_exec=(_ci_probe l)\n"
+        f'{cfg_indent}    fi\n'
         f"{cfg_indent}fi\n"
         f"{cfg_indent}# CI_CONFIGURE_LD_END\n"
     )
@@ -1001,6 +1011,11 @@ if lock_file:
         )
         txt = txt[: m_prog.start()] + guard_block + txt[m_prog.start() :]
 
+if m_prog_cfg:
+    # Preserve exec outside Configure, but use a shell function for timed probes.
+    txt = re.sub(r'(?m)^([ \t]*)(exec[ \t]+)?("\$PROG"[ \t]+[^\n]+)$',
+                 lambda m: m[1] + (exec_prefix if m[2] else ld_prefix) + m[3], txt, count=1)
+
 if txt != orig:
     p.write_text(txt, encoding="utf-8", newline="\n")
     if mode == "wrapper":
@@ -1029,6 +1044,16 @@ p = Path(sys.argv[1])
 orig = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 marker = "# CI_NO_PROFILE_OPT_GUARD"
 end_marker = "# CI_NO_PROFILE_OPT_GUARD_END"
+counter_start = r"""if [[ -n "${CI_CONFIGURE_COUNTER:-}" ]]; then
+    printf 'c\n' >> "$CI_CONFIGURE_COUNTER" 2>/dev/null || true
+"""
+counter = counter_start + "fi\n"
+hook = counter_start + r"""
+    if [[ "${CONF:-0}" == 1 && -r "${CI_CONFIGURE_TIMER:-}" ]] && source "$CI_CONFIGURE_TIMER"; then
+        CCACHE="_ci_probe c ${CCACHE:-}"
+    fi
+fi
+"""
 if (
     marker in orig
     and end_marker in orig
@@ -1036,29 +1061,11 @@ if (
     and "unset CI_PGO_LLD_FLAGS" in orig
     and "$_CI_PGO_C" in orig
     and "# CI_COMPILE_TIMING" in orig
-    and "CI_CONFIGURE_COUNTER" in orig
 ):
-    sys.exit(0)
-
-if (
-    marker in orig
-    and end_marker in orig
-    and "CI_PGO_CLANG_FLAGS" in orig
-    and "unset CI_PGO_LLD_FLAGS" in orig
-    and "$_CI_PGO_C" in orig
-    and "# CI_COMPILE_TIMING" in orig
-    and "CI_CONFIGURE_COUNTER" not in orig
-):
-    hook = (
-        "# CI_COMPILE_TIMING\n"
-        'if [[ -n "${CI_CONFIGURE_COUNTER:-}" ]]; then\n'
-        "    printf 'c\\n' >> \"$CI_CONFIGURE_COUNTER\" 2>/dev/null || true\n"
-        "fi\n"
-    )
-    upgraded = orig.replace("# CI_COMPILE_TIMING\n", hook, 1)
-    if upgraded != orig:
+    if "CI_CONFIGURE_TIMER" not in orig:
+        anchor = "# CI_COMPILE_TIMING\n"
+        upgraded = orig.replace(counter, "", 1).replace(anchor, anchor + hook, 1)
         p.write_text(upgraded, encoding="utf-8", newline="\n")
-        print(f"  [ci-pgo] Guarded @CLANG_FLAGS@ and CI_PGO_CLANG_FLAGS in {p}")
     sys.exit(0)
 
 txt = re.sub(
@@ -1128,11 +1135,7 @@ guard = (
 )
 # Use Bash's built-in timer. Never launch a Python process per object, or
 # redirect compiler stderr into the trace. Keep the vendor command verbatim.
-timed = r"""# CI_COMPILE_TIMING
-if [[ -n "${CI_CONFIGURE_COUNTER:-}" ]]; then
-    printf 'c\n' >> "$CI_CONFIGURE_COUNTER" 2>/dev/null || true
-fi
-_ci_compile() {""" + "\n" + cmd_line + r"""
+timed = "# CI_COMPILE_TIMING\n" + hook + r"""_ci_compile() {""" + "\n" + cmd_line + r"""
 }
 if [[ -n "${CI_TERMINAL_DRIVER:-}" && -n "${EPOCHREALTIME:-}" &&
       "${CI_THINLTO_TARGET:-}" =~ ^(ffmpeg|mpv)$ && "${CONF:-0}" != 1 &&
@@ -2138,7 +2141,7 @@ local -a MIRROR_ARGS=()
 local -a PIN_ARGS=()
 CI_THINLTO_TRACE=""
 CI_THINLTO_HELPER=""
-unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
+unset CI_THINLTO_TARGET CI_BUDGET_HELD CI_TERMINAL_DRIVER CI_BUILD_BUDGET_LOCK CI_BUILD_PHASE CI_PROFILE_PACKAGE CI_TERMINAL_FFMPEG_LINK_MAX CI_TERMINAL_MPV_LINK_MAX CI_CONFIGURE_TIMER CI_CONFIGURE_TARGET CI_CONFIGURE_COUNTER
 CI_ERROR_LINE=""
 CI_RETRY_LOG=""
 trap 'CI_ERROR_LINE=${CI_ERROR_LINE:-$LINENO}' ERR
@@ -2213,14 +2216,22 @@ if [[ -z "$USER_LTO_JOBS_OVERRIDE" && "$ENABLE_FAST_OPT" == 1 && "$SERIALIZE_LLD
 fi
 export CI_THINLTO_HELPER
 TERMINAL_FFMPEG_THINLTO_JOBS="$TERMINAL_THINLTO_JOBS"
+TERMINAL_MPV_THINLTO_JOBS="$TERMINAL_THINLTO_JOBS"
+CI_TERMINAL_MPV_LINK_MAX=""
 CI_TERMINAL_FFMPEG_LINK_MAX=""
 if [[ -n "${CI_THINLTO_HELPER:-}" && -z "${USER_JOBS_OVERRIDE:-}${USER_TOP_JOBS_OVERRIDE:-}${USER_LTO_JOBS_OVERRIDE:-}" &&
       -z "${USER_CARGO_JOBS_OVERRIDE:-}${USER_CARGO_JOBS_ENV:-}" &&
-      "${SUB_MAKEJOBS:-}" == 2 && "${AUTO_JOB_BUDGET:-0}" -ge 4 &&
-      "${AUTO_TERMINAL_FFMPEG_THINLTO_JOBS:-$TERMINAL_THINLTO_JOBS}" == 4 ]]; then
-    TERMINAL_FFMPEG_THINLTO_JOBS=4
-    CI_TERMINAL_FFMPEG_LINK_MAX=4
+      "${SUB_MAKEJOBS:-}" == 2 && "${AUTO_JOB_BUDGET:-0}" -ge 4 ]]; then
+    if [[ "${AUTO_TERMINAL_FFMPEG_THINLTO_JOBS:-}" == 4 ]]; then
+        TERMINAL_FFMPEG_THINLTO_JOBS=4
+        CI_TERMINAL_FFMPEG_LINK_MAX=4
+    fi
+    if [[ "${AUTO_TERMINAL_MPV_THINLTO_JOBS:-}" == 4 ]]; then
+        TERMINAL_MPV_THINLTO_JOBS=4
+        CI_TERMINAL_MPV_LINK_MAX=4
+    fi
 fi
+export CI_TERMINAL_MPV_LINK_MAX
 export CI_TERMINAL_FFMPEG_LINK_MAX
 CARGO_BUILD_JOBS="${USER_CARGO_JOBS_OVERRIDE:-${USER_CARGO_JOBS_ENV:-$AUTO_CARGO_BUILD_JOBS}}"
 FULL_LTO_TIER="$AUTO_FULL_LTO_TIER"
@@ -2628,7 +2639,7 @@ if [[ "$FULL_LTO_TIER" != "off" ]]; then
     fi
 fi
 
-log "[lto] requested=$USER_FULL_LTO_TIER effective_tier=$FULL_LTO_TIER full_c=${ACTIVE_FULL_LTO_C_PKGS:-none} full_rust=${ACTIVE_FULL_LTO_RUST_PKGS:-none} thin_jobs=$THINLTO_JOBS terminal_thin_limit=$TERMINAL_THINLTO_JOBS ffmpeg_link_limit=$TERMINAL_FFMPEG_THINLTO_JOBS"
+log "[lto] requested=$USER_FULL_LTO_TIER effective_tier=$FULL_LTO_TIER full_c=${ACTIVE_FULL_LTO_C_PKGS:-none} full_rust=${ACTIVE_FULL_LTO_RUST_PKGS:-none} thin_jobs=$THINLTO_JOBS terminal_thin_limit=$TERMINAL_THINLTO_JOBS ffmpeg_link_limit=$TERMINAL_FFMPEG_THINLTO_JOBS mpv_link_limit=$TERMINAL_MPV_THINLTO_JOBS"
 CI_STAGE=ninja
 local -a failed_steps
 NINJA_LOG="$WORK_DIR/ninja-${GCC_ARCH}.log"

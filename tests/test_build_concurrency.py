@@ -315,10 +315,12 @@ parse_args "$@"
 CI_THINLTO_HELPER=""
 AUTO_THINLTO_JOBS=2
 AUTO_TERMINAL_THINLTO_JOBS=3
+AUTO_TERMINAL_MPV_THINLTO_JOBS="${FAKE_MPV_MAX:-4}"
 AUTO_TERMINAL_FFMPEG_THINLTO_JOBS="${FAKE_FF_MAX:-4}"
 SUB_MAKEJOBS="${USER_JOBS_OVERRIDE:-2}"
 AUTO_JOB_BUDGET="${FAKE_BUDGET:-4}"
 """ + source[start:end] + """
+echo "mpv_limit=$TERMINAL_MPV_THINLTO_JOBS env=${CI_TERMINAL_MPV_LINK_MAX:-off}"
 echo "ff_limit=$TERMINAL_FFMPEG_THINLTO_JOBS env=${CI_TERMINAL_FFMPEG_LINK_MAX:-off}"
 """
         cases = [
@@ -331,6 +333,7 @@ echo "ff_limit=$TERMINAL_FFMPEG_THINLTO_JOBS env=${CI_TERMINAL_FFMPEG_LINK_MAX:-
             (["--no-fast-opt"], {}, "ff_limit=2 env=off"),
             ([], {"SERIALIZE_LLD_LINKS": "0"}, "ff_limit=2 env=off"),
             ([], {"FAKE_BUDGET": "3"}, "ff_limit=3 env=off"),
+            ([], {"FAKE_MPV_MAX": "3"}, "ff_limit=4 env=4"),
             ([], {"FAKE_FF_MAX": "3"}, "ff_limit=3 env=off"),
         ]
         for args, extra, expected in cases:
@@ -342,6 +345,12 @@ echo "ff_limit=$TERMINAL_FFMPEG_THINLTO_JOBS env=${CI_TERMINAL_FFMPEG_LINK_MAX:-
                                      env=env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn(expected, run.stdout)
+                mpv = expected.replace("ff_limit", "mpv_limit")
+                if "FAKE_MPV_MAX" in extra:
+                    mpv = "mpv_limit=3 env=off"
+                if "FAKE_FF_MAX" in extra:
+                    mpv = "mpv_limit=4 env=4"
+                self.assertIn(mpv, run.stdout)
 
     def test_cpu_heartbeat_interval_and_phase_reset(self):
         body = """

@@ -192,10 +192,9 @@ def link(target: str, lock_path: str, argv: list[str], cgroup: Path | None = Non
         four_disabled = bool(no4_marker and no4_marker.exists())
         want_four = bool(
             os.environ.get("CI_THINLTO_HELPER")
-            and target == "ffmpeg"
             and base_jobs == "2"
             and os.environ.get("CI_BUILD_PHASE") == "main"
-            and os.environ.get("CI_TERMINAL_FFMPEG_LINK_MAX") == "4"
+            and thin.link_cap(target) == 4
             and budget_lock
             and not pgo_active
             and not four_disabled
@@ -205,8 +204,10 @@ def link(target: str, lock_path: str, argv: list[str], cgroup: Path | None = Non
         with contextlib.ExitStack() as peer_stack:
             if want_four:
                 try:
-                    peer_file = peer_stack.enter_context(open(f"{budget_lock}.peers", "a"))
-                    fcntl.flock(peer_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    other = "mpv" if target == "ffmpeg" else "ffmpeg"
+                    for suffix in ("peers", f"{other}.active"):
+                        peer_file = peer_stack.enter_context(open(f"{budget_lock}.{suffix}", "a"))
+                        fcntl.flock(peer_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     peer_stack.close()
                     peer_busy = True
@@ -342,9 +343,8 @@ def build(target: str, argv: list[str]) -> int:
     rc = 0
     with open(lock_path, "a") if lock_path else contextlib.nullcontext() as lock:
         jobs, reason = reserve(target, argv, lock)
-        # Non-FFmpeg builds (mpv) hold .peers shared so FFmpeg 4-job links see them.
-        # FFmpeg itself does NOT hold .peers during Phase B, avoiding self-deadlock.
-        with open(f"{lock_path}.peers", "a") if (lock_path and target != "ffmpeg") else contextlib.nullcontext() as peer:
+        # Each terminal link must exclude its own parent but see the other target.
+        with open(f"{lock_path}.{target}.active", "a") if lock_path else contextlib.nullcontext() as peer:
             if peer is not None:
                 fcntl.flock(peer, fcntl.LOCK_SH)
             before = cache_stats()
@@ -380,6 +380,7 @@ def configure(target: str, argv: list[str], cgroup: Path = Path("/sys/fs/cgroup"
         try:
             candidate.write_text("", encoding="ascii")
             counter_path = candidate
+            child_env["CI_CONFIGURE_TIMER"] = str(Path(__file__).with_name("configure_probe.sh"))
             child_env["CI_CONFIGURE_COUNTER"] = str(counter_path)
         except OSError:
             counter_path = None

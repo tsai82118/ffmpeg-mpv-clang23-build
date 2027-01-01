@@ -628,6 +628,9 @@ gh() {
         self.assertEqual(clean_gha["AUTO_THINLTO_JOBS"], 2)
         self.assertEqual(clean_gha["AUTO_TERMINAL_THINLTO_JOBS"], 3)
         self.assertEqual(clean_gha["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], 4)
+        for available, expected in ((13.0, 4), (12.99, 3), (9.9, 2)):
+            profile = vm.compute_profile(4, 15.61, available, 6.0, 140.0)
+            self.assertEqual(profile["AUTO_TERMINAL_MPV_THINLTO_JOBS"], expected)
         for avail_gb, expected_ff in ((12.0, 4), (11.9, 3), (10.0, 3), (9.9, 2)):
             p = vm.compute_profile(4, 15.61, avail_gb, 6.0, 140.0)
             self.assertEqual(p["AUTO_TERMINAL_FFMPEG_THINLTO_JOBS"], expected_ff)
@@ -855,36 +858,41 @@ gh() {
             v2 = Path(tmp) / "v2"
             v2.mkdir()
             make_v2(v2)
+            for phase, pgo, expected in (("main", False, 4), ("pgo-gen", False, 3), ("main", True, 3)):
+                self.assertEqual(link.link_limit("mpv", phase=phase, max_link_jobs=4,
+                                                 budget_lock="/tmp/b", cgroup=v2, pgo_active=pgo)[0], expected)
             # Eligible FFmpeg main final link borrows 4 jobs.
             jobs, reason, snap = link.link_limit(
-                "ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2
+                "ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2
             )
             self.assertEqual((jobs, reason), (4, "available"))
             self.assertEqual(snap["cgroup_mode"], "v2")
             self.assertTrue(snap["strict_accounting_ok"])
             # Compile policy is strictly capped at 3 even on abundant resources.
             self.assertEqual(link.compile_resource_limit(v2), (3, "available"))
-            with mock.patch.dict(os.environ, {"CI_TERMINAL_FFMPEG_LINK_MAX": "4"}):
+            # Restoring os.environ in place drops empty Git config values on Windows.
+            with mock.patch.object(os, "environ", dict(os.environ, CI_TERMINAL_FFMPEG_LINK_MAX="4",
+                                                       CI_TERMINAL_MPV_LINK_MAX="4")):
                 self.assertEqual(link.compile_resource_limit(v2), (3, "available"))
 
             # Non-eligible targets/phases/PGO/missing lock stay <= 3.
             for kwargs in (
-                {"target": "mpv", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b"},
-                {"target": "ffmpeg", "phase": "pgo-gen", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b"},
-                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 3, "budget_lock": "/tmp/b"},
-                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": ""},
-                {"target": "ffmpeg", "phase": "main", "max_ffmpeg_jobs": 4, "budget_lock": "/tmp/b", "pgo_active": True},
+                {"target": "mpv", "phase": "main", "max_link_jobs": 3, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "pgo-gen", "max_link_jobs": 4, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "main", "max_link_jobs": 3, "budget_lock": "/tmp/b"},
+                {"target": "ffmpeg", "phase": "main", "max_link_jobs": 4, "budget_lock": ""},
+                {"target": "ffmpeg", "phase": "main", "max_link_jobs": 4, "budget_lock": "/tmp/b", "pgo_active": True},
             ):
                 self.assertEqual(link.link_limit(cgroup=v2, **kwargs)[:2], (3, "available"))
 
             # Cooldown & busy fallbacks stay at 3.
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b",
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b",
                                 cgroup=v2, four_disabled=True)[:2],
                 (3, "cooldown"),
             )
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b",
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b",
                                 cgroup=v2, peer_busy=True)[:2],
                 (3, "busy"),
             )
@@ -892,19 +900,19 @@ gh() {
             # Tight memory.high (11 GiB free) -> 3 limited; very tight (7 GiB free) -> 2 limited.
             make_v2(v2, mem_high=str(13 * 2**30), mem_cur=str(2 * 2**30))
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (3, "limited"),
             )
             make_v2(v2, mem_high=str(9 * 2**30), mem_cur=str(2 * 2**30))
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (2, "limited"),
             )
 
             # CPU quota 3.5 -> 3 limited for link, 2 limited for compile.
             make_v2(v2, cpu_max="350000 100000")
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (2, "limited"),
             )
             make_v2(v2, cpu_max="399999 100000")
@@ -913,7 +921,7 @@ gh() {
             # Missing cpu.max -> accounting fallback for 4-job link, unknown for compile.
             (v2 / "cpu.max").unlink()
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (3, "accounting"),
             )
             self.assertEqual(link.compile_resource_limit(v2), (2, "unknown"))
@@ -921,12 +929,12 @@ gh() {
             # Swap and OOM fall back to 2.
             make_v2(v2, swap_cur="4096")
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (2, "swap"),
             )
             make_v2(v2, events="oom 1\noom_kill 0\n")
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (2, "oom"),
             )
 
@@ -934,7 +942,7 @@ gh() {
             make_v2(v2)
             ram["avail_ram_gb"] = 11.0
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v2)[:2],
                 (3, "limited"),
             )
             ram["avail_ram_gb"] = 14.0
@@ -944,19 +952,19 @@ gh() {
             v1.mkdir()
             make_v1(v1, memsw_usage=str(2 * 2**30), memsw_limit=str(22 * 2**30))
             jobs_v1, reason_v1, snap_v1 = link.link_limit(
-                "ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1
+                "ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v1
             )
             self.assertEqual((jobs_v1, reason_v1, snap_v1["cgroup_mode"]), (4, "available", "v1"))
             self.assertEqual(link.compile_resource_limit(v1), (3, "available"))
             make_v1(v1, failcnt="3")
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
                 (2, "pressure"),
             )
             self.assertEqual(link.compile_resource_limit(v1), (2, "pressure"))
             make_v1(v1, memsw_usage=str(2 * 2**30 + 4096), memsw_limit=str(22 * 2**30))
             self.assertEqual(
-                link.link_limit("ffmpeg", phase="main", max_ffmpeg_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
+                link.link_limit("ffmpeg", phase="main", max_link_jobs=4, budget_lock="/tmp/b", cgroup=v1)[:2],
                 (2, "swap"),
             )
             (v1 / "memory/memory.limit_in_bytes").unlink()
@@ -1027,7 +1035,7 @@ gh() {
                 mock.patch.object(metrics, "CGROUP", Path(tmp)), \
                 mock.patch.object(metrics, "probe", return_value=""), \
                 mock.patch.object(metrics.time, "monotonic", side_effect=[1.0, 2.0]), \
-                mock.patch.dict(os.environ, {"CI_THINLTO_TRACE": str(Path(tmp) / "trace")}), \
+                mock.patch.object(os, "environ", dict(os.environ, CI_THINLTO_TRACE=str(Path(tmp) / "trace"))), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             (Path(tmp) / "trace").write_text(
                 "ffmpeg 4 available\nffmpeg 3 busy\nffmpeg 3 cooldown\nffmpeg 3 accounting\n",
@@ -4115,8 +4123,9 @@ endif
                     calls.append(env.copy())
                     return subprocess.CompletedProcess(command, statuses[len(calls) - 1], b"", b"")
 
-                with (mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="test.existing",
-                                      GIT_CONFIG_VALUE_0="keep", GIT_HTTP_LOW_SPEED_TIME="60"),
+                fake_env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="test.existing",
+                                GIT_CONFIG_VALUE_0="keep", GIT_HTTP_LOW_SPEED_TIME="60")
+                with (mock.patch.object(os, "environ", fake_env),
                       mock.patch.object(mirrors.subprocess, "run", side_effect=fake_run)):
                     self.assertEqual(mirrors.prefetch(build, {"mujs": "a" * 40}), statuses[-1])
                     self.assertEqual(os.environ["GIT_CONFIG_COUNT"], "1")

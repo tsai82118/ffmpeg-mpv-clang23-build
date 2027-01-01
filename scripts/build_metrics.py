@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, namedtuple
 from pathlib import Path
 
 NA = "n/a"
@@ -273,9 +273,48 @@ def compile_summary(calls):
             f"cpu_s={cpu:.3f} avg_cpus={cores}")
 
 
+# Only bounded categories and timings from the Bash wrappers, never command lines.
+PROBE = re.compile(
+    rf"probe ([cl]) (zero|other|none) (off|on|none) (zero|other|none) (zero|other|none) ([01]) ([01]) "
+    rf"{SECONDS} {SECONDS} {SECONDS}"
+)
+
+
+Probe = namedtuple("Probe", "kind opt lto llvm cgo rsp xlink wall user system")
+
+
+def report_probes(phase, tool, calls, samples):
+    if tool == "compiler":
+        flags = "O0,fno-lto"
+        details = f"fno_lto={sum(s.lto == 'off' for s in samples)}"
+
+        def expected(s):
+            return s.opt == "zero" and s.lto == "off"
+    else:
+        flags = "O0,lto-O0,lto-CGO0"
+        details = (f"lto_O0={sum(s.llvm == 'zero' for s in samples)} "
+                   f"lto_CGO0={sum(s.cgo == 'zero' for s in samples)}")
+
+        def expected(s):
+            return s.opt == s.llvm == s.cgo == "zero"
+
+    matched = sum(expected(s) and s.rsp == s.xlink == "0" for s in samples)
+    print(
+        f"[ffmpeg-configure-{tool}] phase={phase} timed={len(samples)}/{calls} "
+        f"wall_sum_s={sum(float(s.wall) for s in samples):.3f} "
+        f"cpu_sum_s={sum(float(s.user) + float(s.system) for s in samples):.3f} "
+        f"scope=inclusive expected={flags} matched={matched} "
+        f"unverified={len(samples) - matched} rsp={sum(s.rsp == '1' for s in samples)} "
+        f"xlink_lto={sum(s.xlink == '1' for s in samples)} O0={sum(s.opt == 'zero' for s in samples)} {details}"
+    )
+
+
 def terminal_report(phase, lines):
+    probes = {"c": [], "l": []}
     for line in lines:
-        if match := CONFIGURE.fullmatch(line):
+        if sample := PROBE.fullmatch(line.replace(",", ".")):
+            probes[sample[1]].append(Probe(*sample.groups()))
+        elif match := CONFIGURE.fullmatch(line):
             (target, wall_s, child_cpu_s, avg_cpus, cg_cpu_s, peer_overlap,
              cc_calls, ld_calls, cfg_hits, cfg_misses, cfg_unc,
              sh_hits, sh_misses, sh_unc, rc) = match.groups()
@@ -289,6 +328,9 @@ def terminal_report(phase, lines):
                 f"shared_cache_misses={_fmt_opt(sh_misses)} shared_cache_uncacheable={_fmt_opt(sh_unc)} "
                 f"exit_code={rc}"
             )
+            for kind, tool, calls in (("c", "compiler", cc_calls), ("l", "linker", ld_calls)):
+                report_probes(phase, tool, calls, probes[kind])
+                probes[kind].clear()
     for target in ("ffmpeg", "mpv"):
         tag = f"phase={phase} target={target}"
         calls = []
