@@ -13,8 +13,32 @@ if(_ci_index GREATER -1 AND EXISTS "${_ci_probe}" AND CMAKE_HOST_SYSTEM_NAME STR
       AND name MATCHES "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
       AND step MATCHES "^(configure|build|install|download|extract|patch)$")
     set(_ci_prefix "python3;-B;-S;@_ci_probe@;${name};${step}")
-    string(REPLACE ";COMMAND;" ";COMMAND;${_ci_prefix};" command "${command}")
-    set(command "${_ci_prefix};${command}")
+    # An empty *_COMMAND followed by COMMAND can start the list with
+    # COMMAND itself. Defer both separator and prefix until an executable
+    # appears, including for consecutive or trailing empty commands.
+    set(_ci_wrapped "")
+    set(_ci_need_tool TRUE)
+    foreach(_ci_arg IN LISTS command)
+      if(_ci_arg STREQUAL "COMMAND")
+        set(_ci_need_tool TRUE)
+        continue()
+      endif()
+      if(_ci_need_tool)
+        if(_ci_arg STREQUAL "")
+          continue()
+        endif()
+        if(NOT _ci_wrapped STREQUAL "")
+          list(APPEND _ci_wrapped COMMAND)
+        endif()
+        list(APPEND _ci_wrapped ${_ci_prefix})
+        set(_ci_need_tool FALSE)
+      endif()
+      # IN LISTS unescapes literal semicolons. Restore their list escaping
+      # and retain empty arguments after the executable.
+      string(REPLACE ";" "\\;" _ci_arg "${_ci_arg}")
+      list(APPEND _ci_wrapped "${_ci_arg}")
+    endforeach()
+    set(command "${_ci_wrapped}")
   endif()
 ]=])
   string(CONFIGURE "${_ci_hook}" _ci_hook @ONLY)

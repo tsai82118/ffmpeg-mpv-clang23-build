@@ -30,6 +30,18 @@ def render(lines, manifest, origin=0):
 
 
 class StageReportTests(unittest.TestCase):
+    def test_empty_placeholder_never_starts_a_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace"
+            for enabled in ("", str(trace)):
+                for args in ([], [""], ["", "not-a-tool"]):
+                    result = subprocess.run(
+                        [*PROBE, "pkg", "configure", *args], capture_output=True, text=True,
+                        env=dict(os.environ, CI_THINLTO_TRACE=enabled, CI_STAGE_ID=""), timeout=10)
+                    self.assertEqual(result.returncode, 126 if len(args) > 1 else 0, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(trace.exists())
+
     def test_denominators_dynamic_and_strict_input(self):
         lines = [
             "stage-start 1-1 pkg build 0 2",
@@ -164,8 +176,7 @@ class StageTests(unittest.TestCase):
             self.assertGreater(int(values["slow"]["samples"]), 0)
             self.assertGreater(float(values["slow"]["observed_tree_rss_peak_mib"]), 0)
 
-    @unittest.skipUnless(all(shutil.which(x) for x in ("cmake", "ninja", "make")), "requires build tools")
-    def test_external_project_commands(self):
+    def prepare_external_project(self):
         for name in ("packages", "cmake"):
             (self.root / name).mkdir()
         (self.root / "cmake/download_externalproject.cmake").write_text(
@@ -180,8 +191,71 @@ set(MINGW_INSTALL_PREFIX "${CMAKE_BINARY_DIR}")
 add_subdirectory(packages)
 """)
         (self.root / "packages/CMakeLists.txt").write_text("include(steps.cmake)\n")
+        return self.root / "packages/steps.cmake"
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake/Ninja")
+    def test_empty_primary_with_continuations(self):
+        # Run #39: an empty CONFIGURE_COMMAND, then a prerequisite and setup.
+        # Also exercise a direct (unlogged) command and an install continuation.
+        recipes = self.prepare_external_project()
+        recipes.write_text("""
+ExternalProject_Add(example
+    DOWNLOAD_COMMAND ""
+    PATCH_COMMAND ""
+    CONFIGURE_COMMAND ""
+        COMMAND bash -c "echo first >> order"
+        COMMAND bash -c "echo second >> order"
+    BUILD_COMMAND ""
+        COMMAND bash -c "echo third >> order"
+    INSTALL_COMMAND ""
+        COMMAND bash -c "echo fourth >> order"
+    LOG_CONFIGURE 1 LOG_INSTALL 1
+)
+""")
+        self.call([sys.executable, str(ROOT / "overlays/apply_build_limits.py"), "--repo", "."], check=True)
+        self.call(["cmake", "-S", ".", "-B", "b", "-G", "Ninja"], check=True)
+        src = self.root / "b/packages/example-prefix/src"
+        impl = next((src / "example-stamp").glob("example-configure-*-impl.cmake"))
+        commands = [s for s in impl.read_text().splitlines() if s.startswith("set(command ")]
+        self.assertEqual(len(commands), 2, commands)
+        for line in commands:
+            self.assertEqual(line.count("package_stage.py;example;configure;bash;"), 1, line)
+        self.call(["ninja", "-C", "b"], check=True)
+        self.assertEqual((src / "example-build/order").read_text().splitlines(),
+                         ["first", "second", "third", "fourth"])
+        lines = self.trace.read_text().splitlines()
+        self.assertEqual([s.split()[3] for s in lines if s.startswith("stage-start ")],
+                         ["configure", "configure", "build", "install"])
+        self.assertEqual(sum(s.startswith("stage-end ") for s in lines), 4)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake/Ninja")
+    def test_failed_first_continuation_stops_the_step(self):
+        recipes = self.prepare_external_project()
+        recipes.write_text("""
+ExternalProject_Add(broken
+    DOWNLOAD_COMMAND ""
+    CONFIGURE_COMMAND ""
+        COMMAND bash -c "exit 37"
+        COMMAND ${CMAKE_COMMAND} -E touch <BINARY_DIR>/unexpected
+    BUILD_COMMAND ""
+    INSTALL_COMMAND ${CMAKE_COMMAND} -E echo install
+    LOG_CONFIGURE 1
+)
+""")
+        self.call([sys.executable, str(ROOT / "overlays/apply_build_limits.py"), "--repo", "."], check=True)
+        self.call(["cmake", "-S", ".", "-B", "b", "-G", "Ninja"], check=True)
+        result = self.call(["ninja", "-C", "b"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(list((self.root / "b").rglob("unexpected")))
+        lines = self.trace.read_text().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn(" broken configure ", lines[0])
+        self.assertIn("exit_code=37", render(lines, {("broken", "configure")}, self.origin))
+
+    @unittest.skipUnless(all(shutil.which(x) for x in ("cmake", "ninja", "make")), "requires build tools")
+    def test_external_project_commands(self):
+        recipes = self.prepare_external_project()
         (self.root / "Makefile").write_text("all: a b c d\na b c d:\n\t@sleep 0.06\n")
-        recipes = self.root / "packages/steps.cmake"
         recipes.write_text("".join(f"""
 ExternalProject_Add(pkg{n}
     DOWNLOAD_COMMAND ${{CMAKE_COMMAND}} -E echo start

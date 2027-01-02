@@ -128,6 +128,13 @@ def wait_sampled(child, proc):
 
 
 def measure(package, step, argv, proc=Path("/proc")):
+    # An empty ExternalProject placeholder has no process or sample.
+    # Check before both execvp (no telemetry) and Popen (measured).
+    if not argv or argv == [""]:
+        return 0
+    if not argv[0]:
+        print("Package stage has arguments but no executable", file=sys.stderr)
+        return 126
     trace = os.environ.get("CI_THINLTO_TRACE")
     if (not trace or os.environ.get("CI_STAGE_ID") or resource is None or sys.platform != "linux"
             or step not in STEPS or not re.fullmatch(NAME, package)):
@@ -185,4 +192,6 @@ def measure(package, step, argv, proc=Path("/proc")):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit("Expected package and stage metadata")
     sys.exit(measure(sys.argv[1], sys.argv[2], sys.argv[3:]))
