@@ -28,6 +28,10 @@
   - FFmpeg resolved-commit pinning and incremental build handling
   - PE Load Config CFG (`GUARD_CF`) auditing
   - Wave 3 / VMAF static-link hardening
+  - Pinned upstream revisions across both architecture builds and verified local checkouts before release. Added a verified MuJS Git mirror and SHA-256-checked GNU archive mirrors with bounded retries and host cooldowns ([`check_updates.py`](./scripts/check_updates.py), [`verified_mirrors.py`](./scripts/verified_mirrors.py), [`archive_mirrors.py`](./scripts/archive_mirrors.py))
+  - Shared CPU and memory budgets for parallel builds, adaptive FFmpeg compilation and FFmpeg/mpv ThinLTO linking, and isolation of FFmpeg Configure probes from release LTO overrides ([`terminal_build.py`](./scripts/terminal_build.py), [`terminal_thinlto.py`](./scripts/terminal_thinlto.py))
+  - GitHub Actions failure annotations and console diagnostics for Ninja timelines, ccache, Configure probes, install locks, and per-command CPU, memory and I/O usage ([`build_diagnostics.py`](./scripts/build_diagnostics.py), [`build_metrics.py`](./scripts/build_metrics.py), [`package_stage.py`](./scripts/package_stage.py))
+  - Fixed ExternalProject instrumentation for empty commands and added offline regressions for command ordering, build concurrency and source consistency ([`test_package_stage.py`](./tests/test_package_stage.py), [`test_build_concurrency.py`](./tests/test_build_concurrency.py), [`test_matrix_ci.py`](./tests/test_matrix_ci.py))
 
 - **OpenCode / Meta Muse Ember 1.1**
   - Guided implementation and iterative code edits executed under OpenCode harness (audited and reviewed against architecture specifications)
