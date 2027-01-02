@@ -506,51 +506,15 @@ if ($env:CASE -eq 'error') { exit 1 }
 
     def test_dated_release_pins_and_checks_tag_before_publish(self) -> None:
         daily = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
-        step = daily.split("- name: Publish dated release as Latest", 1)[1].split("\n      - name:", 1)[0]
-        body = textwrap.dedent(step.split("run: |\n", 1)[1])
-        self.assertNotIn("--target \"main\"", body)
-        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
-        mocks = r"""
-set -e
-git() { echo "$CHECKOUT"; }
-find() { echo 'a.zip'; }
-python3() { "$PYTHON_EXE" "$@"; }
-gh() {
-    echo "$*" >&2
-    case "$1 $2" in
-        'release view') echo "$UPLOADED" ;;
-        'api --method') return "$CREATE_RC" ;;
-        'api '*) echo "$TAG_SHA_MOCK" ;;
-    esac
-}
-"""
-        for size, mode in ((40, "ok"), (64, "ok"), (64, "checkout"), (64, "assets"), (64, "403"), (64, "drift")):
-            sha = "a" * size
-            env = dict(os.environ, GH_SHA=sha, BUILD_STAMP="20260101-0000", GH_REPOSITORY="fixture/repo",
-                       CHECKOUT="b" * size if mode == "checkout" else sha, CREATE_RC="1" if mode == "403" else "0",
-                       TAG_SHA_MOCK="c" * size if mode == "drift" else sha)
-            with tempfile.TemporaryDirectory() as tmp:
-                summary = Path(tmp) / "summary.md"
-                env.update(PYTHON_EXE=Path(sys.executable).as_posix(), UPLOADED="b.zip" if mode == "assets" else "a.zip",
-                           GITHUB_ACTIONS="true", CI_RETRIES_LEFT="0", GITHUB_STEP_SUMMARY=summary.as_posix())
-                result = subprocess.run([bash, "-c", mocks + body], capture_output=True, text=True, env=env,
-                                        cwd=REPO_ROOT, timeout=20, check=False)
-                expected = {"checkout": "checkout differs", "assets": "asset names do not match",
-                            "drift": "Leaving release in draft"}.get(mode)
-                if expected:
-                    self.assertIn("::error title=Release blocked::[release]", result.stdout)
-                    self.assertIn(expected, " ".join(summary.read_text(encoding="utf-8").split()))
-                else:
-                    self.assertFalse(summary.exists())
-            self.assertEqual(result.returncode == 0, mode == "ok", (mode, result.stderr))
-            self.assertEqual("release edit " in result.stderr, mode == "ok", result.stderr)
-            if mode == "checkout":
-                self.assertNotIn("release create", result.stderr)
-            elif mode == "assets":
-                self.assertNotIn("api --method", result.stderr)
-            else:
-                self.assertIn(f"--target {sha} --draft", result.stderr)
-                self.assertIn(f"ref=refs/tags/build-20260101-0000 -f sha={sha}", result.stderr)
+        publish = daily.split("- name: Publish dated release as Latest", 1)[1]
+        self.assertIn("id: publish", publish)
+        self.assertIn("GH_SHA: ${{ github.sha }}", publish)
+        self.assertIn("needs.verify-windows.result", publish)
+        self.assertNotIn("--clobber", publish)
+        for cleanup in publish.split("      - name: ")[1:4]:
+            self.assertIn("if: success() && steps.publish.outputs.verified == 'true'", cleanup)
+        subprocess.run([sys.executable, "-B", str(REPO_ROOT / "tests/test_publish_release.py")],
+                       check=True, cwd=REPO_ROOT)
 
     def test_daily_cache_restore_and_prune_arch_boundaries(self) -> None:
         daily = (REPO_ROOT / ".github/workflows/daily-build.yml").read_text(encoding="utf-8")
@@ -2696,7 +2660,7 @@ MOCK_C_EOF
             publish_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Publish dated release as Latest")
             prune_idx = next(i for i, step in enumerate(release_steps) if step.get("name") == "Prune dated releases beyond newest 14")
             self.assertLess(publish_idx, prune_idx)
-            self.assertIn('gh release edit "$TAG" -R "$GH_REPOSITORY" --draft=false --latest', release_steps[publish_idx]["run"])
+            self.assertEqual("python3 scripts/publish_release.py", release_steps[publish_idx]["run"])
             self.assertIn("rows[14:]", release_steps[prune_idx]["run"])
             self.assertIn('gh release delete "$old"', release_steps[prune_idx]["run"])
 
@@ -2850,7 +2814,7 @@ MOCK_C_EOF
             "Not Relicensed Under MIT or GPL-3.0",
         ):
             self.assertIn(needle, toolchain_yml, f"Missing release distribution contract in toolchain.yml: {needle}")
-        self.assertIn('--target "$GH_SHA"', daily_yml.split("\n  release:\n", 1)[1])
+        self.assertIn("GH_SHA: ${{ github.sha }}", daily_yml.split("\n  release:\n", 1)[1])
         self.assertIn('--target "main"', toolchain_yml)
         self.assertNotIn('--target "${{ github.sha }}"', daily_yml)
         self.assertNotIn('--target "${{ github.sha }}"', toolchain_yml)
@@ -2897,10 +2861,7 @@ MOCK_C_EOF
         self.assertTrue(lock_data["rust_toolchain"])
 
         self.assertNotIn('gh release delete "$TAG"', daily_yml)
-        self.assertIn('gh release create "$TAG" -R "$GH_REPOSITORY"', daily_yml)
-        self.assertIn("--draft", daily_yml)
-        self.assertIn("gh release view", daily_yml)
-        self.assertIn("--draft=false --latest", daily_yml)
+        self.assertIn("python3 scripts/publish_release.py", daily_yml)
         self.assertIn('IMAGE="ghcr.io/${REPO_LOWER}/toolchain@${TOOLCHAIN_DIGEST}"', daily_yml)
         self.assertIn("--toolchain-digest \"$TOOLCHAIN_DIGEST\"", daily_yml)
         self.assertIn('printf -- \'- **Toolchain Image Digest:** `%s`\\n\' "$TOOLCHAIN_DIGEST"', daily_yml)
@@ -3079,10 +3040,10 @@ MOCK_C_EOF
         delete_segment = release_segment[delete_pos:]
         self.assertIn('.name == "build-x86-64-v3"', delete_segment)
         self.assertIn('.name == "build-x86-64"', delete_segment)
-        self.assertIn("actions/artifacts?per_page=100", delete_segment)
+        self.assertIn("actions/runs/${GH_RUN_ID}/artifacts?per_page=100", delete_segment)
         self.assertIn("actions/artifacts/${art_id}", delete_segment)
-        self.assertIn('art_branch" == "$GH_REF_NAME"', delete_segment)
-        self.assertIn("art_run_id < GH_RUN_ID", delete_segment)
+        self.assertNotIn("actions/artifacts?per_page=100", delete_segment)
+        self.assertNotIn("art_run_id < GH_RUN_ID", delete_segment)
         self.assertNotIn("toolchain-lock-updated", delete_segment)
 
         # Toolchain lockfile artifact explicitly retains for 14 days.

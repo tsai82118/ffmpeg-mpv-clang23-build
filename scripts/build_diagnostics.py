@@ -164,7 +164,7 @@ def annotation_cause(context: Excerpt) -> str:
     return context.cause
 
 
-def annotate_failure(stage: str, rc: int, cause: str) -> None:
+def annotate_failure(stage: str, rc: int, cause: str, *, warning: bool = False) -> None:
     # Only the outer wrapper emits runner commands, after filtering both
     # streams and seeing the final status. Never trust a child-supplied title.
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI_RETRIES_LEFT", "0") != "0":
@@ -175,7 +175,10 @@ def annotate_failure(stage: str, rc: int, cause: str) -> None:
         message = message[:570] + f"... (exit {rc})"
     release = stage in {"release-revisions", "release-assets", "release"}
     title = "Release blocked" if release else "CI failure"
-    print(f"::error title={title}::" + message.replace("%", "%25"), flush=True)
+    if warning:
+        title = "Release retry"
+    level = "warning" if warning else "error"
+    print(f"::{level} title={title}::" + message.replace("%", "%25"), flush=True)
     if release and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
         # Keep artifact-supplied text inert in Markdown. A reporting error must
         # never replace the release gate's exit status.
@@ -185,6 +188,18 @@ def annotate_failure(stage: str, rc: int, cause: str) -> None:
                 out.write(f"\n### {title}\n\n```text\n{body}\n```\n")
         except OSError:
             print("[ci-failure] Could not append the release reason to the job summary", flush=True)
+
+
+def publication_event(phase, attempt, status, rc, detail, *, warning=False):
+    redact = Redactor()
+    context = (f"phase={phase} HTTP={status or 'n/a'} attempt={attempt} "
+               f"run={os.getenv('GITHUB_RUN_ID')} commit={os.getenv('GH_SHA')} "
+               f"tag=build-{os.getenv('BUILD_STAMP')}")
+    recovery = ("Rechecking remote state before retry. " if warning else
+                "Cleanup blocked. Inspect tag and assets, rerun only Publish GitHub Release "
+                "before build artifacts expire. ")
+    safe = " ".join(redact.clean(line) for line in detail.splitlines())
+    annotate_failure("release", rc, f"{redact.clean(context)} {recovery}{safe}", warning=warning)
 
 
 def run_filtered(stage, command):
